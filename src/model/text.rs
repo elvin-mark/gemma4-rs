@@ -417,22 +417,17 @@ impl Gemma4TextModel {
                     vec![1.0f32; config.num_experts]
                 };
 
-                let mut gate_up_exps = Vec::with_capacity(config.num_experts);
-                if gguf.contains(&format!("blk.{i}.ffn_gate_up_exps.weight")) {
+                let gate_up_exps = if gguf.contains(&format!("blk.{i}.ffn_gate_up_exps.weight")) {
                     let (info, raw) =
                         gguf.tensor_raw(&format!("blk.{i}.ffn_gate_up_exps.weight"))?;
-                    let rows = info.dims[1]; // 2 * moe_inter
-                    let cols = info.dims[0]; // hidden_size
-                    let exp_bytes = rows * info.ggml_type.row_bytes(cols);
-                    for e in 0..config.num_experts {
-                        gate_up_exps.push(WeightMatrix::from_quantized(
-                            rows,
-                            cols,
-                            info.ggml_type,
-                            raw[e * exp_bytes..(e + 1) * exp_bytes].to_vec(),
-                            backend,
-                        )?);
-                    }
+                    WeightMatrix::from_quantized_packed_slices(
+                        config.num_experts,
+                        info.dims[1],
+                        info.dims[0],
+                        info.ggml_type,
+                        raw,
+                        backend,
+                    )?
                 } else {
                     let (gi, graw) = gguf.tensor_raw(&format!("blk.{i}.ffn_gate_exps.weight"))?;
                     let (ui, uraw) = gguf.tensor_raw(&format!("blk.{i}.ffn_up_exps.weight"))?;
@@ -440,50 +435,43 @@ impl Gemma4TextModel {
                     let cols = gi.dims[0];
                     if gi.ggml_type == ui.ggml_type {
                         let exp_bytes = rows * gi.ggml_type.row_bytes(cols);
+                        let mut packed = Vec::with_capacity(exp_bytes * 2 * config.num_experts);
                         for e in 0..config.num_experts {
-                            let mut combined = Vec::with_capacity(exp_bytes * 2);
-                            combined.extend_from_slice(&graw[e * exp_bytes..(e + 1) * exp_bytes]);
-                            combined.extend_from_slice(&uraw[e * exp_bytes..(e + 1) * exp_bytes]);
-                            gate_up_exps.push(WeightMatrix::from_quantized(
-                                rows * 2,
-                                cols,
-                                gi.ggml_type,
-                                combined,
-                                backend,
-                            )?);
+                            packed.extend_from_slice(&graw[e * exp_bytes..(e + 1) * exp_bytes]);
+                            packed.extend_from_slice(&uraw[e * exp_bytes..(e + 1) * exp_bytes]);
                         }
+                        WeightMatrix::from_quantized_packed_slices(
+                            config.num_experts,
+                            rows * 2,
+                            cols,
+                            gi.ggml_type,
+                            &packed,
+                            backend,
+                        )?
                     } else {
                         let g = gguf.load_f32(&format!("blk.{i}.ffn_gate_exps.weight"))?.1;
                         let u = gguf.load_f32(&format!("blk.{i}.ffn_up_exps.weight"))?.1;
                         let stride = rows * cols;
+                        let mut exps = Vec::with_capacity(config.num_experts);
                         for e in 0..config.num_experts {
                             let mut combined = Vec::with_capacity(stride * 2);
                             combined.extend_from_slice(&g[e * stride..(e + 1) * stride]);
                             combined.extend_from_slice(&u[e * stride..(e + 1) * stride]);
-                            gate_up_exps.push(WeightMatrix::new(
-                                rows * 2,
-                                cols,
-                                combined,
-                                backend,
-                            )?);
+                            exps.push(WeightMatrix::new(rows * 2, cols, combined, backend)?);
                         }
+                        exps
                     }
-                }
+                };
 
                 let (di, draw) = gguf.tensor_raw(&format!("blk.{i}.ffn_down_exps.weight"))?;
-                let d_rows = di.dims[1]; // hidden_size
-                let d_cols = di.dims[0]; // moe_inter
-                let d_exp_bytes = d_rows * di.ggml_type.row_bytes(d_cols);
-                let mut down_exps = Vec::with_capacity(config.num_experts);
-                for e in 0..config.num_experts {
-                    down_exps.push(WeightMatrix::from_quantized(
-                        d_rows,
-                        d_cols,
-                        di.ggml_type,
-                        draw[e * d_exp_bytes..(e + 1) * d_exp_bytes].to_vec(),
-                        backend,
-                    )?);
-                }
+                let down_exps = WeightMatrix::from_quantized_packed_slices(
+                    config.num_experts,
+                    di.dims[1],
+                    di.dims[0],
+                    di.ggml_type,
+                    draw,
+                    backend,
+                )?;
 
                 Some(TextMoE {
                     router_proj,

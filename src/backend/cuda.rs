@@ -287,7 +287,10 @@ impl CudaBackend {
         unsafe {
             check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
             let mut dptr: CUdeviceptr = 0;
-            check_cu((self.fns.cuMemAlloc_v2)(&mut dptr, bytes), "cuMemAlloc_v2")?;
+            check_cu(
+                (self.fns.cuMemAlloc_v2)(&mut dptr, bytes),
+                &format!("cuMemAlloc_v2({:.2} MB)", bytes as f64 / (1024.0 * 1024.0)),
+            )?;
             if !raw.is_empty() {
                 check_cu(
                     (self.fns.cuMemcpyHtoD_v2)(dptr, raw.as_ptr() as *const c_void, raw.len()),
@@ -340,6 +343,7 @@ impl CudaBackend {
         &self,
         x: &[f32],
         w_gpu: &CudaBuffer,
+        w_byte_offset: usize,
         m: usize,
         n: usize,
         k: usize,
@@ -355,7 +359,7 @@ impl CudaBackend {
             )?;
 
             let mut a_arg = a_ptr;
-            let mut w_arg = w_gpu.ptr;
+            let mut w_arg = w_gpu.ptr + w_byte_offset as u64;
             let mut c_arg = c_ptr;
             let mut m_u = m as u32;
             let mut n_u = n as u32;
@@ -427,6 +431,7 @@ impl CudaBackend {
         &self,
         x: &[f32],
         w_gpu: &CudaBuffer,
+        w_byte_offset: usize,
         qtype_id: u32,
         row_bytes: usize,
         m: usize,
@@ -444,7 +449,7 @@ impl CudaBackend {
             )?;
 
             let mut a_arg = a_ptr;
-            let mut w_arg = w_gpu.ptr;
+            let mut w_arg = w_gpu.ptr + w_byte_offset as u64;
             let mut c_arg = c_ptr;
             let mut m_u = m as u32;
             let mut n_u = n as u32;
@@ -632,6 +637,10 @@ impl Drop for CudaBackend {
 fn check_cu(res: CUresult, name: &str) -> Result<()> {
     if res == CUDA_SUCCESS {
         Ok(())
+    } else if res == 2 {
+        Err(Error::Backend(format!(
+            "CUDA {name} failed with code 2 (CUDA_ERROR_OUT_OF_MEMORY — model exceeds available GPU VRAM; try a smaller quantization like Q4_K_M or Q4_0)"
+        )))
     } else {
         Err(Error::Backend(format!(
             "CUDA {name} failed with code {res}"

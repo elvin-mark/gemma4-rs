@@ -33,7 +33,10 @@ pub enum WeightStorage {
 }
 
 enum GpuWeightBuf {
-    Cuda(Arc<CudaBuffer>),
+    Cuda {
+        buf: Arc<CudaBuffer>,
+        byte_offset: usize,
+    },
     Vulkan(Arc<GpuBuffer>),
 }
 
@@ -55,7 +58,10 @@ impl WeightMatrix {
     ) -> Result<Self> {
         debug_assert_eq!(data.len(), out_features * in_features);
         let gpu_buf = match backend {
-            Backend::Cuda(cu) => Some(GpuWeightBuf::Cuda(Arc::new(cu.create_buffer_f32(&data)?))),
+            Backend::Cuda(cu) => Some(GpuWeightBuf::Cuda {
+                buf: Arc::new(cu.create_buffer_f32(&data)?),
+                byte_offset: 0,
+            }),
             Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan(Arc::new(
                 vk.create_buffer_with_data(&data)?,
             ))),
@@ -87,7 +93,10 @@ impl WeightMatrix {
             return Self::new(out_features, in_features, data, backend);
         }
         let gpu_buf = match backend {
-            Backend::Cuda(cu) => Some(GpuWeightBuf::Cuda(Arc::new(cu.create_buffer_bytes(&raw)?))),
+            Backend::Cuda(cu) => Some(GpuWeightBuf::Cuda {
+                buf: Arc::new(cu.create_buffer_bytes(&raw)?),
+                byte_offset: 0,
+            }),
             Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan(Arc::new(
                 vk.create_device_buffer_bytes(&raw)?,
             ))),
@@ -102,6 +111,64 @@ impl WeightMatrix {
             },
             gpu_buf,
         })
+    }
+
+    /// Upload a packed 3D tensor `[num_slices, out_features, in_features]` (e.g. MoE experts)
+    /// into a **single** contiguous CUDA VRAM allocation (eliminating 2 MB per-allocation page
+    /// alignment waste across 128 experts × 30 layers) and return one `WeightMatrix` per slice.
+    pub fn from_quantized_packed_slices(
+        num_slices: usize,
+        out_features: usize,
+        in_features: usize,
+        ggml_type: GgmlType,
+        raw: &[u8],
+        backend: &Backend,
+    ) -> Result<Vec<Self>> {
+        let slice_bytes = out_features * ggml_type.row_bytes(in_features);
+        let shared_cuda = match backend {
+            Backend::Cuda(cu) => Some(Arc::new(cu.create_buffer_bytes(raw)?)),
+            _ => None,
+        };
+
+        let mut out = Vec::with_capacity(num_slices);
+        for s in 0..num_slices {
+            let offset = s * slice_bytes;
+            let slice_raw = &raw[offset..offset + slice_bytes];
+            if let Some(cu_buf) = &shared_cuda {
+                let storage = if ggml_type == GgmlType::F32 {
+                    let data: Vec<f32> = slice_raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect();
+                    WeightStorage::F32(data)
+                } else {
+                    WeightStorage::Quantized {
+                        ggml_type,
+                        data: Vec::new(), // resident on CUDA VRAM; avoid duplicating in host RAM
+                    }
+                };
+                out.push(Self {
+                    out_features,
+                    in_features,
+                    storage,
+                    gpu_buf: Some(GpuWeightBuf::Cuda {
+                        buf: Arc::clone(cu_buf),
+                        byte_offset: offset,
+                    }),
+                });
+            } else {
+                out.push(Self::from_quantized(
+                    out_features,
+                    in_features,
+                    ggml_type,
+                    slice_raw.to_vec(),
+                    backend,
+                )?);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -168,13 +235,17 @@ impl Backend {
         let mut out = match self {
             Backend::Cpu { num_threads } => fallback_cpu(*num_threads),
             Backend::Cuda(cu) => match (&w.gpu_buf, &w.storage) {
-                (Some(GpuWeightBuf::Cuda(buf)), WeightStorage::F32(_)) => cu
-                    .matmul_nt_resident(x, buf, m, n, k)
+                (Some(GpuWeightBuf::Cuda { buf, byte_offset }), WeightStorage::F32(_)) => cu
+                    .matmul_nt_resident(x, buf, *byte_offset, m, n, k)
                     .unwrap_or_else(|_| fallback_cpu(4)),
-                (Some(GpuWeightBuf::Cuda(buf)), WeightStorage::Quantized { ggml_type, .. }) => cu
+                (
+                    Some(GpuWeightBuf::Cuda { buf, byte_offset }),
+                    WeightStorage::Quantized { ggml_type, .. },
+                ) => cu
                     .matmul_nt_quantized_resident(
                         x,
                         buf,
+                        *byte_offset,
                         *ggml_type as u32,
                         ggml_type.row_bytes(k),
                         m,
