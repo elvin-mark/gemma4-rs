@@ -117,7 +117,7 @@ impl Gemma4Model {
             WeightMatrix::new(
                 config.text_config.vocab_size,
                 config.text_config.hidden_size,
-                language_model.embed_tokens.clone(),
+                language_model.embed_tokens.to_f32_vec(),
                 &backend,
             )?
         } else {

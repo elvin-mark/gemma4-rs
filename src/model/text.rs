@@ -3,7 +3,7 @@
 use crate::backend::cpu::{dot_f32, gelu_pytorch_tanh, silu, softmax_inplace};
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::Result;
-use crate::formats::gguf::GgufFile;
+use crate::formats::gguf::{dequantize_row, GgmlType, GgufFile};
 use crate::formats::safetensors::SafeTensors;
 use crate::model::config::{Gemma4TextConfig, RopeParams};
 
@@ -128,15 +128,114 @@ struct DecoderLayer {
     layer_scalar: f32,
 }
 
+/// Compact row-addressable embedding table that keeps GGUF embeddings quantized in RAM
+/// and dequantizes only the requested token rows on the fly (saving ~9–14 GB RAM on E2B/E4B).
+pub enum EmbeddingTable {
+    F32 {
+        data: Vec<f32>,
+        dim: usize,
+    },
+    Quantized {
+        ggml_type: GgmlType,
+        data: Vec<u8>,
+        cols: usize,
+        sub_rows: usize,
+        sub_row_bytes: usize,
+        dim: usize,
+    },
+}
+
+impl EmbeddingTable {
+    pub fn from_f32(data: Vec<f32>, dim: usize) -> Self {
+        Self::F32 { data, dim }
+    }
+
+    pub fn from_gguf(gguf: &GgufFile, name: &str, dim: usize) -> Result<Self> {
+        let (info, raw) = gguf.tensor_raw(name)?;
+        if info.ggml_type == GgmlType::F32 {
+            let data: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            return Ok(Self::F32 { data, dim });
+        }
+        let cols = *info.dims.first().unwrap_or(&dim);
+        let sub_rows = dim / cols;
+        debug_assert_eq!(sub_rows * cols, dim);
+        let sub_row_bytes = info.ggml_type.row_bytes(cols);
+        Ok(Self::Quantized {
+            ggml_type: info.ggml_type,
+            data: raw.to_vec(),
+            cols,
+            sub_rows,
+            sub_row_bytes,
+            dim,
+        })
+    }
+
+    pub fn lookup_scaled(&self, idx: usize, scale: f32, dst: &mut [f32]) {
+        match self {
+            Self::F32 { data, dim } => {
+                let src = &data[idx * dim..(idx + 1) * dim];
+                for (o, &v) in dst.iter_mut().zip(src.iter()) {
+                    *o = v * scale;
+                }
+            }
+            Self::Quantized {
+                ggml_type,
+                data,
+                cols,
+                sub_rows,
+                sub_row_bytes,
+                ..
+            } => {
+                let token_bytes = sub_rows * sub_row_bytes;
+                let base = idx * token_bytes;
+                for s in 0..*sub_rows {
+                    let src = &data[base + s * sub_row_bytes..base + (s + 1) * sub_row_bytes];
+                    let out = &mut dst[s * cols..(s + 1) * cols];
+                    dequantize_row(src, *ggml_type, out);
+                }
+                for o in dst.iter_mut() {
+                    *o *= scale;
+                }
+            }
+        }
+    }
+
+    pub fn to_f32_vec(&self) -> Vec<f32> {
+        match self {
+            Self::F32 { data, .. } => data.clone(),
+            Self::Quantized {
+                data,
+                sub_rows,
+                sub_row_bytes,
+                dim,
+                ..
+            } => {
+                let token_bytes = sub_rows * sub_row_bytes;
+                let vocab = data.len() / token_bytes;
+                let mut out = vec![0.0f32; vocab * dim];
+                for idx in 0..vocab {
+                    self.lookup_scaled(idx, 1.0, &mut out[idx * dim..(idx + 1) * dim]);
+                }
+                out
+            }
+        }
+    }
+}
+
 struct PleModelWeights {
-    embed_tokens_per_layer: Vec<f32>, // [vocab_ple, num_layers * ple_dim]
+    embed_tokens_per_layer: EmbeddingTable, // [vocab_ple, num_layers * ple_dim]
     per_layer_model_projection: WeightMatrix,
     per_layer_projection_norm: Vec<f32>,
 }
 
 pub struct Gemma4TextModel {
     pub config: Gemma4TextConfig,
-    pub embed_tokens: Vec<f32>, // [vocab_size, hidden_size]
+    pub embed_tokens: EmbeddingTable, // [vocab_size, hidden_size]
     ple_weights: Option<PleModelWeights>,
     layers: Vec<DecoderLayer>,
     norm: Vec<f32>,
@@ -151,11 +250,16 @@ impl Gemma4TextModel {
         config: Gemma4TextConfig,
         backend: &Backend,
     ) -> Result<Self> {
-        let (_, embed_tokens) = st.load_f32(&format!("{prefix}.embed_tokens.weight"))?;
+        let (_, embed_tokens_f32) = st.load_f32(&format!("{prefix}.embed_tokens.weight"))?;
+        let embed_tokens = EmbeddingTable::from_f32(embed_tokens_f32, config.hidden_size);
 
         let ple_weights = if config.hidden_size_per_layer_input > 0 {
-            let (_, embed_tokens_per_layer) =
+            let (_, embed_tokens_per_layer_f32) =
                 st.load_f32(&format!("{prefix}.embed_tokens_per_layer.weight"))?;
+            let embed_tokens_per_layer = EmbeddingTable::from_f32(
+                embed_tokens_per_layer_f32,
+                config.num_hidden_layers * config.hidden_size_per_layer_input,
+            );
             let (ps, pw) = st.load_f32(&format!("{prefix}.per_layer_model_projection.weight"))?;
             let per_layer_model_projection = WeightMatrix::new(ps[0], ps[1], pw, backend)?;
             let (_, per_layer_projection_norm) =
@@ -340,10 +444,13 @@ impl Gemma4TextModel {
             WeightMatrix::from_quantized(out_f, in_f, info.ggml_type, raw.to_vec(), backend)
         };
 
-        let (_, embed_tokens) = gguf.load_f32("token_embd.weight")?;
+        let embed_tokens =
+            EmbeddingTable::from_gguf(gguf, "token_embd.weight", config.hidden_size)?;
 
         let ple_weights = if config.hidden_size_per_layer_input > 0 {
-            let (_, embed_tokens_per_layer) = gguf.load_f32("per_layer_token_embd.weight")?;
+            let packed_dim = config.num_hidden_layers * config.hidden_size_per_layer_input;
+            let embed_tokens_per_layer =
+                EmbeddingTable::from_gguf(gguf, "per_layer_token_embd.weight", packed_dim)?;
             let per_layer_model_projection = load_wm("per_layer_model_proj.weight")?;
             let (_, per_layer_projection_norm) = gguf.load_f32("per_layer_proj_norm.weight")?;
             Some(PleModelWeights {
@@ -561,11 +668,8 @@ impl Gemma4TextModel {
         let mut out = vec![0.0f32; input_ids.len() * hidden];
         for (t, &id) in input_ids.iter().enumerate() {
             let idx = (id as usize).min(self.config.vocab_size - 1);
-            let src = &self.embed_tokens[idx * hidden..(idx + 1) * hidden];
             let dst = &mut out[t * hidden..(t + 1) * hidden];
-            for d in 0..hidden {
-                dst[d] = src[d] * scale;
-            }
+            self.embed_tokens.lookup_scaled(idx, scale, dst);
         }
         out
     }
@@ -581,11 +685,8 @@ impl Gemma4TextModel {
         let mut out = vec![0.0f32; llm_input_ids.len() * packed_dim];
         for (t, &id) in llm_input_ids.iter().enumerate() {
             let idx = (id as usize).min(self.config.vocab_size_per_layer_input - 1);
-            let src = &ple_w.embed_tokens_per_layer[idx * packed_dim..(idx + 1) * packed_dim];
             let dst = &mut out[t * packed_dim..(t + 1) * packed_dim];
-            for d in 0..packed_dim {
-                dst[d] = src[d] * scale;
-            }
+            ple_w.embed_tokens_per_layer.lookup_scaled(idx, scale, dst);
         }
         Some(out)
     }

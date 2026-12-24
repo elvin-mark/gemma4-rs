@@ -102,12 +102,17 @@ impl WeightMatrix {
             ))),
             Backend::Cpu { .. } => None,
         };
+        let host_data = if matches!(backend, Backend::Cuda(_)) {
+            Vec::new() // resident on CUDA VRAM; avoid duplicating in host RAM
+        } else {
+            raw
+        };
         Ok(Self {
             out_features,
             in_features,
             storage: WeightStorage::Quantized {
                 ggml_type,
-                data: raw,
+                data: host_data,
             },
             gpu_buf,
         })
