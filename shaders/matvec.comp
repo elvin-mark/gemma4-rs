@@ -1,0 +1,41 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Computes y[N] = x[K] * W[N, K]^T (1 workgroup per output row)
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { float W[]; };
+layout(set = 0, binding = 2) writeonly buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint N;
+    uint K;
+} pc;
+
+shared float sdata[64];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.N) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.K;
+    float sum = 0.0;
+
+    for (uint k = tid; k < pc.K; k += 64u) {
+        sum = fma(X[k], W[base + k], sum);
+    }
+
+    sdata[tid] = sum;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        Y[row] = sdata[0];
+    }
+}

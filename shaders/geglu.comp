@@ -1,0 +1,31 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// mode 0: gelu_pytorch_tanh(gate) * up
+// mode 1: silu(gate) * up
+layout(set = 0, binding = 0) readonly buffer BufGate { float G[]; };
+layout(set = 0, binding = 1) readonly buffer BufUp { float U[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float O[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint len;
+    uint mode;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.len) return;
+
+    float g = G[idx];
+    float act;
+    if (pc.mode == 0u) {
+        // gelu_pytorch_tanh: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+        const float k = 0.7978845608028654;
+        float inner = k * (g + 0.044715 * g * g * g);
+        act = 0.5 * g * (1.0 + tanh(inner));
+    } else {
+        // silu: x / (1 + exp(-x))
+        act = g / (1.0 + exp(-g));
+    }
+    O[idx] = act * U[idx];
+}

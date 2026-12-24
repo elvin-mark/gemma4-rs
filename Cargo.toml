@@ -1,0 +1,20 @@
+[package]
+name = "gemma4-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust inference engine specialized for Google Gemma 4 (E2B, E4B, 26B-A4B) with CPU SIMD and Vulkan GPU acceleration"
+
+[lib]
+name = "gemma4_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gemma4"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

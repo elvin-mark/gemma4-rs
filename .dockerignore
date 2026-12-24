@@ -1,0 +1,7 @@
+target/
+dummy_models/
+.git/
+.devcontainer/
+**/__pycache__/
+*.pyc
+*.log

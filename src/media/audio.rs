@@ -1,0 +1,317 @@
+use std::f64::consts::PI;
+use std::path::Path;
+
+use crate::error::{Error, Result};
+
+/// Preprocessed audio mel spectrogram ready for `Gemma4AudioModel`.
+#[derive(Debug, Clone)]
+pub struct ProcessedAudio {
+    /// Flattened `[num_frames, num_mel_bins]` (128 mel bins).
+    pub input_features: Vec<f32>,
+    /// `[num_frames]` where `true` = valid frame, `false` = padding.
+    pub input_features_mask: Vec<bool>,
+    pub num_frames: usize,
+    pub num_mel_bins: usize,
+    /// Number of valid soft tokens emitted by the audio tower after 4x subsampling.
+    pub num_soft_tokens: usize,
+}
+
+// ============================================================================
+// WAV Audio Loader & Gemma 4 Audio Feature Extractor
+// ============================================================================
+
+/// Decode a WAV file (PCM 16-bit, 8-bit, or IEEE float 32-bit) to mono f32 samples at 16 kHz.
+pub fn load_wav_16khz(path: &Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path)?;
+    decode_wav_16khz(&bytes)
+}
+
+pub fn decode_wav_16khz(bytes: &[u8]) -> Result<Vec<f32>> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(Error::Media("invalid WAV header".into()));
+    }
+    let mut pos = 12usize;
+    let mut audio_format = 1u16;
+    let mut num_channels = 1u16;
+    let mut sample_rate = 16_000u32;
+    let mut bits_per_sample = 16u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let start = pos + 8;
+        let end = (start + size).min(bytes.len());
+        if id == b"fmt " && end - start >= 16 {
+            audio_format = u16::from_le_bytes(bytes[start..start + 2].try_into().unwrap());
+            num_channels = u16::from_le_bytes(bytes[start + 2..start + 4].try_into().unwrap());
+            sample_rate = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap());
+            bits_per_sample = u16::from_le_bytes(bytes[start + 14..start + 16].try_into().unwrap());
+        } else if id == b"data" {
+            data_slice = Some(&bytes[start..end]);
+            break;
+        }
+        pos = start + size + (size & 1);
+    }
+
+    let raw = data_slice.ok_or_else(|| Error::Media("missing WAV data chunk".into()))?;
+    let ch = num_channels.max(1) as usize;
+    let mut mono = Vec::new();
+
+    match (audio_format, bits_per_sample) {
+        (1, 16) => {
+            let frame_bytes = 2 * ch;
+            for frame in raw.chunks_exact(frame_bytes) {
+                let mut sum = 0.0f32;
+                for c in 0..ch {
+                    let s = i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]);
+                    sum += s as f32 / 32768.0;
+                }
+                mono.push(sum / ch as f32);
+            }
+        }
+        (1, 8) => {
+            for frame in raw.chunks_exact(ch) {
+                let mut sum = 0.0f32;
+                for &b in frame {
+                    sum += (b as f32 - 128.0) / 128.0;
+                }
+                mono.push(sum / ch as f32);
+            }
+        }
+        (3, 32) => {
+            let frame_bytes = 4 * ch;
+            for frame in raw.chunks_exact(frame_bytes) {
+                let mut sum = 0.0f32;
+                for c in 0..ch {
+                    let s = f32::from_le_bytes(frame[c * 4..c * 4 + 4].try_into().unwrap());
+                    sum += s;
+                }
+                mono.push(sum / ch as f32);
+            }
+        }
+        _ => {
+            return Err(Error::Media(format!(
+                "unsupported WAV format={audio_format}, bits={bits_per_sample}"
+            )));
+        }
+    }
+
+    if sample_rate == 16_000 || mono.is_empty() {
+        return Ok(mono);
+    }
+    // Linear resample to 16 kHz
+    let ratio = sample_rate as f64 / 16_000.0;
+    let out_len = ((mono.len() as f64) / ratio).round() as usize;
+    let mut resampled = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src = i as f64 * ratio;
+        let idx = src.floor() as usize;
+        let frac = (src - idx as f64) as f32;
+        let s0 = mono[idx.min(mono.len() - 1)];
+        let s1 = mono[(idx + 1).min(mono.len() - 1)];
+        resampled.push(s0 * (1.0 - frac) + s1 * frac);
+    }
+    Ok(resampled)
+}
+
+/// Extract log-mel spectrogram matching `Gemma4AudioFeatureExtractor`.
+pub fn extract_audio_features(waveform: &[f32], num_mel_bins: usize) -> ProcessedAudio {
+    let sampling_rate = 16_000usize;
+    let frame_length = 320usize; // 20 ms
+    let hop_length = 160usize; // 10 ms
+    let fft_length = 512usize;
+    let mel_floor = 1e-3f64;
+    let max_length = 480_000usize;
+    let pad_multiple = 128usize;
+
+    let valid_len = waveform.len().min(max_length);
+    let padded_len = valid_len.div_ceil(pad_multiple) * pad_multiple;
+
+    let pad_left = frame_length / 2;
+    let mut padded = vec![0.0f64; pad_left + padded_len];
+    let mut sample_mask = vec![false; pad_left + padded_len];
+    for i in 0..valid_len {
+        padded[pad_left + i] = waveform[i] as f64;
+        sample_mask[pad_left + i] = true;
+    }
+
+    let frame_size_for_unfold = frame_length + 1;
+    let num_frames = if padded.len() >= frame_size_for_unfold {
+        (padded.len() - frame_size_for_unfold) / hop_length + 1
+    } else {
+        0
+    };
+
+    // Periodic Hann window
+    let window: Vec<f64> = (0..frame_length)
+        .map(|n| 0.5 - 0.5 * (2.0 * PI * n as f64 / frame_length as f64).cos())
+        .collect();
+
+    // HTK Mel filter bank: [num_freq_bins, num_mel_bins]
+    let num_freq_bins = fft_length / 2 + 1;
+    let mel_filters = build_htk_mel_filter_bank(
+        num_freq_bins,
+        num_mel_bins,
+        0.0,
+        8000.0,
+        sampling_rate as f64,
+    );
+
+    let mut input_features = vec![0.0f32; num_frames * num_mel_bins];
+    let mut input_features_mask = vec![false; num_frames];
+
+    let mut re = vec![0.0f64; fft_length];
+    let mut im = vec![0.0f64; fft_length];
+    let mut mag = vec![0.0f64; num_freq_bins];
+
+    for f in 0..num_frames {
+        let end_idx = f * hop_length + frame_size_for_unfold - 1;
+        let is_valid = sample_mask[end_idx];
+        input_features_mask[f] = is_valid;
+        if !is_valid {
+            continue;
+        }
+        let start = f * hop_length;
+        for i in 0..frame_length {
+            re[i] = padded[start + i] * window[i];
+            im[i] = 0.0;
+        }
+        for i in frame_length..fft_length {
+            re[i] = 0.0;
+            im[i] = 0.0;
+        }
+        fft_radix2(&mut re, &mut im);
+        for k in 0..num_freq_bins {
+            mag[k] = (re[k] * re[k] + im[k] * im[k]).sqrt();
+        }
+        let row = &mut input_features[f * num_mel_bins..(f + 1) * num_mel_bins];
+        for m in 0..num_mel_bins {
+            let mut sum = 0.0;
+            for k in 0..num_freq_bins {
+                sum += mag[k] * mel_filters[k * num_mel_bins + m];
+            }
+            row[m] = (sum + mel_floor).ln() as f32;
+        }
+    }
+
+    // Compute output valid soft token count after two stride-2 Conv2d layers
+    let mut m_vec = input_features_mask.clone();
+    for _ in 0..2 {
+        let t = m_vec.len();
+        let t_out = if t >= 1 { (t + 2 - 3) / 2 + 1 } else { 0 };
+        m_vec = m_vec.into_iter().step_by(2).take(t_out).collect();
+    }
+    let num_soft_tokens = m_vec.iter().filter(|&&b| b).count();
+
+    ProcessedAudio {
+        input_features,
+        input_features_mask,
+        num_frames,
+        num_mel_bins,
+        num_soft_tokens,
+    }
+}
+
+fn hertz_to_mel_htk(freq: f64) -> f64 {
+    2595.0 * (1.0 + freq / 700.0).log10()
+}
+
+fn mel_to_hertz_htk(mel: f64) -> f64 {
+    700.0 * (10.0f64.powf(mel / 2595.0) - 1.0)
+}
+
+fn build_htk_mel_filter_bank(
+    num_freq_bins: usize,
+    num_mel_filters: usize,
+    min_freq: f64,
+    max_freq: f64,
+    sampling_rate: f64,
+) -> Vec<f64> {
+    let mel_min = hertz_to_mel_htk(min_freq);
+    let mel_max = hertz_to_mel_htk(max_freq);
+    let n_pts = num_mel_filters + 2;
+    let filter_freqs: Vec<f64> = (0..n_pts)
+        .map(|i| {
+            let mel = mel_min + (mel_max - mel_min) * (i as f64) / ((n_pts - 1) as f64);
+            mel_to_hertz_htk(mel)
+        })
+        .collect();
+
+    let fft_freqs: Vec<f64> = (0..num_freq_bins)
+        .map(|k| (sampling_rate / 2.0) * (k as f64) / ((num_freq_bins - 1) as f64))
+        .collect();
+
+    let mut bank = vec![0.0f64; num_freq_bins * num_mel_filters];
+    for m in 0..num_mel_filters {
+        let f_left = filter_freqs[m];
+        let f_center = filter_freqs[m + 1];
+        let f_right = filter_freqs[m + 2];
+        let down_denom = f_center - f_left;
+        let up_denom = f_right - f_center;
+        for (k, &f) in fft_freqs.iter().enumerate() {
+            let down = if down_denom > 0.0 {
+                (f - f_left) / down_denom
+            } else {
+                0.0
+            };
+            let up = if up_denom > 0.0 {
+                (f_right - f) / up_denom
+            } else {
+                0.0
+            };
+            bank[k * num_mel_bins_or(num_mel_filters) + m] = down.min(up).max(0.0);
+        }
+    }
+    bank
+}
+
+#[inline]
+fn num_mel_bins_or(n: usize) -> usize {
+    n
+}
+
+fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two());
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let mut len = 2usize;
+    while len <= n {
+        let ang = -2.0 * PI / (len as f64);
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        let half = len / 2;
+        for i in (0..n).step_by(len) {
+            let mut w_re = 1.0;
+            let mut w_im = 0.0;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                let next_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+                w_im = next_im;
+            }
+        }
+        len <<= 1;
+    }
+}

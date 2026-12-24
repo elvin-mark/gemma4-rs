@@ -1,0 +1,5 @@
+pub mod audio;
+pub mod image;
+
+pub use audio::{decode_wav_16khz, extract_audio_features, load_wav_16khz, ProcessedAudio};
+pub use image::{get_aspect_ratio_preserving_size, preprocess_image, ProcessedImage, RgbImage};

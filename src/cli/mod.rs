@@ -1,0 +1,602 @@
+//! Command-line interface: `generate`, interactive `chat` REPL, `serve`, and `verify`.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::backend::{Backend, DevicePreference};
+use crate::error::{Error, Result};
+use crate::formats::gguf::GgufFile;
+use crate::media::{
+    extract_audio_features, load_wav_16khz, preprocess_image, ProcessedAudio, ProcessedImage,
+    RgbImage,
+};
+use crate::model::{expand_multimodal_tokens, Gemma4Model, SamplingParams};
+use crate::server;
+use crate::tokenizer::{format_chat_prompt, Tokenizer};
+
+pub fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        return Ok(());
+    }
+
+    match args[1].as_str() {
+        "generate" => cmd_generate(&args[2..]),
+        "chat" => cmd_chat(&args[2..]),
+        "serve" => cmd_serve(&args[2..]),
+        "verify" => cmd_verify(&args[2..]),
+        "-h" | "--help" | "help" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(Error::InvalidArg(format!(
+            "unknown subcommand '{other}'. Run with --help for usage."
+        ))),
+    }
+}
+
+fn print_usage() {
+    println!(
+        "gemma4 - Zero-dependency Rust inference engine for Google Gemma 4 (E2B, E4B, 26B-A4B)
+
+USAGE:
+  gemma4 generate --model <DIR> --prompt <TEXT> [OPTIONS]
+  gemma4 chat     --model <DIR> [OPTIONS]
+  gemma4 serve    --model <DIR> [--host 127.0.0.1] [--port 8080] [OPTIONS]
+  gemma4 verify   --model <DIR> --input-ids <IDS> --out-logits <BIN> [OPTIONS]
+
+COMMON OPTIONS:
+  --model <DIR>          Path to HuggingFace Gemma 4 model directory
+  --device <MODE>        auto | cpu | gpu (Vulkan compute) [default: auto]
+  --max-tokens <N>       Maximum tokens to generate [default: 128]
+  --temperature <F>      Sampling temperature (0 = greedy) [default: 0.0]
+  --top-p <F>            Nucleus sampling probability [default: 0.95]
+  --top-k <N>            Top-K sampling cutoff [default: 40]
+  --seed <N>             RNG seed [default: 42]
+
+MULTIMODAL OPTIONS (generate):
+  --image <PATH>         Attach image (PNG, BMP, PPM); repeatable
+  --audio <PATH>         Attach WAV audio; repeatable
+
+CHAT REPL COMMANDS:
+  /image <PATH>          Attach an image to the next turn
+  /audio <PATH>          Attach a WAV audio file to the next turn
+  /reset                 Clear conversation history
+  /quit                  Exit REPL"
+    );
+}
+
+fn parse_device(s: &str) -> Result<DevicePreference> {
+    match s.to_ascii_lowercase().as_str() {
+        "cpu" => Ok(DevicePreference::Cpu),
+        "gpu" | "vulkan" => Ok(DevicePreference::Gpu),
+        "auto" => Ok(DevicePreference::Auto),
+        _ => Err(Error::InvalidArg(format!("invalid --device '{s}'"))),
+    }
+}
+
+fn load_model_and_tokenizer(
+    model_path: &Path,
+    device: DevicePreference,
+) -> Result<(Gemma4Model, Tokenizer)> {
+    let t0 = Instant::now();
+    let backend = Backend::new(device)?;
+    eprintln!("Backend: {}", backend.name());
+    let is_gguf = model_path.is_file()
+        && model_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("gguf"))
+            .unwrap_or(false);
+    let model = Gemma4Model::load(model_path, backend)?;
+    let tok = if is_gguf {
+        let gguf = GgufFile::open(model_path)?;
+        Tokenizer::from_gguf(&gguf)?
+    } else {
+        Tokenizer::from_dir(
+            model_path,
+            model.config.text_config.bos_token_id,
+            model.config.eos_token_ids.clone(),
+            model.config.text_config.pad_token_id,
+        )?
+    };
+    eprintln!(
+        "Loaded model from {} in {:.2}s",
+        model_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok((model, tok))
+}
+
+fn cmd_generate(args: &[String]) -> Result<()> {
+    let mut model_dir: Option<PathBuf> = None;
+    let mut prompt = String::new();
+    let mut device = DevicePreference::Auto;
+    let mut params = SamplingParams::default();
+    let mut image_paths: Vec<PathBuf> = Vec::new();
+    let mut audio_paths: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
+            }
+            "--prompt" => {
+                i += 1;
+                prompt = req_arg(args, i, "--prompt")?.to_string();
+            }
+            "--device" => {
+                i += 1;
+                device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--max-tokens" => {
+                i += 1;
+                params.max_new_tokens = req_arg(args, i, "--max-tokens")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --max-tokens".into()))?;
+            }
+            "--temperature" => {
+                i += 1;
+                params.temperature = req_arg(args, i, "--temperature")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --temperature".into()))?;
+            }
+            "--top-p" => {
+                i += 1;
+                params.top_p = req_arg(args, i, "--top-p")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --top-p".into()))?;
+            }
+            "--top-k" => {
+                i += 1;
+                params.top_k = req_arg(args, i, "--top-k")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --top-k".into()))?;
+            }
+            "--seed" => {
+                i += 1;
+                params.seed = req_arg(args, i, "--seed")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --seed".into()))?;
+            }
+            "--image" => {
+                i += 1;
+                image_paths.push(PathBuf::from(req_arg(args, i, "--image")?));
+            }
+            "--audio" => {
+                i += 1;
+                audio_paths.push(PathBuf::from(req_arg(args, i, "--audio")?));
+            }
+            other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
+        }
+        i += 1;
+    }
+
+    let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
+    let (model, tok) = load_model_and_tokenizer(&model_dir, device)?;
+
+    let mut images = Vec::new();
+    for p in &image_paths {
+        let vc = model
+            .config
+            .vision_config
+            .as_ref()
+            .ok_or_else(|| Error::Model("model has no vision tower".into()))?;
+        let rgb = RgbImage::load_file(p)?;
+        images.push(preprocess_image(
+            &rgb,
+            vc.patch_size,
+            vc.pooling_kernel_size,
+            vc.default_output_length,
+        )?);
+    }
+
+    let mut audios = Vec::new();
+    for p in &audio_paths {
+        let ac = model
+            .config
+            .audio_config
+            .as_ref()
+            .ok_or_else(|| Error::Model("model has no audio tower".into()))?;
+        let wav = load_wav_16khz(p)?;
+        audios.push(extract_audio_features(
+            &wav,
+            ac.subsampling_conv_channels[0],
+        ));
+    }
+
+    let raw_ids = tok.encode(&prompt, true);
+    let input_ids = expand_multimodal_tokens(&raw_ids, &model.config, &images, &audios);
+
+    let t0 = Instant::now();
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let gen = model.generate(&input_ids, &images, &audios, &params, |tok_id| {
+        let s = tok.decode_token(tok_id, true);
+        let _ = write!(handle, "{s}");
+        let _ = handle.flush();
+    })?;
+    writeln!(handle)?;
+    let dt = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "Generated {} tokens in {:.2}s ({:.1} tok/s)",
+        gen.len(),
+        dt,
+        gen.len() as f64 / dt.max(1e-6)
+    );
+    Ok(())
+}
+
+fn cmd_chat(args: &[String]) -> Result<()> {
+    let mut model_dir: Option<PathBuf> = None;
+    let mut device = DevicePreference::Auto;
+    let mut params = SamplingParams::default();
+    let mut system_prompt: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
+            }
+            "--device" => {
+                i += 1;
+                device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--max-tokens" => {
+                i += 1;
+                params.max_new_tokens = req_arg(args, i, "--max-tokens")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --max-tokens".into()))?;
+            }
+            "--temperature" => {
+                i += 1;
+                params.temperature = req_arg(args, i, "--temperature")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --temperature".into()))?;
+            }
+            "--system" => {
+                i += 1;
+                system_prompt = Some(req_arg(args, i, "--system")?.to_string());
+            }
+            other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
+        }
+        i += 1;
+    }
+
+    let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
+    let (model, tok) = load_model_and_tokenizer(&model_dir, device)?;
+
+    let mut history: Vec<(String, String)> = Vec::new();
+    if let Some(sys) = &system_prompt {
+        history.push(("system".into(), sys.clone()));
+    }
+    let mut all_images: Vec<ProcessedImage> = Vec::new();
+    let mut all_audios: Vec<ProcessedAudio> = Vec::new();
+    let mut pending_media_tags = String::new();
+
+    println!(
+        "Gemma 4 Interactive Chat REPL. Commands: /image <path>, /audio <path>, /reset, /quit"
+    );
+    let stdin = io::stdin();
+    let mut line = String::new();
+
+    loop {
+        print!("\n>>> ");
+        io::stdout().flush()?;
+        line.clear();
+        if stdin.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        if trimmed == "/reset" || trimmed == "/clear" {
+            history.clear();
+            if let Some(sys) = &system_prompt {
+                history.push(("system".into(), sys.clone()));
+            }
+            all_images.clear();
+            all_audios.clear();
+            pending_media_tags.clear();
+            println!("Conversation reset.");
+            continue;
+        }
+        if let Some(path) = trimmed.strip_prefix("/image ") {
+            let vc = match &model.config.vision_config {
+                Some(vc) => vc,
+                None => {
+                    println!("Model does not have a vision tower.");
+                    continue;
+                }
+            };
+            match RgbImage::load_file(Path::new(path.trim())).and_then(|rgb| {
+                preprocess_image(
+                    &rgb,
+                    vc.patch_size,
+                    vc.pooling_kernel_size,
+                    vc.default_output_length,
+                )
+            }) {
+                Ok(img) => {
+                    println!("Attached image ({} soft tokens).", img.num_soft_tokens);
+                    all_images.push(img);
+                    pending_media_tags.push_str("<|image|>");
+                }
+                Err(e) => println!("Failed to load image: {e}"),
+            }
+            continue;
+        }
+        if let Some(path) = trimmed.strip_prefix("/audio ") {
+            let ac = match &model.config.audio_config {
+                Some(ac) => ac,
+                None => {
+                    println!("Model does not have an audio tower.");
+                    continue;
+                }
+            };
+            match load_wav_16khz(Path::new(path.trim())) {
+                Ok(wav) => {
+                    let aud = extract_audio_features(&wav, ac.subsampling_conv_channels[0]);
+                    println!("Attached audio ({} soft tokens).", aud.num_soft_tokens);
+                    all_audios.push(aud);
+                    pending_media_tags.push_str("<|audio|>");
+                }
+                Err(e) => println!("Failed to load audio: {e}"),
+            }
+            continue;
+        }
+
+        let user_content = if pending_media_tags.is_empty() {
+            trimmed.to_string()
+        } else {
+            let s = format!("{pending_media_tags}{trimmed}");
+            pending_media_tags.clear();
+            s
+        };
+        history.push(("user".into(), user_content));
+
+        let prompt = format_chat_prompt(&history);
+        let raw_ids = tok.encode(&prompt, true);
+        let input_ids = expand_multimodal_tokens(&raw_ids, &model.config, &all_images, &all_audios);
+
+        let mut reply = String::new();
+        let stdout = io::stdout();
+        let mut handle = stdout.lock();
+        let _ = model.generate(&input_ids, &all_images, &all_audios, &params, |tok_id| {
+            let s = tok.decode_token(tok_id, true);
+            reply.push_str(&s);
+            let _ = write!(handle, "{s}");
+            let _ = handle.flush();
+        })?;
+        writeln!(handle)?;
+        history.push(("assistant".into(), reply));
+    }
+
+    Ok(())
+}
+
+fn cmd_serve(args: &[String]) -> Result<()> {
+    let mut model_dir: Option<PathBuf> = None;
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut device = DevicePreference::Auto;
+    let mut model_name: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
+            }
+            "--host" => {
+                i += 1;
+                host = req_arg(args, i, "--host")?.to_string();
+            }
+            "--port" => {
+                i += 1;
+                port = req_arg(args, i, "--port")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --port".into()))?;
+            }
+            "--device" => {
+                i += 1;
+                device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--model-name" => {
+                i += 1;
+                model_name = Some(req_arg(args, i, "--model-name")?.to_string());
+            }
+            other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
+        }
+        i += 1;
+    }
+
+    let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
+    let name = model_name.unwrap_or_else(|| {
+        model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("gemma-4")
+            .to_string()
+    });
+    let (model, tok) = load_model_and_tokenizer(&model_dir, device)?;
+    server::serve(&host, port, model, tok, name)
+}
+
+/// Exact numerical verification subcommand used to cross-validate against HuggingFace `transformers`.
+fn cmd_verify(args: &[String]) -> Result<()> {
+    let mut model_dir: Option<PathBuf> = None;
+    let mut input_ids_str: Option<String> = None;
+    let mut out_logits_path: Option<PathBuf> = None;
+    let mut device = DevicePreference::Cpu;
+    let mut image_bin: Option<PathBuf> = None;
+    let mut image_pos_bin: Option<PathBuf> = None;
+    let mut max_patches: usize = 0;
+    let mut audio_bin: Option<PathBuf> = None;
+    let mut audio_mask_bin: Option<PathBuf> = None;
+    let mut audio_frames: usize = 0;
+    let mut audio_bins: usize = 0;
+    let mut decode_steps: usize = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
+            }
+            "--input-ids" => {
+                i += 1;
+                input_ids_str = Some(req_arg(args, i, "--input-ids")?.to_string());
+            }
+            "--out-logits" => {
+                i += 1;
+                out_logits_path = Some(PathBuf::from(req_arg(args, i, "--out-logits")?));
+            }
+            "--device" => {
+                i += 1;
+                device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--image-bin" => {
+                i += 1;
+                image_bin = Some(PathBuf::from(req_arg(args, i, "--image-bin")?));
+            }
+            "--image-pos-bin" => {
+                i += 1;
+                image_pos_bin = Some(PathBuf::from(req_arg(args, i, "--image-pos-bin")?));
+            }
+            "--max-patches" => {
+                i += 1;
+                max_patches = req_arg(args, i, "--max-patches")?.parse().unwrap_or(0);
+            }
+            "--audio-bin" => {
+                i += 1;
+                audio_bin = Some(PathBuf::from(req_arg(args, i, "--audio-bin")?));
+            }
+            "--audio-mask-bin" => {
+                i += 1;
+                audio_mask_bin = Some(PathBuf::from(req_arg(args, i, "--audio-mask-bin")?));
+            }
+            "--audio-frames" => {
+                i += 1;
+                audio_frames = req_arg(args, i, "--audio-frames")?.parse().unwrap_or(0);
+            }
+            "--audio-bins" => {
+                i += 1;
+                audio_bins = req_arg(args, i, "--audio-bins")?.parse().unwrap_or(0);
+            }
+            "--decode-steps" => {
+                i += 1;
+                decode_steps = req_arg(args, i, "--decode-steps")?.parse().unwrap_or(0);
+            }
+            other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
+        }
+        i += 1;
+    }
+
+    let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
+    let input_ids: Vec<u32> = input_ids_str
+        .ok_or_else(|| Error::InvalidArg("missing --input-ids".into()))?
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.trim()
+                .parse::<u32>()
+                .map_err(|_| Error::InvalidArg(format!("invalid token id '{s}'")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let out_path =
+        out_logits_path.ok_or_else(|| Error::InvalidArg("missing --out-logits".into()))?;
+
+    let backend = Backend::new(device)?;
+    eprintln!("Verify backend: {}", backend.name());
+    let model = Gemma4Model::load(&model_dir, backend)?;
+
+    let mut images = Vec::new();
+    if let (Some(p_bin), Some(pos_bin)) = (image_bin, image_pos_bin) {
+        let p_bytes = std::fs::read(&p_bin)?;
+        let pixel_values: Vec<f32> = p_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        let pos_bytes = std::fs::read(&pos_bin)?;
+        let image_position_ids: Vec<i32> = pos_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect();
+        let patch_dim = pixel_values.len() / max_patches;
+        images.push(ProcessedImage {
+            pixel_values,
+            image_position_ids,
+            max_patches,
+            patch_dim,
+            num_soft_tokens: 0,
+        });
+    }
+
+    let mut audios = Vec::new();
+    if let (Some(a_bin), Some(m_bin)) = (audio_bin, audio_mask_bin) {
+        let a_bytes = std::fs::read(&a_bin)?;
+        let input_features: Vec<f32> = a_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        let m_bytes = std::fs::read(&m_bin)?;
+        let input_features_mask: Vec<bool> = m_bytes.iter().map(|&b| b != 0).collect();
+        audios.push(ProcessedAudio {
+            input_features,
+            input_features_mask,
+            num_frames: audio_frames,
+            num_mel_bins: audio_bins,
+            num_soft_tokens: 0,
+        });
+    }
+
+    let mut cache = model.new_cache();
+    let mut logits = model.forward(&input_ids, &images, &audios, &mut cache, decode_steps == 0)?;
+
+    if decode_steps > 0 {
+        let mut all_step_logits = logits.clone();
+        for _ in 0..decode_steps {
+            let next_id = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(idx, _)| idx as u32)
+                .unwrap_or(0);
+            logits = model.forward(&[next_id], &[], &[], &mut cache, false)?;
+            all_step_logits.extend_from_slice(&logits);
+        }
+        logits = all_step_logits;
+    }
+
+    let mut out_bytes = Vec::with_capacity(logits.len() * 4);
+    for v in &logits {
+        out_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(&out_path, &out_bytes)?;
+    Ok(())
+}
+
+fn req_arg<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str> {
+    args.get(i)
+        .map(|s| s.as_str())
+        .ok_or_else(|| Error::InvalidArg(format!("missing value for {flag}")))
+}

@@ -1,0 +1,155 @@
+# gemma4-rs
+
+A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 4** models:
+- `google/gemma-4-E2B-it` (Dense + PLE + KV Sharing + Double-Wide MLP + Vision + Audio)
+- `google/gemma-4-E4B-it` (Dense + PLE + KV Sharing + Vision + Audio)
+- `google/gemma-4-26B-A4B-it` (Sparse MoE + Parallel Dense MLP + `attention_k_eq_v` + Vision Bidirectional Attention + Vision Standardization)
+
+## Architecture & Features
+
+- **Zero external Rust crate dependencies** (`Cargo.toml` has an empty `[dependencies]` table). Everything is built from scratch in Rust:
+  - JSON parser/serializer, Base64 decoder, zero-copy `mmap` **Safetensors** (`F32`/`BF16`/`F16`) and **GGUF v2/v3** (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) loaders with embedded GGUF tokenizer support
+  - HuggingFace `tokenizer.json` tokenizer & Gemma 4 chat template formatter
+  - Pure-Rust PNG (with RFC 1951 DEFLATE/zlib), BMP, and PPM image decoder + Gemma 4 aspect-ratio-preserving bicubic resizer & patchifier
+  - Pure-Rust WAV PCM decoder + radix-2 FFT + HTK Mel filterbank audio feature extractor
+  - **CPU backend**: Multi-threaded (`std::thread::scope`) with runtime-dispatched **x86_64 AVX2 + FMA** 4-row unrolled GEMV/GEMM kernels and scalar fallback
+  - **GPU backend**: Native **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` FFI and custom GLSL -> SPIR-V compute shaders (`matmul`, `matvec`, `rmsnorm`, `geglu`, `elementwise`) with persistent resident GPU weight buffers
+- **Full Gemma 4 model fidelity**:
+  - Per-Layer Embeddings (PLE), cross-layer KV sharing, interleaved sliding-window & full attention, proportional RoPE, Q/K/V RMSNorm, `attention_k_eq_v`, double-wide MLP, Top-K MoE router & experts, `layer_scalar`, final logit softcapping
+  - Full **Vision Tower** (2D axial RoPE, clippable linears, spatial average pooling, optional standardization, `embed_vision`) and **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`)
+- **CLI, Interactive REPL Chat, and OpenAI-Compatible HTTP Server** with full multimodal support (text, images, and audio).
+
+## Project Layout
+
+```text
+.
+├── .devcontainer/           # VS Code Dev Container (Rust, Vulkan, glslang, Python)
+├── Dockerfile               # Multi-stage production container (CPU + Vulkan GPU)
+├── build.rs                 # Compiles GLSL compute shaders -> SPIR-V (glslc or glslangValidator)
+├── shaders/                 # Vulkan GLSL compute shaders (matmul, matvec, rmsnorm, geglu, elementwise)
+├── src/
+│   ├── main.rs              # Minimal binary entrypoint
+│   ├── lib.rs               # Library root
+│   ├── error.rs             # Unified Error / Result
+│   ├── cli/                 # CLI subcommands (generate, chat REPL, serve, verify)
+│   ├── formats/             # Zero-dependency JSON, Base64, and mmap Safetensors loaders
+│   ├── media/               # Pure-Rust PNG/BMP/PPM image & WAV/FFT/Mel audio preprocessors
+│   ├── backend/             # Multi-threaded AVX2+FMA CPU & Vulkan 1.1+ GPU compute backends
+│   ├── model/               # Gemma 4 config, text decoder (PLE/KV-sharing/MoE), vision & audio towers
+│   ├── server/              # OpenAI-compatible HTTP/1.1 + SSE server
+│   └── tokenizer.rs         # HuggingFace tokenizer.json & Gemma 4 chat template
+├── tests/                   # Rust integration tests
+├── docs/                    # Architecture, engine internals, and performance docs
+└── scripts/                 # Transformers cross-validation & E2E multimodal test scripts
+```
+
+## Documentation
+
+- [Documentation Index](docs/README.md)
+- [Gemma 4 Model Architectures](docs/models.md) (`E2B`, `E4B`, `26B-A4B` details & formulas)
+- [Inference Engine Internals](docs/engine-internals.md) (end-to-end pipeline & module walkthrough)
+- [Performance Engineering](docs/performance.md) (CPU AVX2+FMA, Vulkan GPU shaders, optimization roadmap)
+
+## Build
+
+Requires Rust 2021 toolchain. For Vulkan GPU compute shaders, `glslc` or `glslangValidator` is used at build time (automatically falls back to CPU if unavailable).
+
+```bash
+cargo build --release
+```
+
+### Docker
+
+```bash
+# Build production image
+docker build -t gemma4-rs .
+
+# Run OpenAI-compatible server on CPU
+docker run --rm -p 8080:8080 -v /path/to/model:/model:ro \
+  gemma4-rs serve --model /model --host 0.0.0.0 --port 8080 --device cpu
+
+# Run with Vulkan GPU acceleration (/dev/dri)
+docker run --rm --device /dev/dri -p 8080:8080 -v /path/to/model:/model:ro \
+  gemma4-rs serve --model /model --host 0.0.0.0 --port 8080 --device gpu
+```
+
+### Dev Container
+
+Open the repository in VS Code / Cursor and select **Reopen in Container**. The `.devcontainer` setup installs Rust (`clippy`, `rustfmt`), `glslang-tools`, Vulkan drivers (`mesa-vulkan-drivers`, `vulkan-tools`), and Python 3, forwarding `/dev/dri` and port `8080`.
+
+## Usage
+
+### Single-Prompt Generation (CLI)
+```bash
+# Text only
+./target/release/gemma4 generate \
+  --model /path/to/gemma-4-E2B-it \
+  --prompt "Explain how Vulkan compute shaders work." \
+  --device auto --max-tokens 128
+
+# Multimodal (Image + Audio + Text)
+./target/release/gemma4 generate \
+  --model /path/to/gemma-4-E2B-it \
+  --prompt "Describe this image and transcribe the audio." \
+  --image photo.png \
+  --audio clip.wav \
+  --device gpu
+```
+
+### Interactive Chat REPL
+```bash
+./target/release/gemma4 chat --model /path/to/gemma-4-E2B-it --device auto
+```
+Inside the REPL:
+- `/image <path>` — attach a PNG/BMP/PPM image to the next turn
+- `/audio <path>` — attach a WAV audio file to the next turn
+- `/reset` — clear conversation history
+- `/quit` — exit
+
+### OpenAI-Compatible API Server
+```bash
+./target/release/gemma4 serve \
+  --model /path/to/gemma-4-E2B-it \
+  --host 127.0.0.1 --port 8080 --device auto
+```
+
+Supported endpoints:
+- `GET /health`
+- `GET /v1/models`
+- `POST /v1/completions` (streaming SSE & non-streaming)
+- `POST /v1/chat/completions` (streaming SSE & non-streaming, including `image_url` base64/file and `input_audio` base64 WAV)
+
+Example multimodal request:
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemma-4-E2B-it",
+    "stream": false,
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "What is in this image and audio?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64_PNG>"}},
+        {"type": "input_audio", "input_audio": {"data": "<BASE64_WAV>", "format": "wav"}}
+      ]
+    }]
+  }'
+```
+
+## Cross-Validation & Testing
+
+```bash
+# Rust unit tests & clippy
+cargo test
+cargo clippy --all-targets -- -D warnings
+
+# Generate dummy E2B, E4B, and 26B-A4B models and cross-validate CPU & GPU logits against HuggingFace transformers
+python3 scripts/cross_validate.py
+
+# Convert dummy E2B, E4B, and 26B-A4B models to GGUF (F32, F16, BF16, Q8_0, Q4_0, Q4_K_M) and cross-validate against llama.cpp
+python3 scripts/cross_validate_gguf.py
+
+# End-to-end multimodal tests for CLI generate, chat REPL, and OpenAI HTTP server
+python3 scripts/test_e2e_multimodal.py
+```
