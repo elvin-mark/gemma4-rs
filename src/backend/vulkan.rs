@@ -13,6 +13,7 @@ use crate::error::{Error, Result};
 
 const MATMUL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmul.spv"));
 const MATVEC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec.spv"));
+const MATVEC_QUANT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_quant.spv"));
 const RMSNORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
 const GEGLU_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/geglu.spv"));
 
@@ -60,8 +61,11 @@ const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
 
 const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x2;
+const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x1;
+const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x2;
 const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 0x20;
 const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
+const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 0x2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: VkFlags = 0x4;
 const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
@@ -353,6 +357,13 @@ struct VkSubmitInfo {
 }
 
 #[repr(C)]
+struct VkBufferCopy {
+    srcOffset: VkDeviceSize,
+    dstOffset: VkDeviceSize,
+    size: VkDeviceSize,
+}
+
+#[repr(C)]
 struct VkFenceCreateInfo {
     sType: u32,
     pNext: *const c_void,
@@ -491,6 +502,8 @@ struct VkFns {
     vkCmdPushConstants:
         unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void),
     vkCmdDispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32),
+    vkCmdCopyBuffer:
+        unsafe extern "C" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy),
     vkCreateFence: unsafe extern "C" fn(
         VkDevice,
         *const VkFenceCreateInfo,
@@ -573,6 +586,7 @@ impl VkFns {
             vkCmdBindDescriptorSets: load_sym(lib, "vkCmdBindDescriptorSets")?,
             vkCmdPushConstants: load_sym(lib, "vkCmdPushConstants")?,
             vkCmdDispatch: load_sym(lib, "vkCmdDispatch")?,
+            vkCmdCopyBuffer: load_sym(lib, "vkCmdCopyBuffer")?,
             vkCreateFence: load_sym(lib, "vkCreateFence")?,
             vkDestroyFence: load_sym(lib, "vkDestroyFence")?,
             vkWaitForFences: load_sym(lib, "vkWaitForFences")?,
@@ -602,7 +616,9 @@ unsafe impl Sync for GpuBuffer {}
 impl Drop for GpuBuffer {
     fn drop(&mut self) {
         unsafe {
-            (self.unmap_mem)(self.device, self.memory);
+            if !self.mapped.is_null() {
+                (self.unmap_mem)(self.device, self.memory);
+            }
             (self.destroy_buf)(self.device, self.buffer, ptr::null());
             (self.free_mem)(self.device, self.memory, ptr::null());
         }
@@ -622,6 +638,8 @@ pub struct VulkanBackend {
     queue: VkQueue,
     device_name: String,
     host_mem_type: u32,
+    device_mem_type: u32,
+    device_mem_is_host_visible: bool,
     desc_layout: VkDescriptorSetLayout,
     desc_pool: VkDescriptorPool,
     desc_set: VkDescriptorSet,
@@ -630,6 +648,7 @@ pub struct VulkanBackend {
     fence: VkFence,
     pl_matmul: (VkPipelineLayout, VkPipeline),
     pl_matvec: (VkPipelineLayout, VkPipeline),
+    pl_matvec_quant: (VkPipelineLayout, VkPipeline),
     pl_rmsnorm: (VkPipelineLayout, VkPipeline),
     pl_geglu: (VkPipelineLayout, VkPipeline),
     dispatch_lock: Mutex<ScratchBuffers>,
@@ -743,6 +762,18 @@ impl VulkanBackend {
                 .ok_or_else(|| {
                     Error::Backend("no HOST_VISIBLE|HOST_COHERENT memory type found".into())
                 })?;
+
+            // Prefer pure DEVICE_LOCAL VRAM on discrete GPUs (avoids 256MB BAR1 limit);
+            // fall back to DEVICE_LOCAL|HOST_VISIBLE on unified-memory GPUs, or host_mem_type.
+            let pure_dev = (0..mem_props.memoryTypeCount).find(|&i| {
+                let f = mem_props.memoryTypes[i as usize].propertyFlags;
+                (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0
+                    && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0
+            });
+            let (device_mem_type, device_mem_is_host_visible) = match pure_dev {
+                Some(idx) => (idx, false),
+                None => (host_mem_type, true),
+            };
 
             let prio = 1.0f32;
             let qci = VkDeviceQueueCreateInfo {
@@ -871,6 +902,7 @@ impl VulkanBackend {
 
             let pl_matmul = create_pipeline(&fns, device, desc_layout, MATMUL_SPV, 12)?;
             let pl_matvec = create_pipeline(&fns, device, desc_layout, MATVEC_SPV, 8)?;
+            let pl_matvec_quant = create_pipeline(&fns, device, desc_layout, MATVEC_QUANT_SPV, 20)?;
             let pl_rmsnorm = create_pipeline(&fns, device, desc_layout, RMSNORM_SPV, 16)?;
             let pl_geglu = create_pipeline(&fns, device, desc_layout, GEGLU_SPV, 8)?;
 
@@ -881,6 +913,8 @@ impl VulkanBackend {
                 queue,
                 device_name: chosen_name,
                 host_mem_type,
+                device_mem_type,
+                device_mem_is_host_visible,
                 desc_layout,
                 desc_pool,
                 desc_set,
@@ -889,6 +923,7 @@ impl VulkanBackend {
                 fence,
                 pl_matmul,
                 pl_matvec,
+                pl_matvec_quant,
                 pl_rmsnorm,
                 pl_geglu,
                 dispatch_lock: Mutex::new(ScratchBuffers {
@@ -973,11 +1008,192 @@ impl VulkanBackend {
     }
 
     pub fn create_buffer_with_data(&self, data: &[f32]) -> Result<GpuBuffer> {
-        let buf = self.create_buffer(data.len())?;
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), buf.mapped, data.len());
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+        self.create_device_buffer_bytes(bytes)
+    }
+
+    /// Upload arbitrary bytes (F32 or packed GGML quantized blocks) into DEVICE_LOCAL GPU VRAM
+    /// using a temporary staging buffer when the GPU has discrete non-host-visible VRAM.
+    pub fn create_device_buffer_bytes(&self, raw: &[u8]) -> Result<GpuBuffer> {
+        let padded_bytes = raw.len().max(64).div_ceil(4) * 4;
+        if self.device_mem_is_host_visible {
+            let buf = self.create_buffer(padded_bytes / 4)?;
+            unsafe {
+                ptr::copy_nonoverlapping(raw.as_ptr(), buf.mapped as *mut u8, raw.len());
+            }
+            return Ok(buf);
         }
-        Ok(buf)
+
+        // Discrete GPU path: allocate staging buffer (HOST_VISIBLE) + device buffer (DEVICE_LOCAL)
+        unsafe {
+            let staging = self.create_raw_buffer(
+                padded_bytes as VkDeviceSize,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                self.host_mem_type,
+                true,
+            )?;
+            ptr::copy_nonoverlapping(raw.as_ptr(), staging.mapped as *mut u8, raw.len());
+
+            let dev_buf = self.create_raw_buffer(
+                padded_bytes as VkDeviceSize,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                self.device_mem_type,
+                false,
+            )?;
+
+            let _guard = self.dispatch_lock.lock().unwrap();
+            check_vk((self.fns.vkResetCommandBuffer)(self.cmd_buf, 0))?;
+            let begin = VkCommandBufferBeginInfo {
+                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                pNext: ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                pInheritanceInfo: ptr::null(),
+            };
+            check_vk((self.fns.vkBeginCommandBuffer)(self.cmd_buf, &begin))?;
+            let region = VkBufferCopy {
+                srcOffset: 0,
+                dstOffset: 0,
+                size: padded_bytes as VkDeviceSize,
+            };
+            (self.fns.vkCmdCopyBuffer)(self.cmd_buf, staging.buffer, dev_buf.buffer, 1, &region);
+            check_vk((self.fns.vkEndCommandBuffer)(self.cmd_buf))?;
+
+            check_vk((self.fns.vkResetFences)(self.device, 1, &self.fence))?;
+            let submit = VkSubmitInfo {
+                sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                pNext: ptr::null(),
+                waitSemaphoreCount: 0,
+                pWaitSemaphores: ptr::null(),
+                pWaitDstStageMask: ptr::null(),
+                commandBufferCount: 1,
+                pCommandBuffers: &self.cmd_buf,
+                signalSemaphoreCount: 0,
+                pSignalSemaphores: ptr::null(),
+            };
+            check_vk((self.fns.vkQueueSubmit)(self.queue, 1, &submit, self.fence))?;
+            check_vk((self.fns.vkWaitForFences)(
+                self.device,
+                1,
+                &self.fence,
+                1,
+                u64::MAX,
+            ))?;
+            drop(staging);
+            Ok(dev_buf)
+        }
+    }
+
+    unsafe fn create_raw_buffer(
+        &self,
+        byte_size: VkDeviceSize,
+        usage: VkFlags,
+        mem_type: u32,
+        map: bool,
+    ) -> Result<GpuBuffer> {
+        let bci = VkBufferCreateInfo {
+            sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            size: byte_size,
+            usage,
+            sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+            queueFamilyIndexCount: 0,
+            pQueueFamilyIndices: ptr::null(),
+        };
+        let mut buffer: VkBuffer = 0;
+        check_vk((self.fns.vkCreateBuffer)(
+            self.device,
+            &bci,
+            ptr::null(),
+            &mut buffer,
+        ))?;
+
+        let mut req = VkMemoryRequirements::default();
+        (self.fns.vkGetBufferMemoryRequirements)(self.device, buffer, &mut req);
+
+        let alloc = VkMemoryAllocateInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: ptr::null(),
+            allocationSize: req.size,
+            memoryTypeIndex: mem_type,
+        };
+        let mut memory: VkDeviceMemory = 0;
+        check_vk((self.fns.vkAllocateMemory)(
+            self.device,
+            &alloc,
+            ptr::null(),
+            &mut memory,
+        ))?;
+        check_vk((self.fns.vkBindBufferMemory)(
+            self.device,
+            buffer,
+            memory,
+            0,
+        ))?;
+
+        let mapped = if map {
+            let mut mapped_ptr: *mut c_void = ptr::null_mut();
+            check_vk((self.fns.vkMapMemory)(
+                self.device,
+                memory,
+                0,
+                byte_size,
+                0,
+                &mut mapped_ptr,
+            ))?;
+            mapped_ptr as *mut f32
+        } else {
+            ptr::null_mut()
+        };
+
+        Ok(GpuBuffer {
+            device: self.device,
+            destroy_buf: self.fns.vkDestroyBuffer,
+            free_mem: self.fns.vkFreeMemory,
+            unmap_mem: self.fns.vkUnmapMemory,
+            buffer,
+            memory,
+            mapped,
+            capacity_floats: (byte_size / 4) as usize,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_nt_quantized_resident(
+        &self,
+        x: &[f32],
+        w_gpu: &GpuBuffer,
+        qtype_id: u32,
+        row_bytes: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Vec<f32>> {
+        let mut scratch = self.dispatch_lock.lock().unwrap();
+        let buf_a = self.ensure_scratch(&mut scratch.a, x.len())?.buffer;
+        let a_ptr = scratch.a.as_ref().unwrap().mapped;
+        let buf_c = self.ensure_scratch(&mut scratch.c, m * n)?.buffer;
+        let c_ptr = scratch.c.as_ref().unwrap().mapped;
+
+        unsafe {
+            ptr::copy_nonoverlapping(x.as_ptr(), a_ptr, x.len());
+            let pc = [m as u32, n as u32, k as u32, qtype_id, row_bytes as u32];
+            let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 20);
+            self.dispatch_3buf(
+                self.pl_matvec_quant,
+                buf_a,
+                w_gpu.buffer,
+                buf_c,
+                bytes,
+                n as u32,
+                m as u32,
+                1,
+            )?;
+            let mut out = vec![0.0f32; m * n];
+            ptr::copy_nonoverlapping(c_ptr, out.as_mut_ptr(), m * n);
+            Ok(out)
+        }
     }
 
     fn ensure_scratch<'a>(
@@ -1268,6 +1484,7 @@ impl Drop for VulkanBackend {
             for (layout, pl) in [
                 self.pl_matmul,
                 self.pl_matvec,
+                self.pl_matvec_quant,
                 self.pl_rmsnorm,
                 self.pl_geglu,
             ] {

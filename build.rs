@@ -31,6 +31,7 @@ fn main() {
     let shaders = [
         ("matmul.comp", "matmul.spv"),
         ("matvec.comp", "matvec.spv"),
+        ("matvec_quant.comp", "matvec_quant.spv"),
         ("rmsnorm.comp", "rmsnorm.spv"),
         ("geglu.comp", "geglu.spv"),
         ("elementwise.comp", "elementwise.spv"),

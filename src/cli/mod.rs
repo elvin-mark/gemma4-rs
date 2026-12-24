@@ -49,7 +49,7 @@ USAGE:
 
 COMMON OPTIONS:
   --model <DIR>          Path to HuggingFace Gemma 4 model directory
-  --device <MODE>        auto | cpu | gpu (Vulkan compute) [default: auto]
+  --device <MODE>        auto | cpu | gpu | cuda | vulkan [default: auto]
   --max-tokens <N>       Maximum tokens to generate [default: 128]
   --temperature <F>      Sampling temperature (0 = greedy) [default: 0.0]
   --top-p <F>            Nucleus sampling probability [default: 0.95]
@@ -71,7 +71,9 @@ CHAT REPL COMMANDS:
 fn parse_device(s: &str) -> Result<DevicePreference> {
     match s.to_ascii_lowercase().as_str() {
         "cpu" => Ok(DevicePreference::Cpu),
-        "gpu" | "vulkan" => Ok(DevicePreference::Gpu),
+        "gpu" => Ok(DevicePreference::Gpu),
+        "cuda" => Ok(DevicePreference::Cuda),
+        "vulkan" => Ok(DevicePreference::Vulkan),
         "auto" => Ok(DevicePreference::Auto),
         _ => Err(Error::InvalidArg(format!("invalid --device '{s}'"))),
     }

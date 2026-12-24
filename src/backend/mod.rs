@@ -1,23 +1,28 @@
 pub mod cpu;
+pub mod cuda;
 pub mod vulkan;
 
 use std::sync::Arc;
 
+use crate::backend::cuda::{CudaBackend, CudaBuffer};
 use crate::backend::vulkan::{GpuBuffer, VulkanBackend};
 use crate::error::Result;
-use crate::formats::gguf::{dequantize_matrix, GgmlType};
+use crate::formats::gguf::GgmlType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevicePreference {
     Cpu,
     Gpu,
+    Cuda,
+    Vulkan,
     Auto,
 }
 
-/// Compute backend: either multi-threaded AVX2/FMA CPU or Vulkan GPU compute.
+/// Compute backend: multi-threaded AVX2/FMA CPU, NVIDIA CUDA (NVRTC), or Vulkan GPU compute.
 #[derive(Clone)]
 pub enum Backend {
     Cpu { num_threads: usize },
+    Cuda(Arc<CudaBackend>),
     Vulkan(Arc<VulkanBackend>),
 }
 
@@ -27,13 +32,18 @@ pub enum WeightStorage {
     Quantized { ggml_type: GgmlType, data: Vec<u8> },
 }
 
-/// A 2D weight matrix `[out_features, in_features]` stored compactly on CPU (F32 or quantized)
-/// and optionally resident on GPU.
+enum GpuWeightBuf {
+    Cuda(Arc<CudaBuffer>),
+    Vulkan(Arc<GpuBuffer>),
+}
+
+/// A 2D weight matrix `[out_features, in_features]` stored compactly (F32 or GGML quantized)
+/// on CPU and/or resident in GPU VRAM.
 pub struct WeightMatrix {
     pub out_features: usize,
     pub in_features: usize,
     pub storage: WeightStorage,
-    gpu_buf: Option<Arc<GpuBuffer>>,
+    gpu_buf: Option<GpuWeightBuf>,
 }
 
 impl WeightMatrix {
@@ -45,7 +55,10 @@ impl WeightMatrix {
     ) -> Result<Self> {
         debug_assert_eq!(data.len(), out_features * in_features);
         let gpu_buf = match backend {
-            Backend::Vulkan(vk) => Some(Arc::new(vk.create_buffer_with_data(&data)?)),
+            Backend::Cuda(cu) => Some(GpuWeightBuf::Cuda(Arc::new(cu.create_buffer_f32(&data)?))),
+            Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan(Arc::new(
+                vk.create_buffer_with_data(&data)?,
+            ))),
             Backend::Cpu { .. } => None,
         };
         Ok(Self {
@@ -56,6 +69,7 @@ impl WeightMatrix {
         })
     }
 
+    /// Store a GGML quantized matrix natively (compressed bytes in CPU RAM and/or GPU VRAM).
     pub fn from_quantized(
         out_features: usize,
         in_features: usize,
@@ -73,11 +87,10 @@ impl WeightMatrix {
             return Self::new(out_features, in_features, data, backend);
         }
         let gpu_buf = match backend {
-            Backend::Vulkan(vk) => {
-                let mut deq = vec![0.0f32; out_features * in_features];
-                dequantize_matrix(&raw, ggml_type, out_features, in_features, &mut deq);
-                Some(Arc::new(vk.create_buffer_with_data(&deq)?))
-            }
+            Backend::Cuda(cu) => Some(GpuWeightBuf::Cuda(Arc::new(cu.create_buffer_bytes(&raw)?))),
+            Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan(Arc::new(
+                vk.create_device_buffer_bytes(&raw)?,
+            ))),
             Backend::Cpu { .. } => None,
         };
         Ok(Self {
@@ -99,14 +112,21 @@ impl Backend {
             .unwrap_or(4);
         match pref {
             DevicePreference::Cpu => Ok(Backend::Cpu { num_threads }),
-            DevicePreference::Gpu => {
-                let vk = VulkanBackend::new()?;
-                Ok(Backend::Vulkan(Arc::new(vk)))
-            }
-            DevicePreference::Auto => match VulkanBackend::new() {
-                Ok(vk) => Ok(Backend::Vulkan(Arc::new(vk))),
-                Err(_) => Ok(Backend::Cpu { num_threads }),
+            DevicePreference::Cuda => Ok(Backend::Cuda(Arc::new(CudaBackend::new()?))),
+            DevicePreference::Vulkan => Ok(Backend::Vulkan(Arc::new(VulkanBackend::new()?))),
+            DevicePreference::Gpu => match CudaBackend::new() {
+                Ok(cu) => Ok(Backend::Cuda(Arc::new(cu))),
+                Err(_) => Ok(Backend::Vulkan(Arc::new(VulkanBackend::new()?))),
             },
+            DevicePreference::Auto => {
+                if let Ok(cu) = CudaBackend::new() {
+                    Ok(Backend::Cuda(Arc::new(cu)))
+                } else if let Ok(vk) = VulkanBackend::new() {
+                    Ok(Backend::Vulkan(Arc::new(vk)))
+                } else {
+                    Ok(Backend::Cpu { num_threads })
+                }
+            }
         }
     }
 
@@ -123,12 +143,13 @@ impl Backend {
                 let simd = "scalar";
                 format!("CPU ({num_threads} threads, {simd})")
             }
+            Backend::Cuda(cu) => format!("CUDA GPU ({})", cu.device_name()),
             Backend::Vulkan(vk) => format!("Vulkan GPU ({})", vk.device_name()),
         }
     }
 
     pub fn is_gpu(&self) -> bool {
-        matches!(self, Backend::Vulkan(_))
+        !matches!(self, Backend::Cpu { .. })
     }
 
     /// Computes `out[m, n] = x[m, k] @ w[n, k]^T (+ bias)`.
@@ -137,31 +158,49 @@ impl Backend {
         let k = w.in_features;
         debug_assert_eq!(x.len(), m * k);
 
-        let mut out = match self {
-            Backend::Cpu { num_threads } => match &w.storage {
-                WeightStorage::F32(data) => cpu::matmul_nt(x, data, m, n, k, *num_threads),
-                WeightStorage::Quantized { ggml_type, data } => {
-                    cpu::matmul_nt_quantized(x, data, *ggml_type, m, n, k, *num_threads)
-                }
-            },
-            Backend::Vulkan(vk) => {
-                if let Some(gpu_w) = &w.gpu_buf {
-                    vk.matmul_nt_resident(x, gpu_w, m, n, k)
-                        .unwrap_or_else(|_| match &w.storage {
-                            WeightStorage::F32(data) => cpu::matmul_nt(x, data, m, n, k, 4),
-                            WeightStorage::Quantized { ggml_type, data } => {
-                                cpu::matmul_nt_quantized(x, data, *ggml_type, m, n, k, 4)
-                            }
-                        })
-                } else {
-                    match &w.storage {
-                        WeightStorage::F32(data) => cpu::matmul_nt(x, data, m, n, k, 4),
-                        WeightStorage::Quantized { ggml_type, data } => {
-                            cpu::matmul_nt_quantized(x, data, *ggml_type, m, n, k, 4)
-                        }
-                    }
-                }
+        let fallback_cpu = |threads: usize| match &w.storage {
+            WeightStorage::F32(data) => cpu::matmul_nt(x, data, m, n, k, threads),
+            WeightStorage::Quantized { ggml_type, data } => {
+                cpu::matmul_nt_quantized(x, data, *ggml_type, m, n, k, threads)
             }
+        };
+
+        let mut out = match self {
+            Backend::Cpu { num_threads } => fallback_cpu(*num_threads),
+            Backend::Cuda(cu) => match (&w.gpu_buf, &w.storage) {
+                (Some(GpuWeightBuf::Cuda(buf)), WeightStorage::F32(_)) => cu
+                    .matmul_nt_resident(x, buf, m, n, k)
+                    .unwrap_or_else(|_| fallback_cpu(4)),
+                (Some(GpuWeightBuf::Cuda(buf)), WeightStorage::Quantized { ggml_type, .. }) => cu
+                    .matmul_nt_quantized_resident(
+                        x,
+                        buf,
+                        *ggml_type as u32,
+                        ggml_type.row_bytes(k),
+                        m,
+                        n,
+                        k,
+                    )
+                    .unwrap_or_else(|_| fallback_cpu(4)),
+                _ => fallback_cpu(4),
+            },
+            Backend::Vulkan(vk) => match (&w.gpu_buf, &w.storage) {
+                (Some(GpuWeightBuf::Vulkan(buf)), WeightStorage::F32(_)) => vk
+                    .matmul_nt_resident(x, buf, m, n, k)
+                    .unwrap_or_else(|_| fallback_cpu(4)),
+                (Some(GpuWeightBuf::Vulkan(buf)), WeightStorage::Quantized { ggml_type, .. }) => vk
+                    .matmul_nt_quantized_resident(
+                        x,
+                        buf,
+                        *ggml_type as u32,
+                        ggml_type.row_bytes(k),
+                        m,
+                        n,
+                        k,
+                    )
+                    .unwrap_or_else(|_| fallback_cpu(4)),
+                _ => fallback_cpu(4),
+            },
         };
 
         if let Some(b) = bias {
@@ -175,16 +214,6 @@ impl Backend {
         out
     }
 
-    /// Computes `out[m, n] = x[m, k] @ w_slice[n, k]^T` for an arbitrary weight slice (e.g. MoE experts).
-    pub fn linear_raw(&self, x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
-        match self {
-            Backend::Cpu { num_threads } => cpu::matmul_nt(x, w, m, n, k, *num_threads),
-            Backend::Vulkan(vk) => vk
-                .matmul_nt_host(x, w, m, n, k)
-                .unwrap_or_else(|_| cpu::matmul_nt(x, w, m, n, k, 4)),
-        }
-    }
-
     /// Computes RMSNorm over `rows` rows of width `dim`.
     pub fn rmsnorm(
         &self,
@@ -196,6 +225,14 @@ impl Backend {
     ) -> Vec<f32> {
         match self {
             Backend::Cpu { .. } => cpu::rmsnorm(x, weight, rows, dim, eps),
+            Backend::Cuda(cu) => {
+                if rows * dim >= 4096 {
+                    cu.rmsnorm(x, weight, rows, dim, eps)
+                        .unwrap_or_else(|_| cpu::rmsnorm(x, weight, rows, dim, eps))
+                } else {
+                    cpu::rmsnorm(x, weight, rows, dim, eps)
+                }
+            }
             Backend::Vulkan(vk) => {
                 if rows * dim >= 4096 {
                     vk.rmsnorm(x, weight, rows, dim, eps)
@@ -212,6 +249,14 @@ impl Backend {
         debug_assert_eq!(gate.len(), up.len());
         match self {
             Backend::Cpu { .. } => cpu::geglu(gate, up, is_silu),
+            Backend::Cuda(cu) => {
+                if gate.len() >= 4096 {
+                    cu.geglu(gate, up, is_silu)
+                        .unwrap_or_else(|_| cpu::geglu(gate, up, is_silu))
+                } else {
+                    cpu::geglu(gate, up, is_silu)
+                }
+            }
             Backend::Vulkan(vk) => {
                 if gate.len() >= 4096 {
                     vk.geglu(gate, up, is_silu)

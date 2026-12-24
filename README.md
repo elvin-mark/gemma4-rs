@@ -13,7 +13,9 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
   - Pure-Rust PNG (with RFC 1951 DEFLATE/zlib), BMP, and PPM image decoder + Gemma 4 aspect-ratio-preserving bicubic resizer & patchifier
   - Pure-Rust WAV PCM decoder + radix-2 FFT + HTK Mel filterbank audio feature extractor
   - **CPU backend**: Multi-threaded (`std::thread::scope`) with runtime-dispatched **x86_64 AVX2 + FMA** 4-row unrolled GEMV/GEMM kernels and scalar fallback
-  - **GPU backend**: Native **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` FFI and custom GLSL -> SPIR-V compute shaders (`matmul`, `matvec`, `rmsnorm`, `geglu`, `elementwise`) with persistent resident GPU weight buffers
+  - **GPU backends**:
+    - **NVIDIA CUDA (NVRTC)** via dynamic `libcuda.so.1` + `libnvrtc.so` loading (works out of the box on **Google Colab T4/L4/A100/H100** with zero `nvcc` build dependency), with warp-shuffle quantized kernels (`F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) directly on compressed GPU VRAM weights
+    - **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` FFI with custom GLSL → SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`, `geglu`) and `DEVICE_LOCAL` VRAM staging for discrete GPUs
 - **Full Gemma 4 model fidelity**:
   - Per-Layer Embeddings (PLE), cross-layer KV sharing, interleaved sliding-window & full attention, proportional RoPE, Q/K/V RMSNorm, `attention_k_eq_v`, double-wide MLP, Top-K MoE router & experts, `layer_scalar`, final logit softcapping
   - Full **Vision Tower** (2D axial RoPE, clippable linears, spatial average pooling, optional standardization, `embed_vision`) and **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`)
@@ -56,6 +58,22 @@ Requires Rust 2021 toolchain. For Vulkan GPU compute shaders, `glslc` or `glslan
 
 ```bash
 cargo build --release
+```
+
+### Google Colab (NVIDIA T4 / L4 / A100)
+
+No `nvcc`, Vulkan ICD, or extra Rust crates are required—`gemma4` dynamically loads Colab's preinstalled `libcuda.so.1` and `libnvrtc.so` and keeps quantized GGUF weights compressed directly in GPU VRAM:
+
+```bash
+# Inside a Google Colab GPU cell:
+!curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+!source $HOME/.cargo/env && cargo build --release
+
+# Run quantized Gemma 4 on Colab's NVIDIA GPU (--device auto picks CUDA first):
+!./target/release/gemma4 generate \
+  --model /content/gemma-4-E4B-it-Q4_K_M.gguf \
+  --prompt "Explain mixture of experts in 3 sentences." \
+  --device cuda --max-tokens 128
 ```
 
 ### Docker

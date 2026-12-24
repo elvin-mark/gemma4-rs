@@ -35,23 +35,20 @@ On `x86_64`, `cpu.rs` uses `is_x86_feature_detected!("avx2") && is_x86_feature_d
 
 ---
 
-## 2. Vulkan GPU Backend Optimizations (`src/backend/vulkan.rs`, `shaders/`)
+## 2. GPU Backends: NVIDIA CUDA (`src/backend/cuda.rs`) & Vulkan (`src/backend/vulkan.rs`)
 
-### Zero-Dependency Dynamic Vulkan Loading
-- Loads `libvulkan.so.1` dynamically at runtime via `dlopen`/`dlsym`, so a single binary works across AMD (RADV), NVIDIA, Intel (ANV), and CPU-only machines (clean fallback when Vulkan is absent).
-- Automatically scores physical devices (`DISCRETE_GPU > INTEGRATED_GPU > other`) and selects a compute-capable queue family.
+### NVIDIA CUDA + NVRTC (Google Colab & Discrete NVIDIA GPUs)
+- Dynamically loads `libcuda.so.1` and `libnvrtc.so` at runtime—zero build-time `nvcc` requirement and zero external crates.
+- Detects the GPU's exact compute capability (`sm_75` T4, `sm_80` A100, `sm_89` L4, `sm_90` H100) and JIT-compiles embedded CUDA C kernels via NVRTC at startup.
+- Allocates weights directly in GPU VRAM (`cuMemAlloc_v2`) in compressed GGML quantized formats (`F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`), including all 128 MoE experts in `26B-A4B`, so `E2B` Q4 (~1.5 GB), `E4B` Q4 (~2.8 GB), and `26B-A4B` Q4 (~15 GB) fit on a single Colab T4 (16 GB) or L4 (24 GB).
+- Uses 32-thread warp-shuffle (`__shfl_down_sync`) reductions in `matvec_quant`, `matvec_f32`, and `rmsnorm_f32`, plus `16×16` shared-memory tiled GEMM in `matmul_f32`.
 
-### Resident Weight Buffers & Reusable Scratch Pool
-- **`WeightMatrix`**: Every linear projection weight is uploaded into a persistent Vulkan storage buffer **once** at model load time (`WeightMatrix::new`). During inference, weights are never re-uploaded over PCIe/host memory.
-- **Power-of-two Scratch Pool**: Input/output activation buffers (`a`, `b`, `c`) are lazily allocated and grown in powers of two inside `VulkanBackend`, avoiding per-op `vkAllocateMemory` / `vkFreeMemory` calls (which are slow and capped by driver `maxMemoryAllocationCount`).
-- **Unified Memory / Host-Coherent Mapping**: Buffers are persistently mapped (`HOST_VISIBLE | HOST_COHERENT`), enabling zero-copy CPU/GPU sharing on integrated GPUs (such as AMD Radeon Renoir) and direct writes on resizable-BAR discrete GPUs.
-
-### Specialized Compute Shaders (`shaders/*.comp`)
-Compiled to optimized SPIR-V (`-O --target-env=vulkan1.1`) at build time via `glslc` or `glslangValidator`:
-- **`matmul.comp` (Prefill, `M > 1`)**: `16×16` shared-memory tiled GEMM (`tileA[16][16]`, `tileB[16][16]`) using `fma()`. Reduces global memory reads by up to **16×** compared to naive matmul.
-- **`matvec.comp` (Decode, `M == 1`)**: Launches 1 workgroup of 64 threads per output row; threads stride across `K` in coalesced reads and perform a tree reduction in `shared float sdata[64]`. Ideal for memory-bandwidth-bound token generation.
-- **`rmsnorm.comp`**: Fused single-pass row-wise sum-of-squares reduction in shared memory + `inversesqrt` + optional scale multiplication.
-- **`geglu.comp`**: Fused `gelu_pytorch_tanh(gate) * up` and `silu(gate) * up` elementwise kernel.
+### Vulkan 1.1+ Compute (`src/backend/vulkan.rs`, `shaders/`)
+- Loads `libvulkan.so.1` dynamically at runtime and automatically prefers discrete GPUs over integrated GPUs.
+- **`DEVICE_LOCAL` VRAM Staging**: On discrete GPUs where `DEVICE_LOCAL` VRAM is not host-visible, `create_device_buffer_bytes` stages weights via a temporary `HOST_VISIBLE` buffer + `vkCmdCopyBuffer` into full-bandwidth `DEVICE_LOCAL` VRAM (avoiding the ~256 MB PCIe BAR1 limit). On unified-memory GPUs (e.g., AMD Radeon Renoir), it writes directly with zero copy.
+- **Compressed Quantized VRAM Weights (`shaders/matvec_quant.comp`)**: Uploads packed GGML quantized bytes directly to GPU VRAM and computes dot products directly from 32-bit `uint` storage buffers (zero Vulkan extension requirements).
+- **Power-of-two Scratch Pool**: Input/output activation buffers are lazily allocated and reused across dispatches.
+- **Specialized Compute Shaders**: `matmul.comp` (`16×16` tiled F32 GEMM), `matvec.comp` (64-thread shared-memory F32 GEMV), `matvec_quant.comp` (64-thread shared-memory quantized GEMV/GEMM), `rmsnorm.comp`, and `geglu.comp`.
 
 ---
 

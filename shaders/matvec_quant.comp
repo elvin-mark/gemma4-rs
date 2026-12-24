@@ -1,0 +1,273 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Computes y[N] = x[K] * W_quant[N, K]^T directly from packed GGML quantized bytes in VRAM.
+// Uses only standard 32-bit uint storage buffers (works on all Vulkan 1.1+ GPUs without extensions).
+// qtype codes match GGML:
+//   1 = F16, 2 = Q4_0, 3 = Q4_1, 6 = Q5_0, 7 = Q5_1, 8 = Q8_0,
+//   12 = Q4_K, 13 = Q5_K, 14 = Q6_K, 30 = BF16
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 2) writeonly buffer BufY { float Y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+    uint qtype;
+    uint row_bytes;
+} pc;
+
+shared float sdata[64];
+
+uint read_u8(uint byte_off) {
+    uint word = W[byte_off >> 2u];
+    uint shift = (byte_off & 3u) * 8u;
+    return (word >> shift) & 0xFFu;
+}
+
+int read_i8(uint byte_off) {
+    uint b = read_u8(byte_off);
+    return (b >= 128u) ? int(b) - 256 : int(b);
+}
+
+uint read_u16(uint byte_off) {
+    return read_u8(byte_off) | (read_u8(byte_off + 1u) << 8u);
+}
+
+uint read_u32_unaligned(uint byte_off) {
+    return read_u8(byte_off)
+         | (read_u8(byte_off + 1u) << 8u)
+         | (read_u8(byte_off + 2u) << 16u)
+         | (read_u8(byte_off + 3u) << 24u);
+}
+
+float f16_to_f32(uint h) {
+    return unpackHalf2x16(h).x;
+}
+
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16u);
+}
+
+void get_scale_min_k4(uint j, uint scales_off, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = read_u8(scales_off + j) & 63u;
+        mn = read_u8(scales_off + j + 4u) & 63u;
+    } else {
+        sc = (read_u8(scales_off + j + 4u) & 0xFu) | ((read_u8(scales_off + j - 4u) >> 6u) << 4u);
+        mn = (read_u8(scales_off + j + 4u) >> 4u) | ((read_u8(scales_off + j) >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m_idx = gl_WorkGroupID.y;
+    if (row >= pc.N || m_idx >= pc.M) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint x_base = m_idx * pc.K;
+    uint w_base = row * pc.row_bytes;
+    float sum = 0.0;
+
+    if (pc.qtype == 1u) {
+        // F16
+        for (uint k = tid; k < pc.K; k += 64u) {
+            sum = fma(X[x_base + k], f16_to_f32(read_u16(w_base + k * 2u)), sum);
+        }
+    } else if (pc.qtype == 30u) {
+        // BF16
+        for (uint k = tid; k < pc.K; k += 64u) {
+            sum = fma(X[x_base + k], bf16_to_f32(read_u16(w_base + k * 2u)), sum);
+        }
+    } else if (pc.qtype == 8u) {
+        // Q8_0: 32 elems = 2B f16 scale + 32B i8 quants (34B)
+        uint nb = pc.K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 34u;
+            float d = f16_to_f32(read_u16(boff));
+            float bsum = 0.0;
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 32u; ++i) {
+                bsum = fma(X[xb + i], float(read_i8(boff + 2u + i)), bsum);
+            }
+            sum = fma(bsum, d, sum);
+        }
+    } else if (pc.qtype == 2u) {
+        // Q4_0: 32 elems = 2B f16 scale + 16B nibbles (18B)
+        uint nb = pc.K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 18u;
+            float d = f16_to_f32(read_u16(boff));
+            float bsum = 0.0;
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 16u; ++i) {
+                uint q = read_u8(boff + 2u + i);
+                float v0 = float(int(q & 0xFu) - 8);
+                float v1 = float(int(q >> 4u) - 8);
+                bsum = fma(X[xb + i], v0, bsum);
+                bsum = fma(X[xb + i + 16u], v1, bsum);
+            }
+            sum = fma(bsum, d, sum);
+        }
+    } else if (pc.qtype == 3u) {
+        // Q4_1: 32 elems = 2B d + 2B m + 16B nibbles (20B)
+        uint nb = pc.K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 20u;
+            float d = f16_to_f32(read_u16(boff));
+            float m = f16_to_f32(read_u16(boff + 2u));
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 16u; ++i) {
+                uint q = read_u8(boff + 4u + i);
+                sum = fma(X[xb + i], float(q & 0xFu) * d + m, sum);
+                sum = fma(X[xb + i + 16u], float(q >> 4u) * d + m, sum);
+            }
+        }
+    } else if (pc.qtype == 6u) {
+        // Q5_0: 32 elems = 2B d + 4B qh + 16B qs (22B)
+        uint nb = pc.K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 22u;
+            float d = f16_to_f32(read_u16(boff));
+            uint qh = read_u32_unaligned(boff + 2u);
+            float bsum = 0.0;
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 16u; ++i) {
+                uint q = read_u8(boff + 6u + i);
+                uint xh0 = ((qh >> i) & 1u) << 4u;
+                uint xh1 = ((qh >> (i + 16u)) & 1u) << 4u;
+                float v0 = float(int((q & 0xFu) | xh0) - 16);
+                float v1 = float(int((q >> 4u) | xh1) - 16);
+                bsum = fma(X[xb + i], v0, bsum);
+                bsum = fma(X[xb + i + 16u], v1, bsum);
+            }
+            sum = fma(bsum, d, sum);
+        }
+    } else if (pc.qtype == 7u) {
+        // Q5_1: 32 elems = 2B d + 2B m + 4B qh + 16B qs (24B)
+        uint nb = pc.K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 24u;
+            float d = f16_to_f32(read_u16(boff));
+            float m = f16_to_f32(read_u16(boff + 2u));
+            uint qh = read_u32_unaligned(boff + 4u);
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 16u; ++i) {
+                uint q = read_u8(boff + 8u + i);
+                uint xh0 = ((qh >> i) & 1u) << 4u;
+                uint xh1 = ((qh >> (i + 16u)) & 1u) << 4u;
+                sum = fma(X[xb + i], float((q & 0xFu) | xh0) * d + m, sum);
+                sum = fma(X[xb + i + 16u], float((q >> 4u) | xh1) * d + m, sum);
+            }
+        }
+    } else if (pc.qtype == 12u) {
+        // Q4_K: 256 elems = 2B d + 2B dmin + 12B scales + 128B qs (144B)
+        uint nb = pc.K / 256u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 144u;
+            float d = f16_to_f32(read_u16(boff));
+            float dmin = f16_to_f32(read_u16(boff + 2u));
+            uint scales_off = boff + 4u;
+            uint qs_off = boff + 16u;
+            uint xb = x_base + b * 256u;
+            uint is_idx = 0u;
+            uint q_off = 0u;
+            for (uint j = 0u; j < 256u; j += 64u) {
+                uint sc1, m1, sc2, m2;
+                get_scale_min_k4(is_idx, scales_off, sc1, m1);
+                get_scale_min_k4(is_idx + 1u, scales_off, sc2, m2);
+                float d1 = d * float(sc1);
+                float min1 = dmin * float(m1);
+                float d2 = d * float(sc2);
+                float min2 = dmin * float(m2);
+                for (uint l = 0u; l < 32u; ++l) {
+                    uint q = read_u8(qs_off + q_off + l);
+                    sum = fma(X[xb + j + l], d1 * float(q & 0xFu) - min1, sum);
+                    sum = fma(X[xb + j + 32u + l], d2 * float(q >> 4u) - min2, sum);
+                }
+                q_off += 32u;
+                is_idx += 2u;
+            }
+        }
+    } else if (pc.qtype == 13u) {
+        // Q5_K: 256 elems = 2B d + 2B dmin + 12B scales + 32B qh + 128B qs (176B)
+        uint nb = pc.K / 256u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 176u;
+            float d = f16_to_f32(read_u16(boff));
+            float dmin = f16_to_f32(read_u16(boff + 2u));
+            uint scales_off = boff + 4u;
+            uint qh_off = boff + 16u;
+            uint qs_off = boff + 48u;
+            uint xb = x_base + b * 256u;
+            uint is_idx = 0u;
+            uint u1 = 1u;
+            uint u2 = 2u;
+            uint q_off = 0u;
+            for (uint j = 0u; j < 256u; j += 64u) {
+                uint sc1, m1, sc2, m2;
+                get_scale_min_k4(is_idx, scales_off, sc1, m1);
+                get_scale_min_k4(is_idx + 1u, scales_off, sc2, m2);
+                float d1 = d * float(sc1);
+                float min1 = dmin * float(m1);
+                float d2 = d * float(sc2);
+                float min2 = dmin * float(m2);
+                for (uint l = 0u; l < 32u; ++l) {
+                    uint q = read_u8(qs_off + q_off + l);
+                    uint qh = read_u8(qh_off + l);
+                    uint h1 = ((qh & u1) != 0u) ? 16u : 0u;
+                    uint h2 = ((qh & u2) != 0u) ? 16u : 0u;
+                    sum = fma(X[xb + j + l], d1 * float((q & 0xFu) + h1) - min1, sum);
+                    sum = fma(X[xb + j + 32u + l], d2 * float((q >> 4u) + h2) - min2, sum);
+                }
+                q_off += 32u;
+                is_idx += 2u;
+                u1 <<= 2u;
+                u2 <<= 2u;
+            }
+        }
+    } else if (pc.qtype == 14u) {
+        // Q6_K: 256 elems = 128B ql + 64B qh + 16B scales + 2B d (210B)
+        uint nb = pc.K / 256u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 210u;
+            uint ql_off = boff;
+            uint qh_off = boff + 128u;
+            uint sc_off = boff + 192u;
+            float d = f16_to_f32(read_u16(boff + 208u));
+            uint xb = x_base + b * 256u;
+            for (uint n = 0u; n < 256u; n += 128u) {
+                uint ql_s = ql_off + n / 2u;
+                uint qh_s = qh_off + n / 4u;
+                uint sc_s = sc_off + n / 16u;
+                for (uint l = 0u; l < 32u; ++l) {
+                    uint is_i = l / 16u;
+                    uint qh_b = read_u8(qh_s + l);
+                    uint ql0 = read_u8(ql_s + l);
+                    uint ql32 = read_u8(ql_s + l + 32u);
+                    int q1 = int((ql0 & 0xFu) | ((qh_b & 3u) << 4u)) - 32;
+                    int q2 = int((ql32 & 0xFu) | (((qh_b >> 2u) & 3u) << 4u)) - 32;
+                    int q3 = int((ql0 >> 4u) | (((qh_b >> 4u) & 3u) << 4u)) - 32;
+                    int q4 = int((ql32 >> 4u) | (((qh_b >> 6u) & 3u) << 4u)) - 32;
+                    sum = fma(X[xb + n + l], d * float(read_i8(sc_s + is_i)) * float(q1), sum);
+                    sum = fma(X[xb + n + l + 32u], d * float(read_i8(sc_s + is_i + 2u)) * float(q2), sum);
+                    sum = fma(X[xb + n + l + 64u], d * float(read_i8(sc_s + is_i + 4u)) * float(q3), sum);
+                    sum = fma(X[xb + n + l + 96u], d * float(read_i8(sc_s + is_i + 6u)) * float(q4), sum);
+                }
+            }
+        }
+    }
+
+    sdata[tid] = sum;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        Y[m_idx * pc.N + row] = sdata[0];
+    }
+}

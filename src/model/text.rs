@@ -98,10 +98,10 @@ struct TextMoE {
     router_proj: WeightMatrix,
     router_scale: Vec<f32>,
     per_expert_scale: Vec<f32>,
-    /// Stored flat as `[num_experts, 2 * moe_inter, hidden_size]`
-    gate_up_proj: Vec<f32>,
-    /// Stored flat as `[num_experts, hidden_size, moe_inter]`
-    down_proj: Vec<f32>,
+    /// Per-expert fused `[2 * moe_inter, hidden_size]` weights (kept compressed in GPU VRAM / CPU RAM)
+    gate_up_exps: Vec<WeightMatrix>,
+    /// Per-expert `[hidden_size, moe_inter]` weights (kept compressed in GPU VRAM / CPU RAM)
+    down_exps: Vec<WeightMatrix>,
     num_experts: usize,
     top_k: usize,
     moe_inter: usize,
@@ -236,14 +236,32 @@ impl Gemma4TextModel {
                 let router_proj = WeightMatrix::new(rps[0], rps[1], rpw, backend)?;
                 let router_scale = st.load_f32(&format!("{lp}.router.scale"))?.1;
                 let per_expert_scale = st.load_f32(&format!("{lp}.router.per_expert_scale"))?.1;
-                let (_, gate_up_proj) = st.load_f32(&format!("{lp}.experts.gate_up_proj"))?;
-                let (_, down_proj) = st.load_f32(&format!("{lp}.experts.down_proj"))?;
+                let (_, gate_up_flat) = st.load_f32(&format!("{lp}.experts.gate_up_proj"))?;
+                let (_, down_flat) = st.load_f32(&format!("{lp}.experts.down_proj"))?;
+                let gu_stride = 2 * config.moe_intermediate_size * config.hidden_size;
+                let d_stride = config.hidden_size * config.moe_intermediate_size;
+                let mut gate_up_exps = Vec::with_capacity(config.num_experts);
+                let mut down_exps = Vec::with_capacity(config.num_experts);
+                for e in 0..config.num_experts {
+                    gate_up_exps.push(WeightMatrix::new(
+                        2 * config.moe_intermediate_size,
+                        config.hidden_size,
+                        gate_up_flat[e * gu_stride..(e + 1) * gu_stride].to_vec(),
+                        backend,
+                    )?);
+                    down_exps.push(WeightMatrix::new(
+                        config.hidden_size,
+                        config.moe_intermediate_size,
+                        down_flat[e * d_stride..(e + 1) * d_stride].to_vec(),
+                        backend,
+                    )?);
+                }
                 Some(TextMoE {
                     router_proj,
                     router_scale,
                     per_expert_scale,
-                    gate_up_proj,
-                    down_proj,
+                    gate_up_exps,
+                    down_exps,
                     num_experts: config.num_experts,
                     top_k: config.top_k_experts,
                     moe_inter: config.moe_intermediate_size,
@@ -399,28 +417,80 @@ impl Gemma4TextModel {
                     vec![1.0f32; config.num_experts]
                 };
 
-                let gate_up_proj = if gguf.contains(&format!("blk.{i}.ffn_gate_up_exps.weight")) {
-                    gguf.load_f32(&format!("blk.{i}.ffn_gate_up_exps.weight"))?
-                        .1
-                } else {
-                    let g = gguf.load_f32(&format!("blk.{i}.ffn_gate_exps.weight"))?.1;
-                    let u = gguf.load_f32(&format!("blk.{i}.ffn_up_exps.weight"))?.1;
-                    let stride = config.moe_intermediate_size * config.hidden_size;
-                    let mut fused = Vec::with_capacity(g.len() + u.len());
+                let mut gate_up_exps = Vec::with_capacity(config.num_experts);
+                if gguf.contains(&format!("blk.{i}.ffn_gate_up_exps.weight")) {
+                    let (info, raw) =
+                        gguf.tensor_raw(&format!("blk.{i}.ffn_gate_up_exps.weight"))?;
+                    let rows = info.dims[1]; // 2 * moe_inter
+                    let cols = info.dims[0]; // hidden_size
+                    let exp_bytes = rows * info.ggml_type.row_bytes(cols);
                     for e in 0..config.num_experts {
-                        fused.extend_from_slice(&g[e * stride..(e + 1) * stride]);
-                        fused.extend_from_slice(&u[e * stride..(e + 1) * stride]);
+                        gate_up_exps.push(WeightMatrix::from_quantized(
+                            rows,
+                            cols,
+                            info.ggml_type,
+                            raw[e * exp_bytes..(e + 1) * exp_bytes].to_vec(),
+                            backend,
+                        )?);
                     }
-                    fused
-                };
-                let down_proj = gguf.load_f32(&format!("blk.{i}.ffn_down_exps.weight"))?.1;
+                } else {
+                    let (gi, graw) = gguf.tensor_raw(&format!("blk.{i}.ffn_gate_exps.weight"))?;
+                    let (ui, uraw) = gguf.tensor_raw(&format!("blk.{i}.ffn_up_exps.weight"))?;
+                    let rows = gi.dims[1];
+                    let cols = gi.dims[0];
+                    if gi.ggml_type == ui.ggml_type {
+                        let exp_bytes = rows * gi.ggml_type.row_bytes(cols);
+                        for e in 0..config.num_experts {
+                            let mut combined = Vec::with_capacity(exp_bytes * 2);
+                            combined.extend_from_slice(&graw[e * exp_bytes..(e + 1) * exp_bytes]);
+                            combined.extend_from_slice(&uraw[e * exp_bytes..(e + 1) * exp_bytes]);
+                            gate_up_exps.push(WeightMatrix::from_quantized(
+                                rows * 2,
+                                cols,
+                                gi.ggml_type,
+                                combined,
+                                backend,
+                            )?);
+                        }
+                    } else {
+                        let g = gguf.load_f32(&format!("blk.{i}.ffn_gate_exps.weight"))?.1;
+                        let u = gguf.load_f32(&format!("blk.{i}.ffn_up_exps.weight"))?.1;
+                        let stride = rows * cols;
+                        for e in 0..config.num_experts {
+                            let mut combined = Vec::with_capacity(stride * 2);
+                            combined.extend_from_slice(&g[e * stride..(e + 1) * stride]);
+                            combined.extend_from_slice(&u[e * stride..(e + 1) * stride]);
+                            gate_up_exps.push(WeightMatrix::new(
+                                rows * 2,
+                                cols,
+                                combined,
+                                backend,
+                            )?);
+                        }
+                    }
+                }
+
+                let (di, draw) = gguf.tensor_raw(&format!("blk.{i}.ffn_down_exps.weight"))?;
+                let d_rows = di.dims[1]; // hidden_size
+                let d_cols = di.dims[0]; // moe_inter
+                let d_exp_bytes = d_rows * di.ggml_type.row_bytes(d_cols);
+                let mut down_exps = Vec::with_capacity(config.num_experts);
+                for e in 0..config.num_experts {
+                    down_exps.push(WeightMatrix::from_quantized(
+                        d_rows,
+                        d_cols,
+                        di.ggml_type,
+                        draw[e * d_exp_bytes..(e + 1) * d_exp_bytes].to_vec(),
+                        backend,
+                    )?);
+                }
 
                 Some(TextMoE {
                     router_proj,
                     router_scale,
                     per_expert_scale,
-                    gate_up_proj,
-                    down_proj,
+                    gate_up_exps,
+                    down_exps,
                     num_experts: config.num_experts,
                     top_k: config.top_k_experts,
                     moe_inter: config.moe_intermediate_size,
@@ -855,8 +925,6 @@ impl Gemma4TextModel {
         let x2 = backend.rmsnorm(residual, Some(&moe.pre_ff_norm_2), seq_len, hidden, eps);
 
         let mut out = vec![0.0f32; seq_len * hidden];
-        let gu_stride = 2 * moe.moe_inter * hidden;
-        let d_stride = hidden * moe.moe_inter;
 
         for t in 0..seq_len {
             let probs = &mut scores[t * moe.num_experts..(t + 1) * moe.num_experts];
@@ -873,14 +941,11 @@ impl Gemma4TextModel {
 
             for (expert_idx, prob) in indexed {
                 let w = (prob / weight_sum) * moe.per_expert_scale[expert_idx];
-                let gu_w = &moe.gate_up_proj[expert_idx * gu_stride..(expert_idx + 1) * gu_stride];
-                let d_w = &moe.down_proj[expert_idx * d_stride..(expert_idx + 1) * d_stride];
-
-                let gu = backend.linear_raw(x_tok, gu_w, 1, 2 * moe.moe_inter, hidden);
+                let gu = backend.linear(x_tok, &moe.gate_up_exps[expert_idx], None, 1);
                 let gate = &gu[..moe.moe_inter];
                 let up = &gu[moe.moe_inter..];
                 let act = backend.geglu(gate, up, is_silu);
-                let exp_out = backend.linear_raw(&act, d_w, 1, hidden, moe.moe_inter);
+                let exp_out = backend.linear(&act, &moe.down_exps[expert_idx], None, 1);
                 for d in 0..hidden {
                     dst[d] += w * exp_out[d];
                 }
