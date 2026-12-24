@@ -3,6 +3,7 @@
 use crate::backend::cpu::{dot_f32, gelu_pytorch_tanh, layernorm_no_bias, silu, softmax_inplace};
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::Result;
+use crate::formats::gguf::GgufFile;
 use crate::formats::safetensors::SafeTensors;
 use crate::model::config::Gemma4AudioConfig;
 use crate::model::vision::ClippableLinear;
@@ -202,6 +203,198 @@ impl Gemma4AudioModel {
         let (op_s, op_w) = st.load_f32(&format!("{prefix}.output_proj.weight"))?;
         let output_proj = WeightMatrix::new(op_s[0], op_s[1], op_w, backend)?;
         let output_proj_bias = st.load_f32(&format!("{prefix}.output_proj.bias"))?.1;
+
+        Ok(Self {
+            config,
+            conv0,
+            conv1,
+            input_proj_linear,
+            pos_embed,
+            pos_len,
+            layers,
+            output_proj,
+            output_proj_bias,
+        })
+    }
+
+    /// Load `Gemma4AudioModel` from a `llama.cpp` `mmproj-*.gguf` file (F32, F16, BF16, Q8, Q4, etc.).
+    pub fn load_gguf(gguf: &GgufFile, backend: &Backend) -> Result<Self> {
+        let hidden_size = gguf
+            .get_meta("clip.audio.embedding_length")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(1024);
+        let num_hidden_layers = gguf
+            .get_meta("clip.audio.block_count")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(12);
+        let num_attention_heads = gguf
+            .get_meta("clip.audio.attention.head_count")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(8);
+        let conv_kernel_size = gguf
+            .get_meta("clip.audio.conv_kernel_size")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(5);
+        let attention_chunk_size = gguf
+            .get_meta("clip.audio.chunk_size")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(12);
+        let attention_context_left = gguf
+            .get_meta("clip.audio.context_left")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(13);
+
+        let (s0, w0) = gguf.load_f32("a.conv1d.0.weight")?;
+        let n0 = gguf.load_f32("a.conv1d.0.norm.weight")?.1;
+        let out_ch0 = *s0.last().unwrap_or(&128);
+        let conv0 = Conv2dLayer {
+            weight: w0,
+            out_ch: out_ch0,
+            norm_weight: n0,
+        };
+
+        let (s1, w1) = gguf.load_f32("a.conv1d.1.weight")?;
+        let n1 = gguf.load_f32("a.conv1d.1.norm.weight")?.1;
+        let out_ch1 = *s1.last().unwrap_or(&32);
+        let conv1 = Conv2dLayer {
+            weight: w1,
+            out_ch: out_ch1,
+            norm_weight: n1,
+        };
+
+        let (ip_info, ip_raw) = gguf.tensor_raw("a.input_projection.weight")?;
+        let input_proj_linear = WeightMatrix::from_quantized(
+            ip_info.dims[1],
+            ip_info.dims[0],
+            ip_info.ggml_type,
+            ip_raw.to_vec(),
+            backend,
+        )?;
+
+        let attention_context_right = 0usize;
+        let context_size =
+            attention_chunk_size + attention_context_left - 1 + attention_context_right;
+        let pos_len = context_size / 2 + 1;
+        let num_ts = hidden_size / 2;
+        let log_inc = (10_000.0f64).ln() / (num_ts.saturating_sub(1).max(1) as f64);
+        let inv_ts: Vec<f64> = (0..num_ts).map(|i| (-(i as f64) * log_inc).exp()).collect();
+        let mut pos_embed = vec![0.0f32; pos_len * hidden_size];
+        for idx in 0..pos_len {
+            let p = (context_size / 2 - idx) as f64;
+            let row = &mut pos_embed[idx * hidden_size..(idx + 1) * hidden_size];
+            for i in 0..num_ts {
+                let angle = p * inv_ts[i];
+                row[i] = angle.sin() as f32;
+                row[num_ts + i] = angle.cos() as f32;
+            }
+        }
+
+        let mut layers = Vec::with_capacity(num_hidden_layers);
+        for i in 0..num_hidden_layers {
+            let lp = format!("a.blk.{i}");
+            let feed_forward1 = AudioFeedForward {
+                ffw_layer_1: ClippableLinear::load_gguf(
+                    gguf,
+                    &format!("{lp}.ffn_up.weight"),
+                    backend,
+                )?,
+                ffw_layer_2: ClippableLinear::load_gguf(
+                    gguf,
+                    &format!("{lp}.ffn_down.weight"),
+                    backend,
+                )?,
+                pre_layer_norm: gguf.load_f32(&format!("{lp}.ffn_norm.weight"))?.1,
+                post_layer_norm: gguf.load_f32(&format!("{lp}.ffn_post_norm.weight"))?.1,
+            };
+            let feed_forward2 = AudioFeedForward {
+                ffw_layer_1: ClippableLinear::load_gguf(
+                    gguf,
+                    &format!("{lp}.ffn_up_1.weight"),
+                    backend,
+                )?,
+                ffw_layer_2: ClippableLinear::load_gguf(
+                    gguf,
+                    &format!("{lp}.ffn_down_1.weight"),
+                    backend,
+                )?,
+                pre_layer_norm: gguf.load_f32(&format!("{lp}.ffn_norm_1.weight"))?.1,
+                post_layer_norm: gguf.load_f32(&format!("{lp}.ffn_post_norm_1.weight"))?.1,
+            };
+
+            let (rk_info, rk_raw) = gguf.tensor_raw(&format!("{lp}.attn_k_rel.weight"))?;
+            let relative_k_proj = WeightMatrix::from_quantized(
+                rk_info.dims[1],
+                rk_info.dims[0],
+                rk_info.ggml_type,
+                rk_raw.to_vec(),
+                backend,
+            )?;
+            let self_attn = AudioAttention {
+                q_proj: ClippableLinear::load_gguf(gguf, &format!("{lp}.attn_q.weight"), backend)?,
+                k_proj: ClippableLinear::load_gguf(gguf, &format!("{lp}.attn_k.weight"), backend)?,
+                v_proj: ClippableLinear::load_gguf(gguf, &format!("{lp}.attn_v.weight"), backend)?,
+                post: ClippableLinear::load_gguf(gguf, &format!("{lp}.attn_out.weight"), backend)?,
+                relative_k_proj,
+                per_dim_scale: gguf.load_f32(&format!("{lp}.per_dim_scale.weight"))?.1,
+            };
+
+            // Matches llama.cpp's upstream conv_norm / norm_conv swap in GGUF
+            let lconv1d = AudioLightConv1d {
+                linear_start: ClippableLinear::load_gguf(
+                    gguf,
+                    &format!("{lp}.conv_pw1.weight"),
+                    backend,
+                )?,
+                linear_end: ClippableLinear::load_gguf(
+                    gguf,
+                    &format!("{lp}.conv_pw2.weight"),
+                    backend,
+                )?,
+                depthwise_conv1d: gguf.load_f32(&format!("{lp}.conv_dw.weight"))?.1,
+                pre_layer_norm: gguf.load_f32(&format!("{lp}.conv_norm.weight"))?.1,
+                conv_norm: gguf.load_f32(&format!("{lp}.norm_conv.weight"))?.1,
+            };
+
+            layers.push(AudioLayer {
+                feed_forward1,
+                feed_forward2,
+                self_attn,
+                lconv1d,
+                norm_pre_attn: gguf.load_f32(&format!("{lp}.attn_pre_norm.weight"))?.1,
+                norm_post_attn: gguf.load_f32(&format!("{lp}.attn_post_norm.weight"))?.1,
+                norm_out: gguf.load_f32(&format!("{lp}.ln2.weight"))?.1,
+            });
+        }
+
+        let (op_info, op_raw) = gguf.tensor_raw("a.pre_encode.out.weight")?;
+        let output_proj_dims = op_info.dims[1];
+        let output_proj = WeightMatrix::from_quantized(
+            op_info.dims[1],
+            op_info.dims[0],
+            op_info.ggml_type,
+            op_raw.to_vec(),
+            backend,
+        )?;
+        let output_proj_bias = gguf.load_f32("a.pre_encode.out.bias")?.1;
+
+        let config = Gemma4AudioConfig {
+            hidden_size,
+            num_hidden_layers,
+            num_attention_heads,
+            hidden_act: "silu".to_string(),
+            subsampling_conv_channels: [out_ch0, out_ch1],
+            conv_kernel_size,
+            residual_weight: 0.5,
+            attention_chunk_size,
+            attention_context_left,
+            attention_context_right,
+            attention_logit_cap: 50.0,
+            attention_invalid_logits_value: -1.0e9,
+            use_clipped_linears: false,
+            rms_norm_eps: 1e-6,
+            gradient_clipping: 1.0e10,
+            output_proj_dims,
+        };
 
         Ok(Self {
             config,

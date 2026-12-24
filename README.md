@@ -112,11 +112,24 @@ Open the repository in VS Code / Cursor and select **Reopen in Container**. The 
   --image photo.png \
   --audio clip.wav \
   --device gpu
+# Multimodal with GGUF + mmproj (full precision or quantized F16/BF16/Q8/Q4)
+./target/release/gemma4 generate \
+  --model /path/to/gemma-4-E2B-it-Q4_K_M.gguf \
+  --mmproj /path/to/mmproj-BF16.gguf \
+  --prompt "Describe this image and transcribe the audio." \
+  --image photo.png \
+  --audio clip.wav \
+  --device auto
 ```
 
 ### Interactive Chat REPL
 ```bash
 ./target/release/gemma4 chat --model /path/to/gemma-4-E2B-it --device auto
+# Or with GGUF + mmproj:
+./target/release/gemma4 chat \
+  --model /path/to/gemma-4-E2B-it-Q4_K_M.gguf \
+  --mmproj /path/to/mmproj-BF16.gguf \
+  --device auto
 ```
 Inside the REPL:
 - `/image <path>` — attach a PNG/BMP/PPM image to the next turn
@@ -128,6 +141,12 @@ Inside the REPL:
 ```bash
 ./target/release/gemma4 serve \
   --model /path/to/gemma-4-E2B-it \
+  --host 127.0.0.1 --port 8080 --device auto
+
+# Or with GGUF + mmproj:
+./target/release/gemma4 serve \
+  --model /path/to/gemma-4-E2B-it-Q4_K_M.gguf \
+  --mmproj /path/to/mmproj-BF16.gguf \
   --host 127.0.0.1 --port 8080 --device auto
 ```
 
@@ -167,6 +186,9 @@ python3 scripts/cross_validate.py
 
 # Convert dummy E2B, E4B, and 26B-A4B models to GGUF (F32, F16, BF16, Q8_0, Q4_0, Q4_K_M) and cross-validate against llama.cpp
 python3 scripts/cross_validate_gguf.py
+
+# Cross-validate quantized multimodal GGUF + mmproj (F32, F16, BF16, Q8_0, Q4_0, Q4_1) on CPU & GPU
+python3 scripts/cross_validate_mmproj.py
 
 # End-to-end multimodal tests for CLI generate, chat REPL, and OpenAI HTTP server
 python3 scripts/test_e2e_multimodal.py

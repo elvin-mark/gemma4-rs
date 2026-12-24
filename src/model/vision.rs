@@ -3,6 +3,7 @@
 use crate::backend::cpu::{dot_f32, softmax_inplace};
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::Result;
+use crate::formats::gguf::GgufFile;
 use crate::formats::safetensors::SafeTensors;
 use crate::model::config::Gemma4VisionConfig;
 
@@ -35,6 +36,41 @@ impl ClippableLinear {
                 .load_scalar_f32(&format!("{prefix}.output_max"))
                 .unwrap_or(f32::INFINITY);
             Some((in_min, in_max, out_min, out_max))
+        } else {
+            None
+        };
+        Ok(Self {
+            weight,
+            clip_bounds,
+        })
+    }
+
+    /// Load a linear layer from a GGUF `mmproj` file (preserving native quantized storage),
+    /// along with optional `.input_min/.input_max/.output_min/.output_max` clamp scalars.
+    pub fn load_gguf(gguf: &GgufFile, weight_name: &str, backend: &Backend) -> Result<Self> {
+        let (info, raw) = gguf.tensor_raw(weight_name)?;
+        let in_f = info.dims[0];
+        let out_f = info.dims[1];
+        let weight =
+            WeightMatrix::from_quantized(out_f, in_f, info.ggml_type, raw.to_vec(), backend)?;
+
+        let stem = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
+        let in_min_k = format!("{stem}.input_min");
+        let in_max_k = format!("{stem}.input_max");
+        let out_min_k = format!("{stem}.output_min");
+        let out_max_k = format!("{stem}.output_max");
+        let clip_bounds = if gguf.contains(&in_min_k)
+            || gguf.contains(&in_max_k)
+            || gguf.contains(&out_min_k)
+            || gguf.contains(&out_max_k)
+        {
+            Some((
+                gguf.load_scalar_f32(&in_min_k).unwrap_or(f32::NEG_INFINITY),
+                gguf.load_scalar_f32(&in_max_k).unwrap_or(f32::INFINITY),
+                gguf.load_scalar_f32(&out_min_k)
+                    .unwrap_or(f32::NEG_INFINITY),
+                gguf.load_scalar_f32(&out_max_k).unwrap_or(f32::INFINITY),
+            ))
         } else {
             None
         };
@@ -77,6 +113,23 @@ impl MultimodalEmbedder {
     pub fn load(st: &SafeTensors, prefix: &str, eps: f32, backend: &Backend) -> Result<Self> {
         let (shape, data) = st.load_f32(&format!("{prefix}.embedding_projection.weight"))?;
         let proj = WeightMatrix::new(shape[0], shape[1], data, backend)?;
+        Ok(Self { eps, proj })
+    }
+
+    pub fn load_gguf(
+        gguf: &GgufFile,
+        weight_name: &str,
+        eps: f32,
+        backend: &Backend,
+    ) -> Result<Self> {
+        let (info, raw) = gguf.tensor_raw(weight_name)?;
+        let proj = WeightMatrix::from_quantized(
+            info.dims[1],
+            info.dims[0],
+            info.ggml_type,
+            raw.to_vec(),
+            backend,
+        )?;
         Ok(Self { eps, proj })
     }
 
@@ -196,6 +249,144 @@ impl Gemma4VisionModel {
             .step_by(2)
             .map(|i| (1.0 / config.rope_theta.powf(i as f64 / spatial_dim as f64)) as f32)
             .collect();
+
+        Ok(Self {
+            config,
+            input_proj,
+            position_embedding_table,
+            layers,
+            std_bias,
+            std_scale,
+            inv_freq,
+        })
+    }
+
+    /// Load `Gemma4VisionModel` from a `llama.cpp` `mmproj-*.gguf` file (F32, F16, BF16, Q8, Q4, etc.).
+    pub fn load_gguf(gguf: &GgufFile, backend: &Backend) -> Result<Self> {
+        let hidden_size = gguf
+            .get_meta("clip.vision.embedding_length")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(768);
+        let intermediate_size = gguf
+            .get_meta("clip.vision.feed_forward_length")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(3072);
+        let num_hidden_layers = gguf
+            .get_meta("clip.vision.block_count")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(16);
+        let num_attention_heads = gguf
+            .get_meta("clip.vision.attention.head_count")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(12);
+        let num_key_value_heads = gguf
+            .get_meta("clip.vision.attention.head_count_kv")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(num_attention_heads);
+        let head_dim = gguf
+            .get_meta("clip.vision.attention.head_dim")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(hidden_size / num_attention_heads);
+        let patch_size = gguf
+            .get_meta("clip.vision.patch_size")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(16);
+        let pooling_kernel_size = gguf
+            .get_meta("clip.vision.projector.scale_factor")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(3);
+        let rms_norm_eps = gguf
+            .get_meta("clip.vision.attention.layer_norm_epsilon")
+            .and_then(|v| v.as_f32())
+            .unwrap_or(1e-6);
+        let default_output_length = gguf
+            .get_meta("clip.vision.default_output_length")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(280);
+
+        let (pe_info, pe_raw) = gguf.tensor_raw("v.patch_embd.weight")?;
+        let patch_in = 3 * patch_size * patch_size;
+        let input_proj = WeightMatrix::from_quantized(
+            hidden_size,
+            patch_in,
+            pe_info.ggml_type,
+            pe_raw.to_vec(),
+            backend,
+        )?;
+
+        let (pos_dims, position_embedding_table) = gguf.load_f32("v.position_embd.weight")?;
+        let position_embedding_size = if pos_dims.len() >= 2 {
+            pos_dims[1]
+        } else {
+            position_embedding_table.len() / (2 * hidden_size)
+        };
+
+        let mut layers = Vec::with_capacity(num_hidden_layers);
+        for i in 0..num_hidden_layers {
+            let lp = format!("v.blk.{i}");
+            layers.push(VisionLayer {
+                input_layernorm: gguf.load_f32(&format!("{lp}.ln1.weight"))?.1,
+                post_attention_layernorm: gguf.load_f32(&format!("{lp}.attn_post_norm.weight"))?.1,
+                pre_feedforward_layernorm: gguf.load_f32(&format!("{lp}.ln2.weight"))?.1,
+                post_feedforward_layernorm: gguf.load_f32(&format!("{lp}.ffn_post_norm.weight"))?.1,
+                q_proj: ClippableLinear::load_gguf(gguf, &format!("{lp}.attn_q.weight"), backend)?,
+                k_proj: ClippableLinear::load_gguf(gguf, &format!("{lp}.attn_k.weight"), backend)?,
+                v_proj: ClippableLinear::load_gguf(gguf, &format!("{lp}.attn_v.weight"), backend)?,
+                o_proj: ClippableLinear::load_gguf(
+                    gguf,
+                    &format!("{lp}.attn_out.weight"),
+                    backend,
+                )?,
+                q_norm: gguf.load_f32(&format!("{lp}.attn_q_norm.weight"))?.1,
+                k_norm: gguf.load_f32(&format!("{lp}.attn_k_norm.weight"))?.1,
+                gate_proj: ClippableLinear::load_gguf(
+                    gguf,
+                    &format!("{lp}.ffn_gate.weight"),
+                    backend,
+                )?,
+                up_proj: ClippableLinear::load_gguf(gguf, &format!("{lp}.ffn_up.weight"), backend)?,
+                down_proj: ClippableLinear::load_gguf(
+                    gguf,
+                    &format!("{lp}.ffn_down.weight"),
+                    backend,
+                )?,
+            });
+        }
+
+        let standardize = gguf.contains("v.std_bias") && gguf.contains("v.std_scale");
+        let (std_bias, std_scale) = if standardize {
+            (
+                Some(gguf.load_f32("v.std_bias")?.1),
+                Some(gguf.load_f32("v.std_scale")?.1),
+            )
+        } else {
+            (None, None)
+        };
+
+        let rope_theta = 100.0f64;
+        let spatial_dim = head_dim / 2;
+        let inv_freq: Vec<f32> = (0..spatial_dim)
+            .step_by(2)
+            .map(|i| (1.0 / rope_theta.powf(i as f64 / spatial_dim as f64)) as f32)
+            .collect();
+
+        let config = Gemma4VisionConfig {
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            hidden_activation: "gelu_pytorch_tanh".to_string(),
+            rms_norm_eps,
+            rope_theta,
+            pooling_kernel_size,
+            patch_size,
+            position_embedding_size,
+            use_clipped_linears: false,
+            standardize,
+            default_output_length,
+        };
 
         Ok(Self {
             config,

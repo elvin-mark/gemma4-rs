@@ -52,6 +52,14 @@ pub struct Gemma4Model {
 
 impl Gemma4Model {
     pub fn load(model_path: &Path, backend: Backend) -> Result<Self> {
+        Self::load_with_mmproj(model_path, None, backend)
+    }
+
+    pub fn load_with_mmproj(
+        model_path: &Path,
+        mmproj_path: Option<&Path>,
+        backend: Backend,
+    ) -> Result<Self> {
         if model_path.is_file()
             && model_path
                 .extension()
@@ -59,7 +67,7 @@ impl Gemma4Model {
                 .map(|s| s.eq_ignore_ascii_case("gguf"))
                 .unwrap_or(false)
         {
-            return Self::load_gguf(model_path, backend);
+            return Self::load_gguf_with_mmproj(model_path, mmproj_path, backend);
         }
 
         let config = Gemma4Config::from_dir(model_path)?;
@@ -129,10 +137,81 @@ impl Gemma4Model {
     }
 
     pub fn load_gguf(gguf_path: &Path, backend: Backend) -> Result<Self> {
+        Self::load_gguf_with_mmproj(gguf_path, None, backend)
+    }
+
+    pub fn load_gguf_with_mmproj(
+        gguf_path: &Path,
+        mmproj_path: Option<&Path>,
+        backend: Backend,
+    ) -> Result<Self> {
         let gguf = GgufFile::open(gguf_path)?;
-        let config = Gemma4Config::from_gguf(&gguf)?;
+        let mut config = Gemma4Config::from_gguf(&gguf)?;
+
+        // Resolve multimodal token IDs from the embedded GGUF vocabulary if present
+        if let Some(tokens) = gguf
+            .get_meta("tokenizer.ggml.tokens")
+            .and_then(|v| v.as_array())
+        {
+            for (idx, val) in tokens.iter().enumerate() {
+                match val.as_str() {
+                    Some("<|boi|>") | Some("<start_of_image>") => config.boi_token_id = idx as u32,
+                    Some("<|eoi|>") | Some("<end_of_image>") => config.eoi_token_id = idx as u32,
+                    Some("<|image|>") | Some("<image_soft_token>") => {
+                        config.image_token_id = idx as u32
+                    }
+                    Some("<|video|>") | Some("<video_soft_token>") => {
+                        config.video_token_id = idx as u32
+                    }
+                    Some("<|boa|>") | Some("<start_of_audio>") => config.boa_token_id = idx as u32,
+                    Some("<|eoa|>") | Some("<end_of_audio>") => config.eoa_token_id = idx as u32,
+                    Some("<|audio|>") | Some("<audio_soft_token>") => {
+                        config.audio_token_id = idx as u32
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let language_model =
             Gemma4TextModel::load_gguf(&gguf, config.text_config.clone(), &backend)?;
+
+        let (vision_tower, embed_vision, audio_tower, embed_audio) =
+            if let Some(mp_path) = mmproj_path {
+                let mp = GgufFile::open(mp_path)?;
+                let (vt, ev) = if mp.contains("v.patch_embd.weight") {
+                    let vt = Gemma4VisionModel::load_gguf(&mp, &backend)?;
+                    let eps = vt.config.rms_norm_eps;
+                    config.vision_config = Some(vt.config.clone());
+                    let ev = MultimodalEmbedder::load_gguf(
+                        &mp,
+                        "mm.input_projection.weight",
+                        eps,
+                        &backend,
+                    )?;
+                    (Some(vt), Some(ev))
+                } else {
+                    (None, None)
+                };
+
+                let (at, ea) = if mp.contains("a.input_projection.weight") {
+                    let at = Gemma4AudioModel::load_gguf(&mp, &backend)?;
+                    let eps = at.config.rms_norm_eps;
+                    config.audio_config = Some(at.config.clone());
+                    let ea = MultimodalEmbedder::load_gguf(
+                        &mp,
+                        "mm.a.input_projection.weight",
+                        eps,
+                        &backend,
+                    )?;
+                    (Some(at), Some(ea))
+                } else {
+                    (None, None)
+                };
+                (vt, ev, at, ea)
+            } else {
+                (None, None, None, None)
+            };
 
         let lm_head = if gguf.contains("output.weight") {
             let (info, raw) = gguf.tensor_raw("output.weight")?;
@@ -157,10 +236,10 @@ impl Gemma4Model {
         Ok(Self {
             config,
             language_model,
-            vision_tower: None,
-            embed_vision: None,
-            audio_tower: None,
-            embed_audio: None,
+            vision_tower,
+            embed_vision,
+            audio_tower,
+            embed_audio,
             lm_head,
             backend,
         })

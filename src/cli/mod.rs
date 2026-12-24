@@ -48,7 +48,8 @@ USAGE:
   gemma4 verify   --model <DIR> --input-ids <IDS> --out-logits <BIN> [OPTIONS]
 
 COMMON OPTIONS:
-  --model <DIR>          Path to HuggingFace Gemma 4 model directory
+  --model <PATH>         Path to HF model directory or GGUF file
+  --mmproj <PATH>        Optional multimodal projector GGUF (for GGUF vision/audio)
   --device <MODE>        auto | cpu | gpu | cuda | vulkan [default: auto]
   --max-tokens <N>       Maximum tokens to generate [default: 128]
   --temperature <F>      Sampling temperature (0 = greedy) [default: 0.0]
@@ -81,6 +82,7 @@ fn parse_device(s: &str) -> Result<DevicePreference> {
 
 fn load_model_and_tokenizer(
     model_path: &Path,
+    mmproj_path: Option<&Path>,
     device: DevicePreference,
 ) -> Result<(Gemma4Model, Tokenizer)> {
     let t0 = Instant::now();
@@ -92,7 +94,7 @@ fn load_model_and_tokenizer(
             .and_then(|s| s.to_str())
             .map(|s| s.eq_ignore_ascii_case("gguf"))
             .unwrap_or(false);
-    let model = Gemma4Model::load(model_path, backend)?;
+    let model = Gemma4Model::load_with_mmproj(model_path, mmproj_path, backend)?;
     let tok = if is_gguf {
         let gguf = GgufFile::open(model_path)?;
         Tokenizer::from_gguf(&gguf)?
@@ -114,6 +116,7 @@ fn load_model_and_tokenizer(
 
 fn cmd_generate(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
     let mut prompt = String::new();
     let mut device = DevicePreference::Auto;
     let mut params = SamplingParams::default();
@@ -126,6 +129,10 @@ fn cmd_generate(args: &[String]) -> Result<()> {
             "--model" => {
                 i += 1;
                 model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
+            }
+            "--mmproj" => {
+                i += 1;
+                mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
             }
             "--prompt" => {
                 i += 1;
@@ -179,7 +186,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
-    let (model, tok) = load_model_and_tokenizer(&model_dir, device)?;
+    let (model, tok) = load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), device)?;
 
     let mut images = Vec::new();
     for p in &image_paths {
@@ -235,6 +242,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
 
 fn cmd_chat(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
     let mut device = DevicePreference::Auto;
     let mut params = SamplingParams::default();
     let mut system_prompt: Option<String> = None;
@@ -245,6 +253,10 @@ fn cmd_chat(args: &[String]) -> Result<()> {
             "--model" => {
                 i += 1;
                 model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
+            }
+            "--mmproj" => {
+                i += 1;
+                mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
             }
             "--device" => {
                 i += 1;
@@ -272,7 +284,7 @@ fn cmd_chat(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
-    let (model, tok) = load_model_and_tokenizer(&model_dir, device)?;
+    let (model, tok) = load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), device)?;
 
     let mut history: Vec<(String, String)> = Vec::new();
     if let Some(sys) = &system_prompt {
@@ -389,6 +401,7 @@ fn cmd_chat(args: &[String]) -> Result<()> {
 
 fn cmd_serve(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut device = DevicePreference::Auto;
@@ -400,6 +413,10 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--model" => {
                 i += 1;
                 model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
+            }
+            "--mmproj" => {
+                i += 1;
+                mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
             }
             "--host" => {
                 i += 1;
@@ -432,13 +449,14 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             .unwrap_or("gemma-4")
             .to_string()
     });
-    let (model, tok) = load_model_and_tokenizer(&model_dir, device)?;
+    let (model, tok) = load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), device)?;
     server::serve(&host, port, model, tok, name)
 }
 
 /// Exact numerical verification subcommand used to cross-validate against HuggingFace `transformers`.
 fn cmd_verify(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
     let mut input_ids_str: Option<String> = None;
     let mut out_logits_path: Option<PathBuf> = None;
     let mut device = DevicePreference::Cpu;
@@ -457,6 +475,10 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             "--model" => {
                 i += 1;
                 model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
+            }
+            "--mmproj" => {
+                i += 1;
+                mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
             }
             "--input-ids" => {
                 i += 1;
@@ -523,7 +545,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
 
     let backend = Backend::new(device)?;
     eprintln!("Verify backend: {}", backend.name());
-    let model = Gemma4Model::load(&model_dir, backend)?;
+    let model = Gemma4Model::load_with_mmproj(&model_dir, mmproj_path.as_deref(), backend)?;
 
     let mut images = Vec::new();
     if let (Some(p_bin), Some(pos_bin)) = (image_bin, image_pos_bin) {

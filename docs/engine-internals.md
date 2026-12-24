@@ -42,7 +42,7 @@
 - **`json.rs`**: Full RFC 8259 recursive-descent JSON parser (including UTF-16 surrogate pairs) and compact JSON serializer used for `config.json`, `tokenizer.json`, Safetensors headers, and OpenAI HTTP requests/responses.
 - **`base64.rs`**: RFC 4648 base64 decoder for OpenAI API `data:image/...;base64,...` URIs and `input_audio.data` payloads.
 - **`safetensors.rs`**: Zero-copy memory-mapped (`mmap` via direct POSIX `extern "C"` FFI) loader supporting both single `model.safetensors` and sharded `model.safetensors.index.json` checkpoints. Decodes `F32`, `BF16`, and IEEE 754 `F16` (including subnormals) directly into contiguous `f32` buffers.
-- **`gguf.rs`**: Zero-copy `mmap` GGUF v2/v3 parser supporting all GGUF metadata types, embedded `tokenizer.ggml.*` vocabularies, and exact GGML block dequantizers for `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, and `Q6_K`. Passing any `.gguf` file to `--model` automatically loads both the Gemma 4 weights and embedded tokenizer.
+- **`gguf.rs`**: Zero-copy `mmap` GGUF v2/v3 parser supporting all GGUF metadata types, embedded `tokenizer.ggml.*` vocabularies, and exact GGML block dequantizers for `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, and `Q6_K`. Passing any `.gguf` file to `--model` automatically loads both the Gemma 4 weights and embedded tokenizer, and passing `--mmproj <PATH>` loads companion `llama.cpp` Gemma 4 Vision (`gemma4v`) and Audio (`gemma4a`) multimodal projector GGUFs (including quantized `mmproj` weights).
 
 ### `src/media/` — Multimodal Preprocessing
 - **`image.rs`**:
