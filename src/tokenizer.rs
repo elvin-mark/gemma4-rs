@@ -90,6 +90,15 @@ impl Tokenizer {
             .and_then(|v| v.as_usize())
             .unwrap_or(0) as u32;
 
+        let mut eos_token_ids = vec![eos_token_id];
+        for stop_tok in ["<turn|>", "<end_of_turn>"] {
+            if let Some(&id) = token_to_id.get(stop_tok) {
+                if !eos_token_ids.contains(&id) {
+                    eos_token_ids.push(id);
+                }
+            }
+        }
+
         let use_metaspace = token_to_id.keys().any(|k| k.starts_with('▁'));
 
         Ok(Self {
@@ -100,7 +109,7 @@ impl Tokenizer {
             merges,
             use_metaspace,
             bos_token_id,
-            eos_token_ids: vec![eos_token_id],
+            eos_token_ids,
             pad_token_id,
         })
     }
@@ -394,7 +403,7 @@ impl Tokenizer {
     }
 }
 
-/// Format a list of `(role, content)` turns into a Gemma 4 instruction prompt.
+/// Format a list of `(role, content)` turns into the official Gemma 4 instruction prompt.
 pub fn format_chat_prompt(messages: &[(String, String)]) -> String {
     let mut prompt = String::new();
     for (role, content) in messages {
@@ -403,10 +412,8 @@ pub fn format_chat_prompt(messages: &[(String, String)]) -> String {
             "system" => "system",
             _ => "user",
         };
-        prompt.push_str(&format!(
-            "<start_of_turn>{gemma_role}\n{content}<end_of_turn>\n"
-        ));
+        prompt.push_str(&format!("<|turn>{gemma_role}\n{content}<turn|>\n"));
     }
-    prompt.push_str("<start_of_turn>model\n");
+    prompt.push_str("<|turn>model\n<|channel>thought\n<channel|>");
     prompt
 }

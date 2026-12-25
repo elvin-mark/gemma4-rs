@@ -54,21 +54,25 @@ fn tokenizer_handles_special_tokens_and_chat_template() {
             {"id": 0, "content": "<pad>", "special": true},
             {"id": 1, "content": "<eos>", "special": true},
             {"id": 2, "content": "<bos>", "special": true},
-            {"id": 10, "content": "<start_of_turn>", "special": true},
-            {"id": 11, "content": "<end_of_turn>", "special": true}
+            {"id": 105, "content": "<|turn>", "special": true},
+            {"id": 106, "content": "<turn|>", "special": true},
+            {"id": 107, "content": "<|channel>", "special": true},
+            {"id": 108, "content": "<channel|>", "special": true}
         ],
         "model": {
             "type": "BPE",
-            "vocab": {"<pad>": 0, "<eos>": 1, "<bos>": 2, "h": 3, "i": 4, "\n": 5, "u": 6, "s": 7, "e": 8, "r": 9, "m": 12, "o": 13, "d": 14, "l": 15},
+            "vocab": {"<pad>": 0, "<eos>": 1, "<bos>": 2, "h": 3, "i": 4, "\n": 5, "u": 6, "s": 7, "e": 8, "r": 9, "m": 12, "o": 13, "d": 14, "l": 15, "t": 16, "g": 17},
             "merges": []
         }
     }"#;
-    let tok = Tokenizer::from_json_str(tok_json, 2, vec![1, 11], 0).unwrap();
+    let tok = Tokenizer::from_json_str(tok_json, 2, vec![1, 106], 0).unwrap();
     let prompt = format_chat_prompt(&[("user".into(), "hi".into())]);
     let ids = tok.encode(&prompt, true);
     assert_eq!(ids[0], 2); // <bos>
-    assert_eq!(ids[1], 10); // <start_of_turn>
-    assert!(ids.contains(&11)); // <end_of_turn>
+    assert_eq!(ids[1], 105); // <|turn>
+    assert!(ids.contains(&106)); // <turn|>
+    assert!(ids.contains(&107)); // <|channel>
+    assert!(ids.contains(&108)); // <channel|>
     assert_eq!(tok.decode(&[3, 4], true), "hi");
 }
 

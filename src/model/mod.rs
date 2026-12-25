@@ -155,18 +155,35 @@ impl Gemma4Model {
         {
             for (idx, val) in tokens.iter().enumerate() {
                 match val.as_str() {
-                    Some("<|boi|>") | Some("<start_of_image>") => config.boi_token_id = idx as u32,
-                    Some("<|eoi|>") | Some("<end_of_image>") => config.eoi_token_id = idx as u32,
+                    Some("<|image>") | Some("<|boi|>") | Some("<start_of_image>") => {
+                        config.boi_token_id = idx as u32
+                    }
+                    Some("<image|>") | Some("<|eoi|>") | Some("<end_of_image>") => {
+                        config.eoi_token_id = idx as u32
+                    }
                     Some("<|image|>") | Some("<image_soft_token>") => {
                         config.image_token_id = idx as u32
                     }
                     Some("<|video|>") | Some("<video_soft_token>") => {
                         config.video_token_id = idx as u32
                     }
-                    Some("<|boa|>") | Some("<start_of_audio>") => config.boa_token_id = idx as u32,
-                    Some("<|eoa|>") | Some("<end_of_audio>") => config.eoa_token_id = idx as u32,
+                    Some("<|audio>") | Some("<|boa|>") | Some("<start_of_audio>") => {
+                        config.boa_token_id = idx as u32
+                    }
+                    Some("<audio|>") | Some("<|eoa|>") | Some("<end_of_audio>") => {
+                        config.eoa_token_id = idx as u32
+                    }
                     Some("<|audio|>") | Some("<audio_soft_token>") => {
                         config.audio_token_id = idx as u32
+                    }
+                    Some("<turn|>") | Some("<end_of_turn>") => {
+                        let id = idx as u32;
+                        if !config.eos_token_ids.contains(&id) {
+                            config.eos_token_ids.push(id);
+                        }
+                        if !config.text_config.eos_token_ids.contains(&id) {
+                            config.text_config.eos_token_ids.push(id);
+                        }
                     }
                     _ => {}
                 }

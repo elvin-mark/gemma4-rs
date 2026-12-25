@@ -122,6 +122,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let mut params = SamplingParams::default();
     let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut audio_paths: Vec<PathBuf> = Vec::new();
+    let mut raw_prompt = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -180,6 +181,9 @@ fn cmd_generate(args: &[String]) -> Result<()> {
                 i += 1;
                 audio_paths.push(PathBuf::from(req_arg(args, i, "--audio")?));
             }
+            "--raw" => {
+                raw_prompt = true;
+            }
             other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
         }
         i += 1;
@@ -218,7 +222,25 @@ fn cmd_generate(args: &[String]) -> Result<()> {
         ));
     }
 
-    let raw_ids = tok.encode(&prompt, true);
+    let formatted_prompt = if raw_prompt {
+        prompt.clone()
+    } else {
+        let mut user_content = String::new();
+        if !images.is_empty() && !prompt.contains("<|image|>") {
+            for _ in 0..images.len() {
+                user_content.push_str("\n\n<|image|>\n\n");
+            }
+        }
+        if !audios.is_empty() && !prompt.contains("<|audio|>") {
+            for _ in 0..audios.len() {
+                user_content.push_str("<|audio|>");
+            }
+        }
+        user_content.push_str(&prompt);
+        format_chat_prompt(&[("user".to_string(), user_content)])
+    };
+
+    let raw_ids = tok.encode(&formatted_prompt, true);
     let input_ids = expand_multimodal_tokens(&raw_ids, &model.config, &images, &audios);
 
     let t0 = Instant::now();
