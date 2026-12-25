@@ -97,30 +97,142 @@ fn image_and_audio_preprocessors_produce_expected_shapes() {
 }
 
 #[test]
-fn cpu_and_gpu_backends_match_if_vulkan_available() {
+fn cpu_and_gpu_backends_match_if_gpu_available() {
+    use gemma4_rs::formats::gguf::GgmlType;
+
     let cpu = Backend::new(DevicePreference::Cpu).unwrap();
     let Ok(gpu) = Backend::new(DevicePreference::Gpu) else {
-        return; // Skip GPU parity check on machines without Vulkan
+        return; // Skip GPU parity check on machines without CUDA/Vulkan
+    };
+    eprintln!("Testing GPU parity on: {}", gpu.name());
+
+    let check = |name: &str, a: &[f32], b: &[f32], tol: f32| {
+        assert_eq!(a.len(), b.len(), "{name}: length mismatch");
+        let max_diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= tol,
+            "{name}: CPU/GPU mismatch max_diff={max_diff} (tol={tol}) cpu[..4]={:?} gpu[..4]={:?}",
+            &a[..a.len().min(4)],
+            &b[..b.len().min(4)]
+        );
+        eprintln!("  [PASS] {name}: max_diff={max_diff:.2e}");
     };
 
-    let m = 4;
-    let n = 32;
-    let k = 64;
-    let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.11).sin()).collect();
-    let w_data: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.07).cos()).collect();
+    // 1. F32 matvec (m=1) & matmul (m=17, non-multiple of 16)
+    for (m, n, k) in [(1, 128, 2816), (17, 128, 2816), (64, 768, 768)] {
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let w_data: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let w_cpu = WeightMatrix::new(n, k, w_data.clone(), &cpu).unwrap();
+        let w_gpu = WeightMatrix::new(n, k, w_data, &gpu).unwrap();
+        check(
+            &format!("f32_linear({m}x{n}x{k})"),
+            &cpu.linear(&x, &w_cpu, None, m),
+            &gpu.linear(&x, &w_gpu, None, m),
+            1e-3,
+        );
+    }
 
-    let w_cpu = WeightMatrix::new(n, k, w_data.clone(), &cpu).unwrap();
-    let w_gpu = WeightMatrix::new(n, k, w_data, &gpu).unwrap();
+    // 2. Q4_0 packed slices (MoE experts with non-zero byte_offset)
+    {
+        let num_experts = 16usize;
+        let out_f = 64usize;
+        let in_f = 704usize;
+        let slice_bytes = out_f * GgmlType::Q4_0.row_bytes(in_f);
+        let mut raw = vec![0u8; num_experts * slice_bytes];
+        for (i, b) in raw.iter_mut().enumerate() {
+            // Deterministic non-NaN f16 scale (0x3800 = 0.5) at every 18-byte block start
+            let off = i % 18;
+            *b = match off {
+                0 => 0x00,
+                1 => 0x38,
+                _ => ((i * 37 + 13) & 0xFF) as u8,
+            };
+        }
+        let exps_cpu = WeightMatrix::from_quantized_packed_slices(
+            num_experts,
+            out_f,
+            in_f,
+            GgmlType::Q4_0,
+            &raw,
+            &cpu,
+        )
+        .unwrap();
+        let exps_gpu = WeightMatrix::from_quantized_packed_slices(
+            num_experts,
+            out_f,
+            in_f,
+            GgmlType::Q4_0,
+            &raw,
+            &gpu,
+        )
+        .unwrap();
+        let x: Vec<f32> = (0..in_f).map(|i| ((i as f32) * 0.03).sin()).collect();
+        for e in [0, 1, 7, 15] {
+            check(
+                &format!("q4_0_packed_slice[expert={e}]"),
+                &cpu.linear(&x, &exps_cpu[e], None, 1),
+                &gpu.linear(&x, &exps_gpu[e], None, 1),
+                1e-3,
+            );
+        }
+    }
 
-    let out_cpu = cpu.linear(&x, &w_cpu, None, m);
-    let out_gpu = gpu.linear(&x, &w_gpu, None, m);
-    let max_diff = out_cpu
-        .iter()
-        .zip(out_gpu.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        max_diff < 1e-4,
-        "CPU/GPU matmul mismatch: max_diff={max_diff}"
-    );
+    // 3. Q8_0 multi-row (vision / lm_head)
+    {
+        let (m, n, k) = (17, 128, 768);
+        let raw_bytes = n * GgmlType::Q8_0.row_bytes(k);
+        let mut raw = vec![0u8; raw_bytes];
+        for (i, b) in raw.iter_mut().enumerate() {
+            let off = i % 34;
+            *b = match off {
+                0 => 0x00,
+                1 => 0x34,
+                _ => ((i * 29 + 7) & 0xFF) as u8,
+            };
+        }
+        let w_cpu = WeightMatrix::from_quantized(n, k, GgmlType::Q8_0, raw.clone(), &cpu).unwrap();
+        let w_gpu = WeightMatrix::from_quantized(n, k, GgmlType::Q8_0, raw, &gpu).unwrap();
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.05).cos()).collect();
+        check(
+            "q8_0_linear(17x128x768)",
+            &cpu.linear(&x, &w_cpu, None, m),
+            &gpu.linear(&x, &w_gpu, None, m),
+            1e-3,
+        );
+    }
+
+    // 4. RMSNorm (rows * dim >= 4096) with & without weight
+    for with_w in [false, true] {
+        let (rows, dim) = (16, 2816);
+        let x: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32) * 0.013).sin())
+            .collect();
+        let w: Vec<f32> = (0..dim)
+            .map(|i| 1.0 + ((i as f32) * 0.02).cos() * 0.1)
+            .collect();
+        let w_opt = if with_w { Some(w.as_slice()) } else { None };
+        check(
+            &format!("rmsnorm(with_w={with_w})"),
+            &cpu.rmsnorm(&x, w_opt, rows, dim, 1e-6),
+            &gpu.rmsnorm(&x, w_opt, rows, dim, 1e-6),
+            1e-4,
+        );
+    }
+
+    // 5. GeGLU (len >= 4096)
+    {
+        let len = 8192;
+        let g: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.01).sin() * 2.0).collect();
+        let u: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.02).cos()).collect();
+        check(
+            "geglu(gelu)",
+            &cpu.geglu(&g, &u, false),
+            &gpu.geglu(&g, &u, false),
+            1e-4,
+        );
+    }
 }

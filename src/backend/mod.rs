@@ -242,7 +242,10 @@ impl Backend {
             Backend::Cuda(cu) => match (&w.gpu_buf, &w.storage) {
                 (Some(GpuWeightBuf::Cuda { buf, byte_offset }), WeightStorage::F32(_)) => cu
                     .matmul_nt_resident(x, buf, *byte_offset, m, n, k)
-                    .unwrap_or_else(|_| fallback_cpu(4)),
+                    .unwrap_or_else(|e| {
+                        eprintln!("[CUDA fallback f32 {m}x{n}x{k}]: {e}");
+                        fallback_cpu(4)
+                    }),
                 (
                     Some(GpuWeightBuf::Cuda { buf, byte_offset }),
                     WeightStorage::Quantized { ggml_type, .. },
@@ -257,7 +260,10 @@ impl Backend {
                         n,
                         k,
                     )
-                    .unwrap_or_else(|_| fallback_cpu(4)),
+                    .unwrap_or_else(|e| {
+                        eprintln!("[CUDA fallback {ggml_type:?} {m}x{n}x{k}]: {e}");
+                        fallback_cpu(4)
+                    }),
                 _ => fallback_cpu(4),
             },
             Backend::Vulkan(vk) => match (&w.gpu_buf, &w.storage) {
@@ -303,8 +309,10 @@ impl Backend {
             Backend::Cpu { .. } => cpu::rmsnorm(x, weight, rows, dim, eps),
             Backend::Cuda(cu) => {
                 if rows * dim >= 4096 {
-                    cu.rmsnorm(x, weight, rows, dim, eps)
-                        .unwrap_or_else(|_| cpu::rmsnorm(x, weight, rows, dim, eps))
+                    cu.rmsnorm(x, weight, rows, dim, eps).unwrap_or_else(|e| {
+                        eprintln!("[CUDA fallback rmsnorm {rows}x{dim}]: {e}");
+                        cpu::rmsnorm(x, weight, rows, dim, eps)
+                    })
                 } else {
                     cpu::rmsnorm(x, weight, rows, dim, eps)
                 }
@@ -327,8 +335,10 @@ impl Backend {
             Backend::Cpu { .. } => cpu::geglu(gate, up, is_silu),
             Backend::Cuda(cu) => {
                 if gate.len() >= 4096 {
-                    cu.geglu(gate, up, is_silu)
-                        .unwrap_or_else(|_| cpu::geglu(gate, up, is_silu))
+                    cu.geglu(gate, up, is_silu).unwrap_or_else(|e| {
+                        eprintln!("[CUDA fallback geglu len={}]: {e}", gate.len());
+                        cpu::geglu(gate, up, is_silu)
+                    })
                 } else {
                     cpu::geglu(gate, up, is_silu)
                 }
