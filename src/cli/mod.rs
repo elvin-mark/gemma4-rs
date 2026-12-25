@@ -55,6 +55,7 @@ COMMON OPTIONS:
   --mtp <PATH>           Optional Gemma 4 MTP drafter GGUF (gemma4-assistant) for speculative decode
   --mtp-steps <N>        Draft tokens per speculative step [default: 4]
   --device <MODE>        auto | cpu | gpu | cuda | vulkan [default: auto]
+  --ctx-size, -c <N>     Maximum context length [default: model max_position_embeddings]
   --max-tokens <N>       Maximum tokens to generate [default: 128]
   --temperature <F>      Sampling temperature (0 = greedy) [default: 0.0]
   --top-p <F>            Nucleus sampling probability [default: 0.95]
@@ -135,6 +136,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let mut mtp_path: Option<PathBuf> = None;
     let mut prompt = String::new();
     let mut device = DevicePreference::Auto;
+    let mut ctx_size: Option<usize> = None;
     let mut params = SamplingParams::default();
     let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut audio_paths: Vec<PathBuf> = Vec::new();
@@ -169,6 +171,14 @@ fn cmd_generate(args: &[String]) -> Result<()> {
             "--device" => {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--ctx-size" | "-c" => {
+                i += 1;
+                ctx_size = Some(
+                    req_arg(args, i, "--ctx-size")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
+                );
             }
             "--max-tokens" => {
                 i += 1;
@@ -227,12 +237,15 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
-    let (model, tok) = load_model_and_tokenizer(
+    let (mut model, tok) = load_model_and_tokenizer(
         &model_dir,
         mmproj_path.as_deref(),
         mtp_path.as_deref(),
         device,
     )?;
+    if let Some(c) = ctx_size {
+        model.set_ctx_size(c)?;
+    }
 
     let mut images = Vec::new();
     for p in &image_paths {
@@ -469,6 +482,7 @@ fn cmd_chat(args: &[String]) -> Result<()> {
     let mut mmproj_path: Option<PathBuf> = None;
     let mut mtp_path: Option<PathBuf> = None;
     let mut device = DevicePreference::Auto;
+    let mut ctx_size: Option<usize> = None;
     let mut params = SamplingParams::default();
     let mut system_prompt: Option<String> = None;
     let mut image_tokens: Option<usize> = None;
@@ -497,6 +511,14 @@ fn cmd_chat(args: &[String]) -> Result<()> {
             "--device" => {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--ctx-size" | "-c" => {
+                i += 1;
+                ctx_size = Some(
+                    req_arg(args, i, "--ctx-size")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
+                );
             }
             "--max-tokens" => {
                 i += 1;
@@ -530,12 +552,15 @@ fn cmd_chat(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
-    let (model, tok) = load_model_and_tokenizer(
+    let (mut model, tok) = load_model_and_tokenizer(
         &model_dir,
         mmproj_path.as_deref(),
         mtp_path.as_deref(),
         device,
     )?;
+    if let Some(c) = ctx_size {
+        model.set_ctx_size(c)?;
+    }
 
     let mut history: Vec<(String, String)> = Vec::new();
     if let Some(sys) = &system_prompt {
@@ -657,6 +682,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut device = DevicePreference::Auto;
+    let mut ctx_size: Option<usize> = None;
     let mut model_name: Option<String> = None;
 
     let mut i = 0;
@@ -688,6 +714,14 @@ fn cmd_serve(args: &[String]) -> Result<()> {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
             }
+            "--ctx-size" | "-c" => {
+                i += 1;
+                ctx_size = Some(
+                    req_arg(args, i, "--ctx-size")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
+                );
+            }
             "--model-name" => {
                 i += 1;
                 model_name = Some(req_arg(args, i, "--model-name")?.to_string());
@@ -705,12 +739,15 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             .unwrap_or("gemma-4")
             .to_string()
     });
-    let (model, tok) = load_model_and_tokenizer(
+    let (mut model, tok) = load_model_and_tokenizer(
         &model_dir,
         mmproj_path.as_deref(),
         mtp_path.as_deref(),
         device,
     )?;
+    if let Some(c) = ctx_size {
+        model.set_ctx_size(c)?;
+    }
     server::serve(&host, port, model, tok, name)
 }
 

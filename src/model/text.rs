@@ -41,8 +41,11 @@ impl GpuNorm {
     }
 }
 
-/// Per-layer KV cache storing `[seq_len, num_kv_heads * head_dim]` contiguous f32 tensors
-/// in host RAM (CPU/Vulkan) or directly in GPU VRAM (CUDA).
+/// Per-layer KV cache storing `[slots, num_kv_heads * head_dim]` tensors
+/// in host RAM (CPU/Vulkan/Metal) or F16 directly in GPU VRAM (CUDA).
+///
+/// Sliding-window layers use a fixed-size circular ring buffer (`ring_cap > 0`,
+/// sized to `sliding_window + prefill_margin`) so KV memory stays O(1) at 32K–256K context.
 #[derive(Debug)]
 pub struct LayerKvCache {
     pub k: Vec<f32>,
@@ -52,10 +55,14 @@ pub struct LayerKvCache {
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub seq_len: usize,
+    /// `0` for linear (full-attention) cache; `> 0` for circular sliding-window ring buffer capacity.
+    pub ring_cap: usize,
+    /// Sliding window size (`0` for full-attention layers).
+    pub sliding_window: usize,
 }
 
 impl LayerKvCache {
-    fn new(num_kv_heads: usize, head_dim: usize) -> Self {
+    fn new(num_kv_heads: usize, head_dim: usize, sliding_window: usize, ring_cap: usize) -> Self {
         Self {
             k: Vec::new(),
             v: Vec::new(),
@@ -64,12 +71,36 @@ impl LayerKvCache {
             num_kv_heads,
             head_dim,
             seq_len: 0,
+            ring_cap,
+            sliding_window,
         }
     }
 
     fn append(&mut self, new_k: &[f32], new_v: &[f32], add_tokens: usize) {
-        self.k.extend_from_slice(new_k);
-        self.v.extend_from_slice(new_v);
+        if self.ring_cap == 0 {
+            self.k.extend_from_slice(new_k);
+            self.v.extend_from_slice(new_v);
+        } else {
+            let kv_dim = self.num_kv_heads * self.head_dim;
+            // On initial prefill (`seq_len == 0`), expand ring if a single multimodal prompt exceeds default margin.
+            if self.seq_len == 0 && add_tokens > self.ring_cap.saturating_sub(self.sliding_window) {
+                self.ring_cap = self.sliding_window + add_tokens;
+            }
+            let total_elems = self.ring_cap * kv_dim;
+            if self.k.len() < total_elems {
+                self.k.resize(total_elems, 0.0);
+                self.v.resize(total_elems, 0.0);
+            }
+            for t in 0..add_tokens {
+                let slot = (self.seq_len + t) % self.ring_cap;
+                let src_off = t * kv_dim;
+                let dst_off = slot * kv_dim;
+                self.k[dst_off..dst_off + kv_dim]
+                    .copy_from_slice(&new_k[src_off..src_off + kv_dim]);
+                self.v[dst_off..dst_off + kv_dim]
+                    .copy_from_slice(&new_v[src_off..src_off + kv_dim]);
+            }
+        }
         self.seq_len += add_tokens;
     }
 
@@ -79,14 +110,26 @@ impl LayerKvCache {
         self.seq_len = 0;
     }
 
+    /// True if rolling back from `self.seq_len` to `new_seq_len` keeps all needed window entries intact.
+    fn can_truncate(&self, new_seq_len: usize) -> bool {
+        if new_seq_len >= self.seq_len || self.ring_cap == 0 || self.seq_len <= self.ring_cap {
+            return true;
+        }
+        // Positions `[need_oldest .. new_seq_len)` are intact iff none were overwritten by `[new_seq_len .. self.seq_len)`.
+        let need_oldest = new_seq_len.saturating_sub(self.sliding_window);
+        need_oldest + self.ring_cap >= self.seq_len
+    }
+
     fn truncate(&mut self, new_seq_len: usize) {
         if new_seq_len < self.seq_len {
-            let keep = new_seq_len * self.num_kv_heads * self.head_dim;
-            if !self.k.is_empty() {
-                self.k.truncate(keep);
-            }
-            if !self.v.is_empty() {
-                self.v.truncate(keep);
+            if self.ring_cap == 0 {
+                let keep = new_seq_len * self.num_kv_heads * self.head_dim;
+                if !self.k.is_empty() {
+                    self.k.truncate(keep);
+                }
+                if !self.v.is_empty() {
+                    self.v.truncate(keep);
+                }
             }
             self.seq_len = new_seq_len;
         }
@@ -103,14 +146,28 @@ pub struct KvCache {
 
 impl KvCache {
     pub fn new(config: &Gemma4TextConfig) -> Self {
+        const RING_PREFILL_MARGIN: usize = 512;
         let layers = (0..config.num_hidden_layers)
             .map(|i| {
                 if config.is_kv_shared_layer(i) {
                     None
                 } else {
+                    let is_sliding = !config.is_bidirectional_encoder
+                        && config.layer_types[i] == "sliding_attention"
+                        && config.sliding_window > 0;
+                    let (sw, ring_cap) = if is_sliding {
+                        (
+                            config.sliding_window,
+                            config.sliding_window + RING_PREFILL_MARGIN,
+                        )
+                    } else {
+                        (0, 0)
+                    };
                     Some(LayerKvCache::new(
                         config.layer_num_kv_heads(i),
                         config.layer_head_dim(i),
+                        sw,
+                        ring_cap,
                     ))
                 }
             })
@@ -128,6 +185,25 @@ impl KvCache {
         }
         self.seq_len = 0;
         self.cuda_graph = None;
+    }
+
+    /// Returns `true` if truncating to `new_seq_len` is lossless (all sliding-window ring entries intact).
+    pub fn can_truncate(&self, new_seq_len: usize) -> bool {
+        self.layers
+            .iter()
+            .flatten()
+            .all(|c| c.can_truncate(new_seq_len))
+    }
+
+    /// Truncate to `new_seq_len` if lossless; returns `false` (leaving cache cleared) if a
+    /// sliding-window ring buffer already overwrote entries needed at `new_seq_len`.
+    pub fn try_truncate(&mut self, new_seq_len: usize) -> bool {
+        if !self.can_truncate(new_seq_len) {
+            self.clear();
+            return false;
+        }
+        self.truncate(new_seq_len);
+        true
     }
 
     pub fn truncate(&mut self, new_seq_len: usize) {
@@ -1190,15 +1266,27 @@ impl Gemma4TextModel {
             None
         };
 
-        // Pre-allocate all non-shared F16 KV buffers (min 512 tokens to amortize growth & keep CUDA graphs valid)
+        // Pre-allocate all non-shared F16 KV buffers:
+        // - Sliding-window layers: fixed-size circular ring buffer (`ring_cap` slots, O(1) VRAM!)
+        // - Full-attention layers: linear growth in 512-token steps
         let mut any_kv_realloc = false;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if layer.self_attn.kv_source_layer.is_none() {
                 let kv = cache.layers[layer_idx].as_mut().unwrap();
                 let kv_dim = layer.self_attn.num_kv_heads * layer.self_attn.head_dim;
-                let old_bytes = past_len * kv_dim * 2;
-                let need_bytes = (past_len + seq_len) * kv_dim * 2;
-                let min_bytes = 512 * kv_dim * 2;
+                let (old_bytes, need_bytes, min_bytes) = if kv.ring_cap > 0 {
+                    if past_len == 0 && seq_len > kv.ring_cap.saturating_sub(kv.sliding_window) {
+                        kv.ring_cap = kv.sliding_window + seq_len;
+                    }
+                    let ring_bytes = kv.ring_cap * kv_dim * 2;
+                    (0, ring_bytes, ring_bytes)
+                } else {
+                    (
+                        past_len * kv_dim * 2,
+                        (past_len + seq_len) * kv_dim * 2,
+                        512 * kv_dim * 2,
+                    )
+                };
                 let (_, rk) =
                     sess.ensure_kv_buf(&mut kv.gpu_k, old_bytes, need_bytes, min_bytes)?;
                 let (_, rv) =
@@ -1324,12 +1412,14 @@ impl Gemma4TextModel {
                 eps,
                 false,
                 false,
+                0,
             )?;
 
             let kv_layer_idx = match attn.kv_source_layer {
                 Some(src) => src,
                 None => {
                     let kv = cache.layers[layer_idx].as_ref().unwrap();
+                    let kv_ring_cap = kv.ring_cap;
                     let dst_k = kv
                         .gpu_k
                         .as_ref()
@@ -1351,8 +1441,19 @@ impl Gemma4TextModel {
                     if attn.use_k_eq_v {
                         // Fused V RMSNorm written directly to F16 KV cache at position (reads raw k_ptr)
                         sess.rmsnorm_rope_kv(
-                            ptrs.k_ptr, None, None, dst_v, seq_len, past_len, d_pos_ptr, nkvh, hd,
-                            eps, true, true,
+                            ptrs.k_ptr,
+                            None,
+                            None,
+                            dst_v,
+                            seq_len,
+                            past_len,
+                            d_pos_ptr,
+                            nkvh,
+                            hd,
+                            eps,
+                            true,
+                            true,
+                            kv_ring_cap,
                         )?;
                     } else {
                         let v_desc = attn
@@ -1362,8 +1463,19 @@ impl Gemma4TextModel {
                             .ok_or_else(|| Error::Backend("missing CUDA v_proj".into()))?;
                         sess.linear(ptrs.normed_ptr, v_desc, ptrs.v_ptr, seq_len)?;
                         sess.rmsnorm_rope_kv(
-                            ptrs.v_ptr, None, None, dst_v, seq_len, past_len, d_pos_ptr, nkvh, hd,
-                            eps, true, true,
+                            ptrs.v_ptr,
+                            None,
+                            None,
+                            dst_v,
+                            seq_len,
+                            past_len,
+                            d_pos_ptr,
+                            nkvh,
+                            hd,
+                            eps,
+                            true,
+                            true,
+                            kv_ring_cap,
                         )?;
                     }
 
@@ -1382,6 +1494,7 @@ impl Gemma4TextModel {
                         eps,
                         true,
                         true,
+                        kv_ring_cap,
                     )?;
                     layer_idx
                 }
@@ -1437,6 +1550,7 @@ impl Gemma4TextModel {
                 hd,
                 sliding_win,
                 true,
+                kv_src.ring_cap,
             )?;
 
             let o_desc = attn
@@ -2051,6 +2165,7 @@ impl Gemma4TextModel {
             head_dim,
             sliding_window,
             bidir_ids,
+            kv.ring_cap,
             num_threads,
         );
 

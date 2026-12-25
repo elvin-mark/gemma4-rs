@@ -498,7 +498,8 @@ fn cpu_and_gpu_backends_match_if_gpu_available() {
             let v: Vec<f32> = (0..tkv * nkvh * hd)
                 .map(|i| ((i as f32) * 0.031).sin() * 0.4)
                 .collect();
-            let ref_o = causal_gqa_attention(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, win, None, 4);
+            let ref_o =
+                causal_gqa_attention(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, win, None, 0, 4);
             let gpu_o = cu
                 .gqa_attention_host(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, win, None)
                 .unwrap();
@@ -517,7 +518,8 @@ fn cpu_and_gpu_backends_match_if_gpu_available() {
             let v: Vec<f32> = (0..tkv * nkvh * hd)
                 .map(|i| ((i as f32) * 0.029).sin() * 0.3)
                 .collect();
-            let ref_o = causal_gqa_attention(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, None, None, 4);
+            let ref_o =
+                causal_gqa_attention(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, None, None, 0, 4);
             let gpu_o = cu
                 .gqa_attention_host(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, None, None)
                 .unwrap();
@@ -537,8 +539,21 @@ fn cpu_and_gpu_backends_match_if_gpu_available() {
                 .map(|i| ((i as f32) * 0.023).sin() * 0.4)
                 .collect();
             let bids = vec![-1, -1, 0, 0, 0, 0, 0, -1, 1, 1, 1, -1];
-            let ref_o =
-                causal_gqa_attention(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, win, Some(&bids), 4);
+            let ref_o = causal_gqa_attention(
+                &q,
+                &k,
+                &v,
+                sl,
+                pl,
+                tkv,
+                nh,
+                nkvh,
+                hd,
+                win,
+                Some(&bids),
+                0,
+                4,
+            );
             let gpu_o = cu
                 .gqa_attention_host(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, win, Some(&bids))
                 .unwrap();
@@ -1222,4 +1237,136 @@ fn bench_cpu_quant_throughput() {
             gflops
         );
     }
+}
+
+#[test]
+fn sliding_window_ring_buffer_matches_linear_and_guards_truncation() {
+    use gemma4_rs::backend::cpu::causal_gqa_attention;
+
+    let num_heads = 4;
+    let num_kv_heads = 1;
+    let head_dim = 16;
+    let sliding_window = 8;
+    let ring_cap = 12; // smaller than total_len to force multiple wraparounds
+    let total_len = 37;
+    let kv_dim = num_kv_heads * head_dim;
+
+    let mut k_linear = vec![0.0f32; total_len * kv_dim];
+    let mut v_linear = vec![0.0f32; total_len * kv_dim];
+    let mut k_ring = vec![0.0f32; ring_cap * kv_dim];
+    let mut v_ring = vec![0.0f32; ring_cap * kv_dim];
+
+    for pos in 0..total_len {
+        for d in 0..kv_dim {
+            let kv = ((pos * 13 + d * 7) as f32 * 0.11).sin();
+            let vv = ((pos * 5 + d * 11) as f32 * 0.17).cos();
+            k_linear[pos * kv_dim + d] = kv;
+            v_linear[pos * kv_dim + d] = vv;
+            k_ring[(pos % ring_cap) * kv_dim + d] = kv;
+            v_ring[(pos % ring_cap) * kv_dim + d] = vv;
+        }
+        let q: Vec<f32> = (0..num_heads * head_dim)
+            .map(|i| ((pos * 19 + i * 3) as f32 * 0.09).sin())
+            .collect();
+        let out_lin = causal_gqa_attention(
+            &q,
+            &k_linear[..(pos + 1) * kv_dim],
+            &v_linear[..(pos + 1) * kv_dim],
+            1,
+            pos,
+            pos + 1,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            Some(sliding_window),
+            None,
+            0,
+            1,
+        );
+        let out_ring = causal_gqa_attention(
+            &q,
+            &k_ring,
+            &v_ring,
+            1,
+            pos,
+            pos + 1,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            Some(sliding_window),
+            None,
+            ring_cap,
+            1,
+        );
+        let max_diff = out_lin
+            .iter()
+            .zip(out_ring.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-6,
+            "ring vs linear mismatch at pos={pos}: max_diff={max_diff}"
+        );
+    }
+}
+
+#[test]
+fn ctx_size_guardrail_and_ring_cache_truncation_work() {
+    use gemma4_rs::model::{Gemma4Model, SamplingParams};
+    use std::path::Path;
+
+    let model_dir = Path::new("dummy_models/dummy_gemma4_e2b");
+    if !model_dir.exists() {
+        return;
+    }
+    let backend = Backend::new(DevicePreference::Cpu).unwrap();
+    let mut model = Gemma4Model::load(model_dir, backend).unwrap();
+
+    assert!(model.set_ctx_size(0).is_err());
+    assert!(model
+        .set_ctx_size(model.config.text_config.max_position_embeddings + 1)
+        .is_err());
+
+    // Set a small ctx_size and verify prompt overflow errors cleanly & decode stops at ctx_size
+    model.set_ctx_size(10).unwrap();
+    let params = SamplingParams {
+        max_new_tokens: 20,
+        temperature: 0.0,
+        ..SamplingParams::default()
+    };
+    let too_long: Vec<u32> = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    assert!(model
+        .generate(&too_long, &[], &[], &params, |_| {})
+        .is_err());
+
+    let prompt = vec![2u32, 3, 4, 5, 6, 7];
+    let gen = model.generate(&prompt, &[], &[], &params, |_| {}).unwrap();
+    assert!(
+        prompt.len() + gen.len() <= 11,
+        "generation should stop at ctx_size=10, got prompt={} + gen={}",
+        prompt.len(),
+        gen.len()
+    );
+
+    // Verify sliding-window ring buffer is configured on sliding layers and linear on full layers
+    let mut cache = model.new_cache();
+    let sliding_layer = cache.layers[0].as_ref().unwrap();
+    let full_layer = cache.layers[2].as_ref().unwrap();
+    assert!(sliding_layer.ring_cap > sliding_layer.sliding_window);
+    assert_eq!(full_layer.ring_cap, 0);
+
+    // Simulate wraparound past ring_cap and verify try_truncate distinguishes safe vs unsafe rollbacks
+    let rc = sliding_layer.ring_cap;
+    let sw = sliding_layer.sliding_window;
+    let simulated_len = rc + 100;
+    cache.seq_len = simulated_len;
+    for l in cache.layers.iter_mut().flatten() {
+        l.seq_len = simulated_len;
+    }
+    // Small rollback within (rc - sw) margin is lossless
+    assert!(cache.can_truncate(simulated_len - (rc - sw)));
+    // Deep rollback past overwritten ring entries is rejected and clears the cache
+    assert!(!cache.can_truncate(simulated_len - (rc - sw) - 1));
+    assert!(!cache.try_truncate(simulated_len - (rc - sw) - 1));
+    assert_eq!(cache.seq_len, 0);
 }

@@ -51,6 +51,8 @@ pub struct Gemma4Model {
     pub embed_audio: Option<MultimodalEmbedder>,
     pub lm_head: WeightMatrix,
     pub mtp_drafter: Option<Gemma4MtpDrafter>,
+    /// Effective maximum context length (`<= config.text_config.max_position_embeddings`), configurable via `--ctx-size`.
+    pub max_ctx_len: usize,
     /// Declared last so all resident GPU weight buffers are dropped before the Vulkan/CUDA device.
     pub backend: Backend,
 }
@@ -150,6 +152,7 @@ impl Gemma4Model {
             ));
         };
 
+        let max_ctx_len = config.text_config.max_position_embeddings;
         Ok(Self {
             config,
             backend,
@@ -160,6 +163,7 @@ impl Gemma4Model {
             embed_audio,
             lm_head,
             mtp_drafter: None,
+            max_ctx_len,
         })
     }
 
@@ -277,6 +281,7 @@ impl Gemma4Model {
             )?
         };
 
+        let max_ctx_len = config.text_config.max_position_embeddings;
         Ok(Self {
             config,
             language_model,
@@ -286,8 +291,36 @@ impl Gemma4Model {
             embed_audio,
             lm_head,
             mtp_drafter: None,
+            max_ctx_len,
             backend,
         })
+    }
+
+    /// Set the effective maximum context length (`1..=config.text_config.max_position_embeddings`).
+    pub fn set_ctx_size(&mut self, ctx_size: usize) -> Result<()> {
+        if ctx_size == 0 {
+            return Err(Error::InvalidArg("--ctx-size must be > 0".into()));
+        }
+        let model_max = self.config.text_config.max_position_embeddings;
+        if ctx_size > model_max {
+            return Err(Error::InvalidArg(format!(
+                "--ctx-size {ctx_size} exceeds model max_position_embeddings ({model_max})"
+            )));
+        }
+        self.max_ctx_len = ctx_size;
+        Ok(())
+    }
+
+    fn check_ctx_capacity(&self, past_len: usize, add_len: usize) -> Result<()> {
+        if past_len.saturating_add(add_len) > self.max_ctx_len {
+            return Err(Error::InvalidArg(format!(
+                "context length {} exceeds limit {} (configure with --ctx-size, model max {})",
+                past_len.saturating_add(add_len),
+                self.max_ctx_len,
+                self.config.text_config.max_position_embeddings
+            )));
+        }
+        Ok(())
     }
 
     /// Attach a `gemma4-assistant` MTP speculative drafter GGUF to this model.
@@ -477,6 +510,7 @@ impl Gemma4Model {
         all_logits: bool,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let seq_len = input_ids.len();
+        self.check_ctx_capacity(cache.seq_len, seq_len)?;
         let hidden = self.config.text_config.hidden_size;
         let (inputs_embeds, token_ple, vis_opt) =
             self.prepare_embeddings(input_ids, images, audios)?;
@@ -542,6 +576,7 @@ impl Gemma4Model {
         cache: &mut KvCache,
     ) -> Result<u32> {
         let seq_len = input_ids.len();
+        self.check_ctx_capacity(cache.seq_len, seq_len)?;
         let (inputs_embeds, token_ple, vis_opt) =
             self.prepare_embeddings(input_ids, images, audios)?;
         if let Backend::Cuda(cu) = &self.backend {
@@ -716,6 +751,7 @@ impl Gemma4Model {
         if prompt_ids.is_empty() {
             return Ok(generated);
         }
+        self.check_ctx_capacity(0, prompt_ids.len())?;
 
         if params.temperature <= 0.0 {
             let mut next_id =
@@ -726,8 +762,10 @@ impl Gemma4Model {
                 }
                 generated.push(next_id);
                 on_token(next_id);
-                if step + 1 < params.max_new_tokens {
+                if step + 1 < params.max_new_tokens && cache.seq_len < self.max_ctx_len {
                     next_id = self.forward_greedy_next_token(&[next_id], &[], &[], &mut cache)?;
+                } else {
+                    break;
                 }
             }
             return Ok(generated);
@@ -745,8 +783,10 @@ impl Gemma4Model {
             on_token(next_id);
 
             // Decode next single token using KV cache (skip extra unused forward on last token)
-            if step + 1 < params.max_new_tokens {
+            if step + 1 < params.max_new_tokens && cache.seq_len < self.max_ctx_len {
                 logits = self.forward(&[next_id], &[], &[], &mut cache, false)?;
+            } else {
+                break;
             }
         }
 
@@ -775,8 +815,9 @@ impl Gemma4Model {
         if prompt_ids.is_empty() || params.max_new_tokens == 0 {
             return Ok(Vec::new());
         }
+        self.check_ctx_capacity(0, prompt_ids.len())?;
 
-        // Reuse the shared KV prefix only for pure-text prompts (multimodal tokens depend on images/audios)
+        // Reuse the shared KV prefix only for pure-text prompts when sliding-window ring buffers are intact
         let prefill_slice =
             if images.is_empty() && audios.is_empty() && cache.seq_len == cached_tokens.len() {
                 let common = prompt_ids
@@ -785,9 +826,13 @@ impl Gemma4Model {
                     .take_while(|(a, b)| a == b)
                     .count()
                     .min(prompt_ids.len().saturating_sub(1));
-                cache.truncate(common);
-                cached_tokens.truncate(common);
-                &prompt_ids[common..]
+                if cache.try_truncate(common) {
+                    cached_tokens.truncate(common);
+                    &prompt_ids[common..]
+                } else {
+                    cached_tokens.clear();
+                    prompt_ids
+                }
             } else {
                 cache.clear();
                 cached_tokens.clear();
@@ -850,12 +895,14 @@ impl Gemma4Model {
                 if !on_token(next_id) {
                     break;
                 }
-                if step + 1 < params.max_new_tokens {
+                if step + 1 < params.max_new_tokens && cache.seq_len < self.max_ctx_len {
                     let prev = next_id;
                     next_id = self.forward_greedy_next_token(&[prev], &[], &[], cache)?;
                     if !cached_tokens.is_empty() {
                         cached_tokens.push(prev);
                     }
+                } else {
+                    break;
                 }
             }
             return Ok(generated);
@@ -877,11 +924,13 @@ impl Gemma4Model {
             if !on_token(next_id) {
                 break;
             }
-            if step + 1 < params.max_new_tokens {
+            if step + 1 < params.max_new_tokens && cache.seq_len < self.max_ctx_len {
                 logits = self.forward(&[next_id], &[], &[], cache, false)?;
                 if !cached_tokens.is_empty() {
                     cached_tokens.push(next_id);
                 }
+            } else {
+                break;
             }
         }
 
@@ -908,6 +957,7 @@ impl Gemma4Model {
         if prompt_ids.is_empty() || params.max_new_tokens == 0 {
             return Ok(generated);
         }
+        self.check_ctx_capacity(0, prompt_ids.len())?;
 
         let hidden = self.config.text_config.hidden_size;
         let vocab = self.config.text_config.vocab_size;
@@ -926,9 +976,13 @@ impl Gemma4Model {
         let mut total_accepted = 0usize;
         let mut verify_steps = 0usize;
 
-        while generated.len() < params.max_new_tokens {
+        while generated.len() < params.max_new_tokens && cache.seq_len < self.max_ctx_len {
             let remaining = params.max_new_tokens - generated.len();
-            let k_steps = params.mtp_steps.min(remaining);
+            let ctx_rem = self.max_ctx_len.saturating_sub(cache.seq_len);
+            let k_steps = params
+                .mtp_steps
+                .min(remaining)
+                .min(ctx_rem.saturating_sub(1));
             let base_pos = cache.seq_len;
 
             // 2. Draft K tokens with the MTP assistant

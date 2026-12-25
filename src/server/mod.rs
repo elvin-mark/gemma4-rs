@@ -54,6 +54,7 @@ pub fn serve(
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)?;
+    let max_ctx_len = model.max_ctx_len;
     let kv_cache = model.new_cache();
     let state = Arc::new(ServerState {
         engine: Mutex::new(ServerEngine {
@@ -66,7 +67,9 @@ pub fn serve(
         req_counter: AtomicU64::new(1),
     });
 
-    eprintln!("Gemma 4 OpenAI-compatible server listening on http://{addr}");
+    eprintln!(
+        "Gemma 4 OpenAI-compatible server listening on http://{addr} (ctx_size={max_ctx_len})"
+    );
     eprintln!(
         "  Endpoints: GET /health, GET /props, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/embeddings"
     );
@@ -188,7 +191,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
             let ctx_len = state
                 .engine
                 .lock()
-                .map(|e| e.model.config.text_config.max_position_embeddings)
+                .map(|e| e.model.max_ctx_len)
                 .unwrap_or(131072);
             let mut gen = BTreeMap::new();
             gen.insert("n_ctx".into(), JsonValue::Number(ctx_len as f64));

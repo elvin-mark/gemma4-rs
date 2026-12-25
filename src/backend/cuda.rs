@@ -1059,6 +1059,7 @@ impl<'a> CudaSession<'a> {
         eps: f32,
         write_at_pos: bool,
         out_is_f16: bool,
+        kv_ring_cap: usize,
     ) -> Result<()> {
         self.invalidate_xq8_if(out_ptr);
         let mut xa = x_ptr;
@@ -1074,7 +1075,8 @@ impl<'a> CudaSession<'a> {
         let mut ws_u = if w_ptr.is_some() { 1u32 } else { 0u32 };
         let mut wap_u = if write_at_pos { 1u32 } else { 0u32 };
         let mut f16_u = if out_is_f16 { 1u32 } else { 0u32 };
-        let mut params: [*mut c_void; 13] = [
+        let mut ring_u = kv_ring_cap as u32;
+        let mut params: [*mut c_void; 14] = [
             &mut xa as *mut _ as *mut c_void,
             &mut wa as *mut _ as *mut c_void,
             &mut fa as *mut _ as *mut c_void,
@@ -1088,6 +1090,7 @@ impl<'a> CudaSession<'a> {
             &mut ws_u as *mut _ as *mut c_void,
             &mut wap_u as *mut _ as *mut c_void,
             &mut f16_u as *mut _ as *mut c_void,
+            &mut ring_u as *mut _ as *mut c_void,
         ];
         unsafe {
             check_cu(
@@ -1319,6 +1322,7 @@ impl<'a> CudaSession<'a> {
         head_dim: usize,
         sliding_window: Option<usize>,
         kv_is_f16: bool,
+        kv_ring_cap: usize,
     ) -> Result<()> {
         self.gqa_attention_pos(
             q_ptr,
@@ -1335,6 +1339,7 @@ impl<'a> CudaSession<'a> {
             head_dim,
             sliding_window,
             kv_is_f16,
+            kv_ring_cap,
         )
     }
 
@@ -1355,6 +1360,7 @@ impl<'a> CudaSession<'a> {
         head_dim: usize,
         sliding_window: Option<usize>,
         kv_is_f16: bool,
+        kv_ring_cap: usize,
     ) -> Result<()> {
         self.invalidate_xq8_if(o_ptr);
         if head_dim > 512 {
@@ -1377,7 +1383,8 @@ impl<'a> CudaSession<'a> {
         let mut sw_u = sliding_window.unwrap_or(0) as u32;
         let mut hvb_u = if vis_bids_ptr.is_some() { 1u32 } else { 0u32 };
         let mut f16_u = if kv_is_f16 { 1u32 } else { 0u32 };
-        let mut params: [*mut c_void; 15] = [
+        let mut ring_u = kv_ring_cap as u32;
+        let mut params: [*mut c_void; 16] = [
             &mut qa as *mut _ as *mut c_void,
             &mut ka as *mut _ as *mut c_void,
             &mut va as *mut _ as *mut c_void,
@@ -1393,6 +1400,7 @@ impl<'a> CudaSession<'a> {
             &mut sw_u as *mut _ as *mut c_void,
             &mut hvb_u as *mut _ as *mut c_void,
             &mut f16_u as *mut _ as *mut c_void,
+            &mut ring_u as *mut _ as *mut c_void,
         ];
         unsafe {
             check_cu(
@@ -2745,6 +2753,7 @@ impl CudaBackend {
             head_dim,
             sliding_window,
             false,
+            0,
         )?;
         sess.dtoh_f32(o_ptr, q.len())
     }
@@ -4626,7 +4635,8 @@ __global__ void rmsnorm_rope_kv_f32(
     float eps,
     unsigned int with_scale,
     unsigned int write_at_pos,
-    unsigned int out_is_f16
+    unsigned int out_is_f16,
+    unsigned int kv_ring_cap
 ) {
     unsigned int blk = blockIdx.x;
     if (blk >= seq_len * num_heads) return;
@@ -4637,7 +4647,7 @@ __global__ void rmsnorm_rope_kv_f32(
     unsigned int pos = base_pos + t;
 
     const float* xrow = X + ((size_t)t * num_heads + h) * head_dim;
-    unsigned int dst_t = write_at_pos ? pos : t;
+    unsigned int dst_t = write_at_pos ? ((kv_ring_cap > 0u) ? (pos % kv_ring_cap) : pos) : t;
     size_t dst_off = ((size_t)dst_t * num_heads + h) * head_dim;
 
     float ss = 0.0f;
@@ -4754,7 +4764,8 @@ __global__ void gqa_attn_f32(
     unsigned int head_dim,
     unsigned int sliding_window,
     unsigned int has_vis_bidir,
-    unsigned int kv_is_f16
+    unsigned int kv_is_f16,
+    unsigned int kv_ring_cap
 ) {
     unsigned int qi = blockIdx.x;
     unsigned int h  = blockIdx.y;
@@ -4797,7 +4808,8 @@ __global__ void gqa_attn_f32(
             bool in_win = (sliding_window == 0u) || (dist < sliding_window);
             if (!((causal || same_block) && in_win)) continue;
 
-            size_t kv_off = ((size_t)ki * num_kv_heads + kvh) * head_dim;
+            unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
+            size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * head_dim;
             float dot = 0.0f;
             if (kv_is_f16) {
                 const unsigned short* k_vec = K_f16 + kv_off;
@@ -4841,7 +4853,8 @@ __global__ void gqa_attn_f32(
                               ? (q_pos + 1u - sliding_window) : 0u;
         if (kv_is_f16) {
             for (unsigned int ki = ki_start + w; ki < ki_end; ki += 4u) {
-                size_t kv_off = ((size_t)ki * num_kv_heads + kvh) * head_dim;
+                unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
+            size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * head_dim;
                 const unsigned short* k_vec = K_f16 + kv_off;
                 float dot = 0.0f;
                 for (unsigned int i = 0u; i < n_elems; ++i) {
@@ -4865,7 +4878,8 @@ __global__ void gqa_attn_f32(
             }
         } else {
             for (unsigned int ki = ki_start + w; ki < ki_end; ki += 4u) {
-                size_t kv_off = ((size_t)ki * num_kv_heads + kvh) * head_dim;
+                unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
+            size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * head_dim;
                 const float* k_vec = K_f32 + kv_off;
                 float dot = 0.0f;
                 for (unsigned int i = 0u; i < n_elems; ++i) {

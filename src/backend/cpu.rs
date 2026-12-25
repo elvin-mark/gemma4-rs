@@ -2371,6 +2371,7 @@ pub fn causal_gqa_attention(
     head_dim: usize,
     sliding_window: Option<usize>,
     vision_block_ids: Option<&[i32]>,
+    kv_ring_cap: usize,
     num_threads: usize,
 ) -> Vec<f32> {
     let kv_groups = num_heads / num_kv_heads;
@@ -2413,8 +2414,13 @@ pub fn causal_gqa_attention(
                         None => true,
                     };
                     if (causal || same_block) && in_win {
-                        let k_vec = &k_cache[(ki * num_kv_heads + kvh) * head_dim
-                            ..(ki * num_kv_heads + kvh + 1) * head_dim];
+                        let slot = if kv_ring_cap > 0 {
+                            ki % kv_ring_cap
+                        } else {
+                            ki
+                        };
+                        let k_vec = &k_cache[(slot * num_kv_heads + kvh) * head_dim
+                            ..(slot * num_kv_heads + kvh + 1) * head_dim];
                         scores[ki] = dot_f32(q_vec, k_vec);
                     } else {
                         scores[ki] = f32::NEG_INFINITY;
@@ -2422,10 +2428,15 @@ pub fn causal_gqa_attention(
                 }
                 softmax_inplace(&mut scores);
             } else {
-                for ki in ki_start..ki_end {
-                    let k_vec = &k_cache[(ki * num_kv_heads + kvh) * head_dim
-                        ..(ki * num_kv_heads + kvh + 1) * head_dim];
-                    scores[ki] = dot_f32(q_vec, k_vec);
+                for (ki, score) in scores.iter_mut().enumerate().take(ki_end).skip(ki_start) {
+                    let slot = if kv_ring_cap > 0 {
+                        ki % kv_ring_cap
+                    } else {
+                        ki
+                    };
+                    let k_vec = &k_cache[(slot * num_kv_heads + kvh) * head_dim
+                        ..(slot * num_kv_heads + kvh + 1) * head_dim];
+                    *score = dot_f32(q_vec, k_vec);
                 }
                 softmax_inplace(&mut scores[ki_start..ki_end]);
             }
@@ -2434,13 +2445,17 @@ pub fn causal_gqa_attention(
             let o_vec = unsafe {
                 std::slice::from_raw_parts_mut(ptr.0.add((qi * num_heads + h) * head_dim), head_dim)
             };
-            for ki in ki_start..ki_end {
-                let w = scores[ki];
+            for (ki, &w) in scores.iter().enumerate().take(ki_end).skip(ki_start) {
                 if w == 0.0 {
                     continue;
                 }
-                let v_vec = &v_cache[(ki * num_kv_heads + kvh) * head_dim
-                    ..(ki * num_kv_heads + kvh + 1) * head_dim];
+                let slot = if kv_ring_cap > 0 {
+                    ki % kv_ring_cap
+                } else {
+                    ki
+                };
+                let v_vec = &v_cache[(slot * num_kv_heads + kvh) * head_dim
+                    ..(slot * num_kv_heads + kvh + 1) * head_dim];
                 axpy_f32(o_vec, v_vec, w);
             }
         }

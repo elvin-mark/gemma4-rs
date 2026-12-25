@@ -367,6 +367,7 @@ impl Gemma4MtpDrafter {
                     None
                 },
                 None,
+                kv.ring_cap,
                 num_threads,
             );
 
@@ -626,6 +627,7 @@ impl Gemma4MtpDrafter {
                     None
                 },
                 true,
+                kv.ring_cap,
             )?;
 
             let o_desc = layer
