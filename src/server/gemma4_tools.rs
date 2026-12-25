@@ -295,7 +295,9 @@ impl<'a> Gemma4ValParser<'a> {
         if r.starts_with("<|\"|>") {
             self.parse_gemma_string().map(JsonValue::String)
         } else if r.starts_with('"') {
-            self.parse_json_string().map(JsonValue::String)
+            self.parse_quoted_string(b'"').map(JsonValue::String)
+        } else if r.starts_with('\'') {
+            self.parse_quoted_string(b'\'').map(JsonValue::String)
         } else if r.starts_with('{') {
             self.parse_object()
         } else if r.starts_with('[') {
@@ -332,16 +334,16 @@ impl<'a> Gemma4ValParser<'a> {
         }
     }
 
-    fn parse_json_string(&mut self) -> std::result::Result<String, &'static str> {
-        if !self.rest().starts_with('"') {
-            return Err("expected '\"'");
+    fn parse_quoted_string(&mut self, quote: u8) -> std::result::Result<String, &'static str> {
+        if self.s.as_bytes().get(self.pos).copied() != Some(quote) {
+            return Err("expected quote");
         }
         self.pos += 1;
         let mut out = String::new();
         let bytes = self.s.as_bytes();
         while self.pos < bytes.len() {
             let b = bytes[self.pos];
-            if b == b'"' {
+            if b == quote {
                 self.pos += 1;
                 return Ok(out);
             }
@@ -349,6 +351,7 @@ impl<'a> Gemma4ValParser<'a> {
                 self.pos += 1;
                 match bytes[self.pos] {
                     b'"' => out.push('"'),
+                    b'\'' => out.push('\''),
                     b'\\' => out.push('\\'),
                     b'/' => out.push('/'),
                     b'n' => out.push('\n'),
@@ -386,7 +389,9 @@ impl<'a> Gemma4ValParser<'a> {
             let key = if self.rest().starts_with("<|\"|>") {
                 self.parse_gemma_string()?
             } else if self.rest().starts_with('"') {
-                self.parse_json_string()?
+                self.parse_quoted_string(b'"')?
+            } else if self.rest().starts_with('\'') {
+                self.parse_quoted_string(b'\'')?
             } else {
                 let start = self.pos;
                 while let Some(b) = self.s.as_bytes().get(self.pos) {
@@ -499,6 +504,7 @@ const THOUGHT_OPEN: &str = "<|channel>thought";
 const THOUGHT_CLOSE: &str = "<channel|>";
 const TOOL_CALL_OPEN: &str = "<|tool_call>";
 const TOOL_CALL_CLOSE: &str = "<tool_call|>";
+const TOOL_RESP_OPEN: &str = "<|tool_response>";
 const TURN_END: &str = "<turn|>";
 
 impl Gemma4StreamParser {
@@ -565,6 +571,9 @@ impl Gemma4StreamParser {
                     if let Some(p) = self.buf.find(TURN_END) {
                         consider(p, TURN_END.len(), 3);
                     }
+                    if let Some(p) = self.buf.find(TOOL_RESP_OPEN) {
+                        consider(p, TOOL_RESP_OPEN.len(), 3);
+                    }
                     for s in &self.stop_sequences {
                         if let Some(p) = self.buf.find(s.as_str()) {
                             consider(p, s.len(), 4);
@@ -610,7 +619,12 @@ impl Gemma4StreamParser {
                     }
 
                     // Hold back only the minimal suffix that could be a partial tag or stop sequence
-                    let hold = self.suffix_holdback(&[THOUGHT_OPEN, TOOL_CALL_OPEN, TURN_END]);
+                    let hold = self.suffix_holdback(&[
+                        THOUGHT_OPEN,
+                        TOOL_CALL_OPEN,
+                        TOOL_RESP_OPEN,
+                        TURN_END,
+                    ]);
                     let emit_len = self.buf.len().saturating_sub(hold);
                     let emit_len = floor_char_boundary(&self.buf, emit_len);
                     if emit_len > 0 {
@@ -866,5 +880,33 @@ mod tests {
             JsonValue::parse(&calls[1].arguments).unwrap(),
             JsonValue::parse(r#"{"code":"fn main() { println!(\"hi\"); }","ok":true}"#).unwrap()
         );
+    }
+
+    #[test]
+    fn parses_single_quoted_tool_call_and_stops_on_tool_response() {
+        let mut p = Gemma4StreamParser::new(vec![]);
+        let raw = "<|tool_call>call:write{content: '#include <stdio.h>\nint main() { return 0; }',file_path: 'hello.c'}<tool_call|><|tool_response>hallucinated";
+        let mut calls = Vec::new();
+        let mut stopped = false;
+        for ev in p.push(raw).into_iter().chain(p.finish()) {
+            match ev {
+                StreamEvent::ToolCall { call, .. } => calls.push(call),
+                StreamEvent::StopHit => stopped = true,
+                _ => {}
+            }
+        }
+        assert!(stopped);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write");
+        let parsed = JsonValue::parse(&calls[0].arguments).unwrap();
+        assert_eq!(
+            parsed.get("file_path").and_then(|v| v.as_str()),
+            Some("hello.c")
+        );
+        assert!(parsed
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .contains("#include <stdio.h>"));
     }
 }
