@@ -59,9 +59,10 @@ COMMON OPTIONS:
   --top-k <N>            Top-K sampling cutoff [default: 40]
   --seed <N>             RNG seed [default: 42]
 
-MULTIMODAL OPTIONS (generate):
-  --image <PATH>         Attach image (PNG, BMP, PPM); repeatable
-  --audio <PATH>         Attach WAV audio; repeatable
+MULTIMODAL OPTIONS (generate / chat):
+  --image <PATH>         Attach image (PNG, BMP, PPM); repeatable (generate)
+  --audio <PATH>         Attach WAV audio; repeatable (generate)
+  --image-tokens <N>     Max soft tokens per image (70..1120) [default: 280]
 
 CHAT REPL COMMANDS:
   /image <PATH>          Attach an image to the next turn
@@ -130,6 +131,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let mut params = SamplingParams::default();
     let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut audio_paths: Vec<PathBuf> = Vec::new();
+    let mut image_tokens: Option<usize> = None;
     let mut raw_prompt = false;
 
     let mut i = 0;
@@ -199,6 +201,16 @@ fn cmd_generate(args: &[String]) -> Result<()> {
                 i += 1;
                 audio_paths.push(PathBuf::from(req_arg(args, i, "--audio")?));
             }
+            "--image-tokens" => {
+                i += 1;
+                let n: usize = req_arg(args, i, "--image-tokens")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --image-tokens".into()))?;
+                if n == 0 {
+                    return Err(Error::InvalidArg("--image-tokens must be > 0".into()));
+                }
+                image_tokens = Some(n);
+            }
             "--raw" => {
                 raw_prompt = true;
             }
@@ -227,7 +239,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
             &rgb,
             vc.patch_size,
             vc.pooling_kernel_size,
-            vc.default_output_length,
+            image_tokens.unwrap_or(vc.default_output_length),
         )?);
     }
 
@@ -292,6 +304,7 @@ fn cmd_chat(args: &[String]) -> Result<()> {
     let mut device = DevicePreference::Auto;
     let mut params = SamplingParams::default();
     let mut system_prompt: Option<String> = None;
+    let mut image_tokens: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -333,6 +346,16 @@ fn cmd_chat(args: &[String]) -> Result<()> {
             "--system" => {
                 i += 1;
                 system_prompt = Some(req_arg(args, i, "--system")?.to_string());
+            }
+            "--image-tokens" => {
+                i += 1;
+                let n: usize = req_arg(args, i, "--image-tokens")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --image-tokens".into()))?;
+                if n == 0 {
+                    return Err(Error::InvalidArg("--image-tokens must be > 0".into()));
+                }
+                image_tokens = Some(n);
             }
             other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
         }
@@ -399,7 +422,7 @@ fn cmd_chat(args: &[String]) -> Result<()> {
                     &rgb,
                     vc.patch_size,
                     vc.pooling_kernel_size,
-                    vc.default_output_length,
+                    image_tokens.unwrap_or(vc.default_output_length),
                 )
             }) {
                 Ok(img) => {

@@ -27,6 +27,8 @@ struct AudioAttention {
     v_proj: ClippableLinear,
     post: ClippableLinear,
     relative_k_proj: WeightMatrix,
+    /// Post-softplus per-dimension Q scale (SafeTensors loader applies `softplus`;
+    /// llama.cpp GGUF `per_dim_scale.weight` is already pre-softplussed).
     per_dim_scale: Vec<f32>,
 }
 
@@ -164,7 +166,12 @@ impl Gemma4AudioModel {
                 )?,
                 post: ClippableLinear::load(st, &format!("{lp}.self_attn.post"), clipped, backend)?,
                 relative_k_proj: WeightMatrix::new(rk_s[0], rk_s[1], rk_w, backend)?,
-                per_dim_scale: st.load_f32(&format!("{lp}.self_attn.per_dim_scale"))?.1,
+                per_dim_scale: st
+                    .load_f32(&format!("{lp}.self_attn.per_dim_scale"))?
+                    .1
+                    .into_iter()
+                    .map(softplus_f32)
+                    .collect(),
             };
 
             let lconv1d = AudioLightConv1d {
@@ -335,6 +342,7 @@ impl Gemma4AudioModel {
                 v_proj: ClippableLinear::load_gguf(gguf, &format!("{lp}.attn_v.weight"), backend)?,
                 post: ClippableLinear::load_gguf(gguf, &format!("{lp}.attn_out.weight"), backend)?,
                 relative_k_proj,
+                // llama.cpp pre-applies softplus to per_dim_scale when exporting to GGUF.
                 per_dim_scale: gguf.load_f32(&format!("{lp}.per_dim_scale.weight"))?.1,
             };
 
@@ -622,11 +630,7 @@ impl Gemma4AudioModel {
         let per_dim: Vec<f32> = attn
             .per_dim_scale
             .iter()
-            .map(|&v| {
-                // F.softplus(v) = ln(1 + exp(v))
-                let sp = if v > 20.0 { v } else { (1.0 + v.exp()).ln() };
-                (q_scale as f32) * sp
-            })
+            .map(|&sp| (q_scale as f32) * sp)
             .collect();
 
         let mut q = attn.q_proj.forward(x, seq_len, backend);
@@ -798,6 +802,14 @@ fn run_subsample_conv2d(
 
     let out_mask: Vec<bool> = mask.iter().step_by(2).take(out_h).copied().collect();
     (out, out_h, out_w, out_mask)
+}
+
+fn softplus_f32(v: f32) -> f32 {
+    if v > 20.0 {
+        v
+    } else {
+        (1.0 + v.exp()).ln()
+    }
 }
 
 fn clamp_slice(x: &[f32], bound: f32) -> Vec<f32> {
