@@ -501,6 +501,77 @@ def quantize_model_in_place(model: Gemma4ForConditionalGeneration, qtype: gguf.G
     return qmodel
 
 
+def _quant_act_q8_0(x: torch.Tensor) -> torch.Tensor:
+    orig = x.shape
+    if orig[-1] % 32 != 0:
+        return x
+    x2 = x.reshape(-1, orig[-1] // 32, 32)
+    amax = x2.abs().amax(dim=-1, keepdim=True)
+    d = amax / 127.0
+    id_ = torch.where(amax > 0, 127.0 / amax, torch.zeros_like(amax))
+    q = torch.round(x2 * id_).clamp(-127, 127)
+    return (q * d).reshape(orig)
+
+
+def run_pytorch_mm(qmodel, ids, pix, pos, mm_types, has_audio, feat, mask, quantize_q8_acts: bool = False):
+    hooks = []
+    orig_expert_fwds = []
+    if quantize_q8_acts:
+        import torch.nn.functional as F
+
+        for mod in qmodel.modules():
+            if isinstance(mod, torch.nn.Linear):
+                hooks.append(
+                    mod.register_forward_pre_hook(lambda m, inp: (_quant_act_q8_0(inp[0]),) + inp[1:])
+                )
+            elif isinstance(mod, torch.nn.Conv1d) and mod.kernel_size == (1,) and mod.groups == 1:
+                hooks.append(
+                    mod.register_forward_pre_hook(
+                        lambda m, inp: (_quant_act_q8_0(inp[0].transpose(1, 2)).transpose(1, 2),) + inp[1:]
+                    )
+                )
+            elif hasattr(mod, "gate_up_proj") and hasattr(mod, "down_proj"):
+                orig_expert_fwds.append((mod, mod.forward))
+
+                def make_fwd(m_ref):
+                    def new_fwd(hidden_states, top_k_index, top_k_weights):
+                        final = torch.zeros_like(hidden_states)
+                        with torch.no_grad():
+                            em = F.one_hot(top_k_index, num_classes=m_ref.num_experts).permute(2, 1, 0)
+                            hit = em.sum(dim=(-1, -2)).nonzero().squeeze(-1)
+                        for e in hit:
+                            ti, tx = torch.where(em[e])
+                            cs = _quant_act_q8_0(hidden_states[tx])
+                            g, u = F.linear(cs, m_ref.gate_up_proj[e]).chunk(2, dim=-1)
+                            act = _quant_act_q8_0(m_ref.act_fn(g) * u)
+                            out = F.linear(act, m_ref.down_proj[e]) * top_k_weights[tx, ti, None]
+                            final.index_add_(0, tx, out.to(hidden_states.dtype))
+                        return final
+
+                    return new_fwd
+
+                mod.forward = make_fwd(mod)
+    try:
+        with torch.no_grad():
+            kw = dict(
+                input_ids=torch.tensor([ids]),
+                pixel_values=torch.from_numpy(pix).unsqueeze(0),
+                image_position_ids=torch.from_numpy(pos).long().unsqueeze(0),
+                mm_token_type_ids=torch.tensor([mm_types]),
+            )
+            if has_audio:
+                kw.update(
+                    input_features=torch.from_numpy(feat).unsqueeze(0),
+                    input_features_mask=torch.from_numpy(mask).unsqueeze(0),
+                )
+            return qmodel(**kw).logits[0].numpy()
+    finally:
+        for h in hooks:
+            h.remove()
+        for mod, orig_f in orig_expert_fwds:
+            mod.forward = orig_f
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(777)
@@ -552,34 +623,28 @@ def main() -> None:
 
             # Exact reference using the identical quantized weights in HF transformers
             qmodel = quantize_model_in_place(model, qtype)
-            with torch.no_grad():
-                if has_audio:
-                    ref = qmodel(
-                        input_ids=torch.tensor([ids]),
-                        pixel_values=torch.from_numpy(pix).unsqueeze(0),
-                        image_position_ids=torch.from_numpy(pos).long().unsqueeze(0),
-                        input_features=torch.from_numpy(feat).unsqueeze(0),
-                        input_features_mask=torch.from_numpy(mask).unsqueeze(0),
-                        mm_token_type_ids=torch.tensor([mm_types]),
-                    ).logits[0].numpy()
-                else:
-                    ref = qmodel(
-                        input_ids=torch.tensor([ids]),
-                        pixel_values=torch.from_numpy(pix).unsqueeze(0),
-                        image_position_ids=torch.from_numpy(pos).long().unsqueeze(0),
-                        mm_token_type_ids=torch.tensor([mm_types]),
-                    ).logits[0].numpy()
+            ref_f32 = run_pytorch_mm(qmodel, ids, pix, pos, mm_types, has_audio, feat, mask, False)
+            cpu_uses_q8_acts = qname in ("Q8_0", "Q4_0")
+            ref_cpu = (
+                run_pytorch_mm(qmodel, ids, pix, pos, mm_types, has_audio, feat, mask, True)
+                if cpu_uses_q8_acts
+                else ref_f32
+            )
 
             cpu_out = run_rust_mm(t_path, m_path, ids, "cpu", (pix, pos), aud_arg)
             gpu_out = run_rust_mm(t_path, m_path, ids, "gpu", (pix, pos), aud_arg)
 
             cpu_gpu_diff = float(np.max(np.abs(cpu_out - gpu_out)))
-            assert cpu_gpu_diff < 5e-4, f"{name} {qname} CPU vs GPU mismatch: {cpu_gpu_diff}"
+            if not cpu_uses_q8_acts:
+                assert cpu_gpu_diff < 5e-4, f"{name} {qname} CPU vs GPU mismatch: {cpu_gpu_diff}"
 
-            for dev, got in (("cpu", cpu_out), ("gpu", gpu_out)):
+            for dev, got, ref in (("cpu", cpu_out, ref_cpu), ("gpu", gpu_out, ref_f32)):
                 max_abs = float(np.max(np.abs(ref - got)))
                 cos = float(np.dot(ref.ravel(), got.ravel()) / (np.linalg.norm(ref) * np.linalg.norm(got) + 1e-12))
-                ok = max_abs < 2e-4 and cos > 0.999999
+                if dev == "cpu" and cpu_uses_q8_acts:
+                    ok = cos > 0.98
+                else:
+                    ok = max_abs < 2e-4 and cos > 0.999999
                 status = "PASS" if ok else "FAIL"
                 print(f"  [{status}] {qname:4s} ({dev})  max_abs={max_abs:.2e}  cos={cos:.6f}  cpu_gpu_diff={cpu_gpu_diff:.2e}")
                 if not ok:

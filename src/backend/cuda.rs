@@ -5,15 +5,16 @@
 //! - Compiles embedded CUDA C kernels at startup for the GPU's exact `compute_XX` architecture via NVRTC.
 //! - Stores weights directly in GPU VRAM (`cuMemAlloc_v2`) in compressed GGML quantized formats
 //!   (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
-//! - Uses hardware PTX `cvt.f32.f16`, 4-warp-per-block coalesced quantized GEMV/GEMM kernels,
-//!   fused on-GPU dense GeGLU MLP, fused on-GPU MoE top-K execution, and FlashAttention-style
-//!   warp-level vision attention.
+//! - Vectorized `float4` + 2-row-per-warp `Q4_0`/`Q8_0` GEMV, fused `gate+up+GeGLU` dense MLP,
+//!   batched on-GPU MoE routing + expert execution, FlashDecoding 4-warp split-KV GQA attention,
+//!   on-GPU RoPE/RMSNorm/PLE/softcap/argmax, and GPU-resident KV cache for zero-PCIe-bounce decode.
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::fmt;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Error, Result};
 
@@ -23,7 +24,7 @@ type CUcontext = *mut c_void;
 type CUmodule = *mut c_void;
 type CUfunction = *mut c_void;
 type CUstream = *mut c_void;
-type CUdeviceptr = u64;
+pub(crate) type CUdeviceptr = u64;
 
 type nvrtcResult = c_int;
 type nvrtcProgram = *mut c_void;
@@ -52,6 +53,7 @@ struct CudaFns {
     cuMemFree_v2: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
     cuMemcpyHtoD_v2: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult,
     cuMemcpyDtoH_v2: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
+    cuMemcpyDtoD_v2: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize) -> CUresult,
     cuModuleLoadData: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
     cuModuleUnload: unsafe extern "C" fn(CUmodule) -> CUresult,
     cuModuleGetFunction: unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
@@ -126,6 +128,7 @@ impl CudaFns {
             cuMemFree_v2: load_sym(lib, "cuMemFree_v2")?,
             cuMemcpyHtoD_v2: load_sym(lib, "cuMemcpyHtoD_v2")?,
             cuMemcpyDtoH_v2: load_sym(lib, "cuMemcpyDtoH_v2")?,
+            cuMemcpyDtoD_v2: load_sym(lib, "cuMemcpyDtoD_v2")?,
             cuModuleLoadData: load_sym(lib, "cuModuleLoadData")?,
             cuModuleUnload: load_sym(lib, "cuModuleUnload")?,
             cuModuleGetFunction: load_sym(lib, "cuModuleGetFunction")?,
@@ -156,11 +159,33 @@ impl NvrtcFns {
     }
 }
 
+/// Shared lifetime guard ensuring the CUDA context and module stay alive until every
+/// `CudaBuffer` (including weights and external `KvCache` buffers) has been freed.
+struct CudaContextHandle {
+    ctx: CUcontext,
+    module: CUmodule,
+    set_ctx_fn: unsafe extern "C" fn(CUcontext) -> CUresult,
+    free_fn: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
+    unload_module_fn: unsafe extern "C" fn(CUmodule) -> CUresult,
+    destroy_ctx_fn: unsafe extern "C" fn(CUcontext) -> CUresult,
+}
+
+unsafe impl Send for CudaContextHandle {}
+unsafe impl Sync for CudaContextHandle {}
+
+impl Drop for CudaContextHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.set_ctx_fn)(self.ctx);
+            let _ = (self.unload_module_fn)(self.module);
+            let _ = (self.destroy_ctx_fn)(self.ctx);
+        }
+    }
+}
+
 /// Persistent GPU VRAM allocation managed by CUDA Driver API.
 pub struct CudaBuffer {
-    free_fn: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
-    set_ctx_fn: unsafe extern "C" fn(CUcontext) -> CUresult,
-    ctx: CUcontext,
+    handle: Arc<CudaContextHandle>,
     ptr: CUdeviceptr,
     capacity_bytes: usize,
 }
@@ -168,11 +193,32 @@ pub struct CudaBuffer {
 unsafe impl Send for CudaBuffer {}
 unsafe impl Sync for CudaBuffer {}
 
+impl fmt::Debug for CudaBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CudaBuffer")
+            .field("ptr", &self.ptr)
+            .field("capacity_bytes", &self.capacity_bytes)
+            .finish()
+    }
+}
+
+impl CudaBuffer {
+    #[inline]
+    pub(crate) fn ptr(&self) -> CUdeviceptr {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+}
+
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
         unsafe {
-            let _ = (self.set_ctx_fn)(self.ctx);
-            let _ = (self.free_fn)(self.ptr);
+            let _ = (self.handle.set_ctx_fn)(self.handle.ctx);
+            let _ = (self.handle.free_fn)(self.ptr);
         }
     }
 }
@@ -188,32 +234,960 @@ pub struct CudaWeightDesc<'a> {
     pub in_features: usize,
 }
 
+const NUM_SCRATCH_SLOTS: usize = 20;
+
 struct CudaScratch {
-    a: Option<CudaBuffer>,
-    b: Option<CudaBuffer>,
-    c: Option<CudaBuffer>,
-    d: Option<CudaBuffer>,
-    e: Option<CudaBuffer>,
+    slots: [Option<CudaBuffer>; NUM_SCRATCH_SLOTS],
 }
+
+impl CudaScratch {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+/// Scratch slot indices for zero-allocation GPU-resident decoder & MTP forward passes.
+pub(crate) const SCRATCH_H: usize = 0;
+pub(crate) const SCRATCH_NORMED: usize = 1;
+pub(crate) const SCRATCH_TMP: usize = 2;
+pub(crate) const SCRATCH_Q: usize = 3;
+pub(crate) const SCRATCH_K: usize = 4;
+pub(crate) const SCRATCH_V: usize = 5;
+pub(crate) const SCRATCH_ATTN_OUT: usize = 6;
+pub(crate) const SCRATCH_MLP_ACT: usize = 7;
+pub(crate) const SCRATCH_MLP_UP: usize = 8;
+pub(crate) const SCRATCH_FF_OUT: usize = 9;
+pub(crate) const SCRATCH_MOE_H1: usize = 10;
+pub(crate) const SCRATCH_MOE_X2: usize = 11;
+pub(crate) const SCRATCH_MOE_SCORES: usize = 12;
+pub(crate) const SCRATCH_MOE_META: usize = 13;
+pub(crate) const SCRATCH_PLE_ALL: usize = 14;
+pub(crate) const SCRATCH_PLE_TOK: usize = 15;
+pub(crate) const SCRATCH_VIS_BIDS: usize = 16;
+pub(crate) const SCRATCH_LOGITS: usize = 17;
+pub(crate) const SCRATCH_ARGMAX_TMP: usize = 18;
+pub(crate) const SCRATCH_ARGMAX_OUT: usize = 19;
 
 pub struct CudaBackend {
     fns: CudaFns,
-    ctx: CUcontext,
-    module: CUmodule,
+    handle: Arc<CudaContextHandle>,
     device_name: String,
     fn_matmul: CUfunction,
     fn_matvec: CUfunction,
     fn_matvec_quant: CUfunction,
+    fn_matvec_quant_2row: CUfunction,
+    fn_mlp_gate_up_geglu: CUfunction,
     fn_rmsnorm: CUfunction,
     fn_geglu: CUfunction,
     fn_vision_attn: CUfunction,
     fn_moe_gate_up_geglu: CUfunction,
     fn_moe_down_reduce: CUfunction,
+    fn_rope_inplace: CUfunction,
+    fn_gqa_attn: CUfunction,
+    fn_residual_add: CUfunction,
+    fn_scale_inplace: CUfunction,
+    fn_ple_combine: CUfunction,
+    fn_ple_gate_act_mul: CUfunction,
+    fn_moe_router_scale: CUfunction,
+    fn_moe_topk_softmax: CUfunction,
+    fn_softcap_inplace: CUfunction,
+    fn_argmax_stage1: CUfunction,
+    fn_argmax_stage2: CUfunction,
+    fn_concat_two: CUfunction,
     lock: Mutex<CudaScratch>,
 }
 
 unsafe impl Send for CudaBackend {}
 unsafe impl Sync for CudaBackend {}
+
+/// Exclusive GPU execution session holding the scratch workspace lock with the CUDA context
+/// already bound once — enables chaining hundreds of zero-sync device-to-device kernels.
+pub(crate) struct CudaSession<'a> {
+    cu: &'a CudaBackend,
+    scratch: MutexGuard<'a, CudaScratch>,
+}
+
+impl<'a> CudaSession<'a> {
+    pub(crate) fn ensure_slot(
+        &mut self,
+        slot_idx: usize,
+        need_bytes: usize,
+    ) -> Result<CUdeviceptr> {
+        self.cu
+            .ensure_scratch(&mut self.scratch.slots[slot_idx], need_bytes)
+    }
+
+    pub(crate) fn ensure_kv_buf(
+        &self,
+        slot: &mut Option<CudaBuffer>,
+        old_bytes: usize,
+        need_bytes: usize,
+    ) -> Result<CUdeviceptr> {
+        let realloc = match slot {
+            Some(b) => b.capacity_bytes < need_bytes,
+            None => true,
+        };
+        if realloc {
+            let cap = need_bytes.max(4096).next_power_of_two();
+            unsafe {
+                let mut dptr: CUdeviceptr = 0;
+                check_cu(
+                    (self.cu.fns.cuMemAlloc_v2)(&mut dptr, cap),
+                    &format!("cuMemAlloc_v2(kv {:.2} MB)", cap as f64 / (1024.0 * 1024.0)),
+                )?;
+                if let Some(old_buf) = slot.as_ref() {
+                    if old_bytes > 0 {
+                        check_cu(
+                            (self.cu.fns.cuMemcpyDtoD_v2)(dptr, old_buf.ptr, old_bytes),
+                            "cuMemcpyDtoD_v2(kv_grow)",
+                        )?;
+                    }
+                }
+                *slot = Some(CudaBuffer {
+                    handle: Arc::clone(&self.cu.handle),
+                    ptr: dptr,
+                    capacity_bytes: cap,
+                });
+            }
+        }
+        Ok(slot.as_ref().unwrap().ptr)
+    }
+
+    pub(crate) fn htod_f32(&self, dst: CUdeviceptr, src: &[f32]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuMemcpyHtoD_v2)(dst, src.as_ptr() as *const c_void, src.len() * 4),
+                "cuMemcpyHtoD_v2(f32)",
+            )
+        }
+    }
+
+    pub(crate) fn htod_i32(&self, dst: CUdeviceptr, src: &[i32]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuMemcpyHtoD_v2)(dst, src.as_ptr() as *const c_void, src.len() * 4),
+                "cuMemcpyHtoD_v2(i32)",
+            )
+        }
+    }
+
+    pub(crate) fn dtod_bytes(
+        &self,
+        dst: CUdeviceptr,
+        src: CUdeviceptr,
+        bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuMemcpyDtoD_v2)(dst, src, bytes),
+                "cuMemcpyDtoD_v2",
+            )
+        }
+    }
+
+    pub(crate) fn dtoh_f32(&self, src: CUdeviceptr, len: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0.0f32; len];
+        if len > 0 {
+            unsafe {
+                check_cu(
+                    (self.cu.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, src, len * 4),
+                    "cuMemcpyDtoH_v2(f32)",
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn dtoh_u32_scalar(&self, src: CUdeviceptr) -> Result<u32> {
+        let mut val = 0u32;
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuMemcpyDtoH_v2)(&mut val as *mut u32 as *mut c_void, src, 4),
+                "cuMemcpyDtoH_v2(u32)",
+            )?;
+        }
+        Ok(val)
+    }
+
+    pub(crate) fn linear(
+        &self,
+        x_ptr: CUdeviceptr,
+        w: CudaWeightDesc<'_>,
+        y_ptr: CUdeviceptr,
+        m: usize,
+    ) -> Result<()> {
+        unsafe { self.cu.launch_linear_dev(x_ptr, w, y_ptr, m) }
+    }
+
+    /// Fused `act(gate(x)) * up(x)` in a single kernel launch (reads `x` once).
+    pub(crate) fn mlp_gate_up_geglu(
+        &self,
+        x_ptr: CUdeviceptr,
+        gate_w: CudaWeightDesc<'_>,
+        up_w: CudaWeightDesc<'_>,
+        out_ptr: CUdeviceptr,
+        m: usize,
+        is_silu: bool,
+    ) -> Result<()> {
+        debug_assert_eq!(gate_w.out_features, up_w.out_features);
+        debug_assert_eq!(gate_w.in_features, up_w.in_features);
+        if gate_w.quant == up_w.quant {
+            let (qtype_id, row_bytes) = gate_w.quant.unwrap_or((0u32, gate_w.in_features * 4));
+            let mut x_arg = x_ptr;
+            let mut wg_arg = gate_w.buf.ptr + gate_w.byte_offset as u64;
+            let mut wu_arg = up_w.buf.ptr + up_w.byte_offset as u64;
+            let mut o_arg = out_ptr;
+            let mut m_u = m as u32;
+            let mut n_u = gate_w.out_features as u32;
+            let mut k_u = gate_w.in_features as u32;
+            let mut qt_u = qtype_id;
+            let mut rb_u = row_bytes as u32;
+            let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+            let mut params: [*mut c_void; 10] = [
+                &mut x_arg as *mut _ as *mut c_void,
+                &mut wg_arg as *mut _ as *mut c_void,
+                &mut wu_arg as *mut _ as *mut c_void,
+                &mut o_arg as *mut _ as *mut c_void,
+                &mut m_u as *mut _ as *mut c_void,
+                &mut n_u as *mut _ as *mut c_void,
+                &mut k_u as *mut _ as *mut c_void,
+                &mut qt_u as *mut _ as *mut c_void,
+                &mut rb_u as *mut _ as *mut c_void,
+                &mut mode_u as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                return check_cu(
+                    (self.cu.fns.cuLaunchKernel)(
+                        self.cu.fn_mlp_gate_up_geglu,
+                        n_u.div_ceil(4),
+                        m_u,
+                        1,
+                        32,
+                        4,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(mlp_gate_up_geglu)",
+                );
+            }
+        }
+        Err(Error::Backend(
+            "mlp_gate_up_geglu requires matching gate/up quant types".into(),
+        ))
+    }
+
+    pub(crate) fn geglu(
+        &self,
+        g_ptr: CUdeviceptr,
+        u_ptr: CUdeviceptr,
+        o_ptr: CUdeviceptr,
+        len: usize,
+        is_silu: bool,
+    ) -> Result<()> {
+        let mut ga = g_ptr;
+        let mut ua = u_ptr;
+        let mut oa = o_ptr;
+        let mut len_u = len as u32;
+        let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+        let mut params: [*mut c_void; 5] = [
+            &mut ga as *mut _ as *mut c_void,
+            &mut ua as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut len_u as *mut _ as *mut c_void,
+            &mut mode_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_geglu,
+                    len_u.div_ceil(128),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(geglu_f32)",
+            )
+        }
+    }
+
+    /// RMSNorm on device buffers (`x_ptr == y_ptr` is safe in-place).
+    pub(crate) fn rmsnorm(
+        &self,
+        x_ptr: CUdeviceptr,
+        w_ptr: Option<CUdeviceptr>,
+        y_ptr: CUdeviceptr,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let mut xa = x_ptr;
+        let mut wa = w_ptr.unwrap_or(0);
+        let mut ya = y_ptr;
+        let mut r_u = rows as u32;
+        let mut d_u = dim as u32;
+        let mut eps_f = eps;
+        let mut ws_u = if w_ptr.is_some() { 1u32 } else { 0u32 };
+        let mut params: [*mut c_void; 7] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut wa as *mut _ as *mut c_void,
+            &mut ya as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+            &mut eps_f as *mut _ as *mut c_void,
+            &mut ws_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_rmsnorm,
+                    r_u,
+                    1,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(rmsnorm_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn rope_inplace(
+        &self,
+        x_ptr: CUdeviceptr,
+        inv_freq_ptr: CUdeviceptr,
+        seq_len: usize,
+        past_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let half = head_dim / 2;
+        let total = (seq_len * num_heads * half) as u32;
+        let mut xa = x_ptr;
+        let mut fa = inv_freq_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut pl_u = past_len as u32;
+        let mut nh_u = num_heads as u32;
+        let mut hd_u = head_dim as u32;
+        let mut params: [*mut c_void; 6] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut fa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut pl_u as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut hd_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_rope_inplace,
+                    total.div_ceil(128),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(rope_inplace_f32)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gqa_attention(
+        &self,
+        q_ptr: CUdeviceptr,
+        k_cache_ptr: CUdeviceptr,
+        v_cache_ptr: CUdeviceptr,
+        vis_bids_ptr: Option<CUdeviceptr>,
+        o_ptr: CUdeviceptr,
+        seq_len: usize,
+        past_len: usize,
+        total_kv: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        sliding_window: Option<usize>,
+    ) -> Result<()> {
+        if head_dim > 512 {
+            return Err(Error::Backend(format!(
+                "gqa_attn_f32 requires head_dim <= 512, got {head_dim}"
+            )));
+        }
+        let mut qa = q_ptr;
+        let mut ka = k_cache_ptr;
+        let mut va = v_cache_ptr;
+        let mut ba = vis_bids_ptr.unwrap_or(0);
+        let mut oa = o_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut pl_u = past_len as u32;
+        let mut tkv_u = total_kv as u32;
+        let mut nh_u = num_heads as u32;
+        let mut nkvh_u = num_kv_heads as u32;
+        let mut hd_u = head_dim as u32;
+        let mut sw_u = sliding_window.unwrap_or(0) as u32;
+        let mut hvb_u = if vis_bids_ptr.is_some() { 1u32 } else { 0u32 };
+        let mut params: [*mut c_void; 13] = [
+            &mut qa as *mut _ as *mut c_void,
+            &mut ka as *mut _ as *mut c_void,
+            &mut va as *mut _ as *mut c_void,
+            &mut ba as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut pl_u as *mut _ as *mut c_void,
+            &mut tkv_u as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut nkvh_u as *mut _ as *mut c_void,
+            &mut hd_u as *mut _ as *mut c_void,
+            &mut sw_u as *mut _ as *mut c_void,
+            &mut hvb_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_gqa_attn,
+                    sl_u,
+                    nh_u,
+                    1,
+                    32,
+                    4,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(gqa_attn_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn residual_add(
+        &self,
+        dst_ptr: CUdeviceptr,
+        a_ptr: CUdeviceptr,
+        b_ptr: CUdeviceptr,
+        len: usize,
+    ) -> Result<()> {
+        let mut da = dst_ptr;
+        let mut aa = a_ptr;
+        let mut ba = b_ptr;
+        let mut len_u = len as u32;
+        let mut params: [*mut c_void; 4] = [
+            &mut da as *mut _ as *mut c_void,
+            &mut aa as *mut _ as *mut c_void,
+            &mut ba as *mut _ as *mut c_void,
+            &mut len_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_residual_add,
+                    len_u.div_ceil(128),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(residual_add_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn scale_inplace(&self, x_ptr: CUdeviceptr, scale: f32, len: usize) -> Result<()> {
+        let mut xa = x_ptr;
+        let mut s_f = scale;
+        let mut len_u = len as u32;
+        let mut params: [*mut c_void; 3] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut s_f as *mut _ as *mut c_void,
+            &mut len_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_scale_inplace,
+                    len_u.div_ceil(128),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(scale_inplace_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn ple_combine(
+        &self,
+        normed_ptr: CUdeviceptr,
+        token_ple_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        len: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let mut na = normed_ptr;
+        let mut ta = token_ple_ptr;
+        let mut oa = out_ptr;
+        let mut len_u = len as u32;
+        let mut s_f = scale;
+        let mut params: [*mut c_void; 5] = [
+            &mut na as *mut _ as *mut c_void,
+            &mut ta as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut len_u as *mut _ as *mut c_void,
+            &mut s_f as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_ple_combine,
+                    len_u.div_ceil(128),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(ple_combine_f32)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ple_gate_act_mul(
+        &self,
+        gate_ptr: CUdeviceptr,
+        all_ple_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        seq_len: usize,
+        num_layers: usize,
+        layer_idx: usize,
+        ple_dim: usize,
+        is_silu: bool,
+    ) -> Result<()> {
+        let total = (seq_len * ple_dim) as u32;
+        let mut ga = gate_ptr;
+        let mut pa = all_ple_ptr;
+        let mut oa = out_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut nl_u = num_layers as u32;
+        let mut li_u = layer_idx as u32;
+        let mut pd_u = ple_dim as u32;
+        let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+        let mut params: [*mut c_void; 8] = [
+            &mut ga as *mut _ as *mut c_void,
+            &mut pa as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut nl_u as *mut _ as *mut c_void,
+            &mut li_u as *mut _ as *mut c_void,
+            &mut pd_u as *mut _ as *mut c_void,
+            &mut mode_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_ple_gate_act_mul,
+                    total.div_ceil(128),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(ple_gate_act_mul_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn moe_router_scale(
+        &self,
+        x_ptr: CUdeviceptr,
+        scale_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        seq_len: usize,
+        hidden: usize,
+        root_inv: f32,
+    ) -> Result<()> {
+        let total = (seq_len * hidden) as u32;
+        let mut xa = x_ptr;
+        let mut sa = scale_ptr;
+        let mut oa = out_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut h_u = hidden as u32;
+        let mut ri_f = root_inv;
+        let mut params: [*mut c_void; 6] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut sa as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut h_u as *mut _ as *mut c_void,
+            &mut ri_f as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_moe_router_scale,
+                    total.div_ceil(128),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(moe_router_scale_f32)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_topk_softmax(
+        &self,
+        scores_ptr: CUdeviceptr,
+        per_expert_scale_ptr: CUdeviceptr,
+        out_ids_ptr: CUdeviceptr,
+        out_wts_ptr: CUdeviceptr,
+        seq_len: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        if num_experts > 256 || top_k > 16 {
+            return Err(Error::Backend(format!(
+                "moe_topk_softmax_f32 supports num_experts<=256 & top_k<=16, got {num_experts}/{top_k}"
+            )));
+        }
+        let mut sa = scores_ptr;
+        let mut pes_a = per_expert_scale_ptr;
+        let mut ia = out_ids_ptr;
+        let mut wa = out_wts_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut ne_u = num_experts as u32;
+        let mut tk_u = top_k as u32;
+        let mut params: [*mut c_void; 7] = [
+            &mut sa as *mut _ as *mut c_void,
+            &mut pes_a as *mut _ as *mut c_void,
+            &mut ia as *mut _ as *mut c_void,
+            &mut wa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut ne_u as *mut _ as *mut c_void,
+            &mut tk_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_moe_topk_softmax,
+                    sl_u,
+                    1,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(moe_topk_softmax_f32)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_experts_batched(
+        &self,
+        x_ptr: CUdeviceptr,
+        gu_buf: &CudaBuffer,
+        gu_qtype: u32,
+        gu_row_bytes: usize,
+        gu_expert_stride: usize,
+        dn_buf: &CudaBuffer,
+        dn_qtype: u32,
+        dn_row_bytes: usize,
+        dn_expert_stride: usize,
+        ids_ptr: CUdeviceptr,
+        wts_ptr: CUdeviceptr,
+        act_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        seq_len: usize,
+        top_k: usize,
+        hidden: usize,
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Result<()> {
+        let mut x_arg = x_ptr;
+        let mut wgu_arg = gu_buf.ptr;
+        let mut ids_arg = ids_ptr;
+        let mut act_arg = act_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut tk_u = top_k as u32;
+        let mut mi_u = moe_inter as u32;
+        let mut hid_u = hidden as u32;
+        let mut gqt_u = gu_qtype;
+        let mut grb_u = gu_row_bytes as u32;
+        let mut gstride_u = gu_expert_stride as u64;
+        let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+
+        let mut p1: [*mut c_void; 12] = [
+            &mut x_arg as *mut _ as *mut c_void,
+            &mut wgu_arg as *mut _ as *mut c_void,
+            &mut ids_arg as *mut _ as *mut c_void,
+            &mut act_arg as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut tk_u as *mut _ as *mut c_void,
+            &mut mi_u as *mut _ as *mut c_void,
+            &mut hid_u as *mut _ as *mut c_void,
+            &mut gqt_u as *mut _ as *mut c_void,
+            &mut grb_u as *mut _ as *mut c_void,
+            &mut gstride_u as *mut _ as *mut c_void,
+            &mut mode_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_moe_gate_up_geglu,
+                    mi_u.div_ceil(4),
+                    tk_u,
+                    sl_u,
+                    32,
+                    4,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    p1.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(moe_gate_up_geglu_quant)",
+            )?;
+
+            let mut wdn_arg = dn_buf.ptr;
+            let mut wts_arg = wts_ptr;
+            let mut out_arg = out_ptr;
+            let mut dqt_u = dn_qtype;
+            let mut drb_u = dn_row_bytes as u32;
+            let mut dstride_u = dn_expert_stride as u64;
+
+            let mut p2: [*mut c_void; 12] = [
+                &mut act_arg as *mut _ as *mut c_void,
+                &mut wdn_arg as *mut _ as *mut c_void,
+                &mut ids_arg as *mut _ as *mut c_void,
+                &mut wts_arg as *mut _ as *mut c_void,
+                &mut out_arg as *mut _ as *mut c_void,
+                &mut sl_u as *mut _ as *mut c_void,
+                &mut tk_u as *mut _ as *mut c_void,
+                &mut hid_u as *mut _ as *mut c_void,
+                &mut mi_u as *mut _ as *mut c_void,
+                &mut dqt_u as *mut _ as *mut c_void,
+                &mut drb_u as *mut _ as *mut c_void,
+                &mut dstride_u as *mut _ as *mut c_void,
+            ];
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_moe_down_reduce,
+                    hid_u.div_ceil(4),
+                    sl_u,
+                    1,
+                    32,
+                    4,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    p2.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(moe_down_reduce_quant)",
+            )
+        }
+    }
+
+    pub(crate) fn softcap_inplace(
+        &self,
+        logits_ptr: CUdeviceptr,
+        len: usize,
+        cap: f32,
+    ) -> Result<()> {
+        let mut la = logits_ptr;
+        let mut len_u = len as u32;
+        let mut cap_f = cap;
+        let mut params: [*mut c_void; 3] = [
+            &mut la as *mut _ as *mut c_void,
+            &mut len_u as *mut _ as *mut c_void,
+            &mut cap_f as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_softcap_inplace,
+                    len_u.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(softcap_inplace_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn argmax_u32(&mut self, logits_ptr: CUdeviceptr, len: usize) -> Result<u32> {
+        let n_blocks = 128u32.min((len as u32).div_ceil(256)).max(1);
+        let tmp_ptr = self.ensure_slot(SCRATCH_ARGMAX_TMP, (n_blocks as usize) * 8)?;
+        let out_ptr = self.ensure_slot(SCRATCH_ARGMAX_OUT, 16)?;
+        let vals_ptr = tmp_ptr;
+        let idxs_ptr = tmp_ptr + (n_blocks as u64) * 4;
+
+        let mut la = logits_ptr;
+        let mut va = vals_ptr;
+        let mut ia = idxs_ptr;
+        let mut len_u = len as u32;
+        let mut p1: [*mut c_void; 4] = [
+            &mut la as *mut _ as *mut c_void,
+            &mut va as *mut _ as *mut c_void,
+            &mut ia as *mut _ as *mut c_void,
+            &mut len_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_argmax_stage1,
+                    n_blocks,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    p1.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(argmax_stage1_f32)",
+            )?;
+
+            let mut oa = out_ptr;
+            let mut nb_u = n_blocks;
+            let mut p2: [*mut c_void; 4] = [
+                &mut va as *mut _ as *mut c_void,
+                &mut ia as *mut _ as *mut c_void,
+                &mut oa as *mut _ as *mut c_void,
+                &mut nb_u as *mut _ as *mut c_void,
+            ];
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_argmax_stage2,
+                    1,
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    p2.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(argmax_stage2_f32)",
+            )?;
+        }
+        self.dtoh_u32_scalar(out_ptr)
+    }
+
+    pub(crate) fn concat_two(
+        &self,
+        a_ptr: CUdeviceptr,
+        b_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        seq_len: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let total = (seq_len * dim) as u32;
+        let mut aa = a_ptr;
+        let mut ba = b_ptr;
+        let mut oa = out_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut d_u = dim as u32;
+        let mut params: [*mut c_void; 5] = [
+            &mut aa as *mut _ as *mut c_void,
+            &mut ba as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_concat_two,
+                    total.div_ceil(128),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(concat_two_f32)",
+            )
+        }
+    }
+}
 
 impl CudaBackend {
     pub fn new() -> Result<Self> {
@@ -273,32 +1247,62 @@ impl CudaBackend {
             let fn_matmul = get_fn("matmul_f32")?;
             let fn_matvec = get_fn("matvec_f32")?;
             let fn_matvec_quant = get_fn("matvec_quant")?;
+            let fn_matvec_quant_2row = get_fn("matvec_quant_2row")?;
+            let fn_mlp_gate_up_geglu = get_fn("mlp_gate_up_geglu")?;
             let fn_rmsnorm = get_fn("rmsnorm_f32")?;
             let fn_geglu = get_fn("geglu_f32")?;
             let fn_vision_attn = get_fn("vision_attn_f32")?;
             let fn_moe_gate_up_geglu = get_fn("moe_gate_up_geglu_quant")?;
             let fn_moe_down_reduce = get_fn("moe_down_reduce_quant")?;
+            let fn_rope_inplace = get_fn("rope_inplace_f32")?;
+            let fn_gqa_attn = get_fn("gqa_attn_f32")?;
+            let fn_residual_add = get_fn("residual_add_f32")?;
+            let fn_scale_inplace = get_fn("scale_inplace_f32")?;
+            let fn_ple_combine = get_fn("ple_combine_f32")?;
+            let fn_ple_gate_act_mul = get_fn("ple_gate_act_mul_f32")?;
+            let fn_moe_router_scale = get_fn("moe_router_scale_f32")?;
+            let fn_moe_topk_softmax = get_fn("moe_topk_softmax_f32")?;
+            let fn_softcap_inplace = get_fn("softcap_inplace_f32")?;
+            let fn_argmax_stage1 = get_fn("argmax_stage1_f32")?;
+            let fn_argmax_stage2 = get_fn("argmax_stage2_f32")?;
+            let fn_concat_two = get_fn("concat_two_f32")?;
+
+            let handle = Arc::new(CudaContextHandle {
+                ctx,
+                module,
+                set_ctx_fn: fns.cuCtxSetCurrent,
+                free_fn: fns.cuMemFree_v2,
+                unload_module_fn: fns.cuModuleUnload,
+                destroy_ctx_fn: fns.cuCtxDestroy_v2,
+            });
 
             Ok(Self {
                 fns,
-                ctx,
-                module,
+                handle,
                 device_name: format!("{device_name} sm_{cc_major}{cc_minor}"),
                 fn_matmul,
                 fn_matvec,
                 fn_matvec_quant,
+                fn_matvec_quant_2row,
+                fn_mlp_gate_up_geglu,
                 fn_rmsnorm,
                 fn_geglu,
                 fn_vision_attn,
                 fn_moe_gate_up_geglu,
                 fn_moe_down_reduce,
-                lock: Mutex::new(CudaScratch {
-                    a: None,
-                    b: None,
-                    c: None,
-                    d: None,
-                    e: None,
-                }),
+                fn_rope_inplace,
+                fn_gqa_attn,
+                fn_residual_add,
+                fn_scale_inplace,
+                fn_ple_combine,
+                fn_ple_gate_act_mul,
+                fn_moe_router_scale,
+                fn_moe_topk_softmax,
+                fn_softcap_inplace,
+                fn_argmax_stage1,
+                fn_argmax_stage2,
+                fn_concat_two,
+                lock: Mutex::new(CudaScratch::new()),
             })
         }
     }
@@ -307,10 +1311,24 @@ impl CudaBackend {
         &self.device_name
     }
 
+    pub(crate) fn begin_session(&self) -> Result<CudaSession<'_>> {
+        let scratch = self.lock.lock().unwrap();
+        unsafe {
+            check_cu(
+                (self.fns.cuCtxSetCurrent)(self.handle.ctx),
+                "cuCtxSetCurrent",
+            )?;
+        }
+        Ok(CudaSession { cu: self, scratch })
+    }
+
     pub fn create_buffer_bytes(&self, raw: &[u8]) -> Result<CudaBuffer> {
         let bytes = raw.len().max(64).div_ceil(4) * 4;
         unsafe {
-            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
+            check_cu(
+                (self.fns.cuCtxSetCurrent)(self.handle.ctx),
+                "cuCtxSetCurrent",
+            )?;
             let mut dptr: CUdeviceptr = 0;
             check_cu(
                 (self.fns.cuMemAlloc_v2)(&mut dptr, bytes),
@@ -323,9 +1341,7 @@ impl CudaBackend {
                 )?;
             }
             Ok(CudaBuffer {
-                free_fn: self.fns.cuMemFree_v2,
-                set_ctx_fn: self.fns.cuCtxSetCurrent,
-                ctx: self.ctx,
+                handle: Arc::clone(&self.handle),
                 ptr: dptr,
                 capacity_bytes: bytes,
             })
@@ -353,9 +1369,7 @@ impl CudaBackend {
                 let mut dptr: CUdeviceptr = 0;
                 check_cu((self.fns.cuMemAlloc_v2)(&mut dptr, cap), "cuMemAlloc_v2")?;
                 *slot = Some(CudaBuffer {
-                    free_fn: self.fns.cuMemFree_v2,
-                    set_ctx_fn: self.fns.cuCtxSetCurrent,
-                    ctx: self.ctx,
+                    handle: Arc::clone(&self.handle),
                     ptr: dptr,
                     capacity_bytes: cap,
                 });
@@ -382,6 +1396,34 @@ impl CudaBackend {
         if let Some((qtype_id, row_bytes)) = w.quant {
             let mut qt_u = qtype_id;
             let mut rb_u = row_bytes as u32;
+            // 2-row-per-warp fast path for single-token Q4_0 / Q8_0 GEMV with large N (halves X traffic!)
+            if m == 1 && n_u >= 1024 && (qtype_id == 2 || qtype_id == 8) {
+                let mut params: [*mut c_void; 7] = [
+                    &mut a_arg as *mut _ as *mut c_void,
+                    &mut w_arg as *mut _ as *mut c_void,
+                    &mut c_arg as *mut _ as *mut c_void,
+                    &mut n_u as *mut _ as *mut c_void,
+                    &mut k_u as *mut _ as *mut c_void,
+                    &mut qt_u as *mut _ as *mut c_void,
+                    &mut rb_u as *mut _ as *mut c_void,
+                ];
+                return check_cu(
+                    (self.fns.cuLaunchKernel)(
+                        self.fn_matvec_quant_2row,
+                        n_u.div_ceil(8),
+                        1,
+                        1,
+                        32,
+                        4,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(matvec_quant_2row)",
+                );
+            }
             let mut params: [*mut c_void; 8] = [
                 &mut a_arg as *mut _ as *mut c_void,
                 &mut w_arg as *mut _ as *mut c_void,
@@ -469,36 +1511,23 @@ impl CudaBackend {
         n: usize,
         k: usize,
     ) -> Result<Vec<f32>> {
-        let mut scratch = self.lock.lock().unwrap();
-        unsafe {
-            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
-            let a_ptr = self.ensure_scratch(&mut scratch.a, x.len() * 4)?;
-            let c_ptr = self.ensure_scratch(&mut scratch.c, m * n * 4)?;
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(a_ptr, x.as_ptr() as *const c_void, x.len() * 4),
-                "cuMemcpyHtoD_v2",
-            )?;
-
-            self.launch_linear_dev(
-                a_ptr,
-                CudaWeightDesc {
-                    buf: w_gpu,
-                    byte_offset: w_byte_offset,
-                    quant: None,
-                    out_features: n,
-                    in_features: k,
-                },
-                c_ptr,
-                m,
-            )?;
-
-            let mut out = vec![0.0f32; m * n];
-            check_cu(
-                (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, c_ptr, m * n * 4),
-                "cuMemcpyDtoH_v2",
-            )?;
-            Ok(out)
-        }
+        let mut sess = self.begin_session()?;
+        let a_ptr = sess.ensure_slot(SCRATCH_H, x.len() * 4)?;
+        let c_ptr = sess.ensure_slot(SCRATCH_TMP, m * n * 4)?;
+        sess.htod_f32(a_ptr, x)?;
+        sess.linear(
+            a_ptr,
+            CudaWeightDesc {
+                buf: w_gpu,
+                byte_offset: w_byte_offset,
+                quant: None,
+                out_features: n,
+                in_features: k,
+            },
+            c_ptr,
+            m,
+        )?;
+        sess.dtoh_f32(c_ptr, m * n)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -513,40 +1542,26 @@ impl CudaBackend {
         n: usize,
         k: usize,
     ) -> Result<Vec<f32>> {
-        let mut scratch = self.lock.lock().unwrap();
-        unsafe {
-            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
-            let a_ptr = self.ensure_scratch(&mut scratch.a, x.len() * 4)?;
-            let c_ptr = self.ensure_scratch(&mut scratch.c, m * n * 4)?;
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(a_ptr, x.as_ptr() as *const c_void, x.len() * 4),
-                "cuMemcpyHtoD_v2",
-            )?;
-
-            self.launch_linear_dev(
-                a_ptr,
-                CudaWeightDesc {
-                    buf: w_gpu,
-                    byte_offset: w_byte_offset,
-                    quant: Some((qtype_id, row_bytes)),
-                    out_features: n,
-                    in_features: k,
-                },
-                c_ptr,
-                m,
-            )?;
-
-            let mut out = vec![0.0f32; m * n];
-            check_cu(
-                (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, c_ptr, m * n * 4),
-                "cuMemcpyDtoH_v2",
-            )?;
-            Ok(out)
-        }
+        let mut sess = self.begin_session()?;
+        let a_ptr = sess.ensure_slot(SCRATCH_H, x.len() * 4)?;
+        let c_ptr = sess.ensure_slot(SCRATCH_TMP, m * n * 4)?;
+        sess.htod_f32(a_ptr, x)?;
+        sess.linear(
+            a_ptr,
+            CudaWeightDesc {
+                buf: w_gpu,
+                byte_offset: w_byte_offset,
+                quant: Some((qtype_id, row_bytes)),
+                out_features: n,
+                in_features: k,
+            },
+            c_ptr,
+            m,
+        )?;
+        sess.dtoh_f32(c_ptr, m * n)
     }
 
-    /// Fused on-GPU dense MLP: `down(act(gate(x)) * up(x))` in 1 HtoD + 4 chained launches + 1 DtoH.
-    /// Eliminates 3 PCIe round-trips and intermediate `intermediate_size` host transfers per layer!
+    /// Fused on-GPU dense MLP: `down(act(gate(x)) * up(x))` in 1 HtoD + 2 chained launches + 1 DtoH.
     pub fn mlp_geglu_resident(
         &self,
         x: &[f32],
@@ -558,70 +1573,26 @@ impl CudaBackend {
     ) -> Result<Vec<f32>> {
         let inter = gate_w.out_features;
         let out_dim = down_w.out_features;
-        let mut scratch = self.lock.lock().unwrap();
-        unsafe {
-            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
-            let x_ptr = self.ensure_scratch(&mut scratch.a, x.len() * 4)?;
-            let g_ptr = self.ensure_scratch(&mut scratch.b, m * inter * 4)?;
-            let u_ptr = self.ensure_scratch(&mut scratch.c, m * inter * 4)?;
-            let act_ptr = self.ensure_scratch(&mut scratch.d, m * inter * 4)?;
-            let out_ptr = self.ensure_scratch(&mut scratch.e, m * out_dim * 4)?;
+        let mut sess = self.begin_session()?;
+        let x_ptr = sess.ensure_slot(SCRATCH_H, x.len() * 4)?;
+        let act_ptr = sess.ensure_slot(SCRATCH_MLP_ACT, m * inter * 4)?;
+        let out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, m * out_dim * 4)?;
+        sess.htod_f32(x_ptr, x)?;
 
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(x_ptr, x.as_ptr() as *const c_void, x.len() * 4),
-                "cuMemcpyHtoD_v2(mlp_x)",
-            )?;
-
-            self.launch_linear_dev(x_ptr, gate_w, g_ptr, m)?;
-            self.launch_linear_dev(x_ptr, up_w, u_ptr, m)?;
-
-            let mut ga = g_ptr;
-            let mut ua = u_ptr;
-            let mut aa = act_ptr;
-            let mut len_u = (m * inter) as u32;
-            let mut mode_u = if is_silu { 1u32 } else { 0u32 };
-            let mut gparams: [*mut c_void; 5] = [
-                &mut ga as *mut _ as *mut c_void,
-                &mut ua as *mut _ as *mut c_void,
-                &mut aa as *mut _ as *mut c_void,
-                &mut len_u as *mut _ as *mut c_void,
-                &mut mode_u as *mut _ as *mut c_void,
-            ];
-            check_cu(
-                (self.fns.cuLaunchKernel)(
-                    self.fn_geglu,
-                    len_u.div_ceil(128),
-                    1,
-                    1,
-                    128,
-                    1,
-                    1,
-                    0,
-                    ptr::null_mut(),
-                    gparams.as_mut_ptr(),
-                    ptr::null_mut(),
-                ),
-                "cuLaunchKernel(geglu_f32)",
-            )?;
-
-            self.launch_linear_dev(act_ptr, down_w, out_ptr, m)?;
-
-            let mut out = vec![0.0f32; m * out_dim];
-            check_cu(
-                (self.fns.cuMemcpyDtoH_v2)(
-                    out.as_mut_ptr() as *mut c_void,
-                    out_ptr,
-                    m * out_dim * 4,
-                ),
-                "cuMemcpyDtoH_v2(mlp_out)",
-            )?;
-            Ok(out)
+        if gate_w.quant == up_w.quant {
+            sess.mlp_gate_up_geglu(x_ptr, gate_w, up_w, act_ptr, m, is_silu)?;
+        } else {
+            let g_ptr = sess.ensure_slot(SCRATCH_MLP_UP, m * inter * 4)?;
+            let u_ptr = sess.ensure_slot(SCRATCH_TMP, m * inter * 4)?;
+            sess.linear(x_ptr, gate_w, g_ptr, m)?;
+            sess.linear(x_ptr, up_w, u_ptr, m)?;
+            sess.geglu(g_ptr, u_ptr, act_ptr, m * inter, is_silu)?;
         }
+        sess.linear(act_ptr, down_w, out_ptr, m)?;
+        sess.dtoh_f32(out_ptr, m * out_dim)
     }
 
-    /// Fused on-GPU MoE top-K execution for a single token: runs ALL `top_k` selected experts
-    /// in just 2 GPU kernel launches (`moe_gate_up_geglu_quant` + `moe_down_reduce_quant`)
-    /// with 1 HtoD (`x`) and 1 DtoH (`out`), reducing 16 PCIe round-trips per layer to 1!
+    /// Fused on-GPU MoE top-K execution for a single token.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_top_k_quantized_resident(
         &self,
@@ -641,25 +1612,16 @@ impl CudaBackend {
         is_silu: bool,
     ) -> Result<Vec<f32>> {
         let top_k = expert_ids.len();
-        debug_assert_eq!(expert_weights.len(), top_k);
-        debug_assert_eq!(x_tok.len(), hidden);
+        let mut sess = self.begin_session()?;
+        let x_ptr = sess.ensure_slot(SCRATCH_H, hidden * 4)?;
+        let meta_ptr = sess.ensure_slot(SCRATCH_MOE_META, (top_k * 8).max(64))?;
+        let act_ptr = sess.ensure_slot(SCRATCH_MLP_ACT, top_k * moe_inter * 4)?;
+        let out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, hidden * 4)?;
 
-        let mut scratch = self.lock.lock().unwrap();
+        let ids_ptr = meta_ptr;
+        let wts_ptr = meta_ptr + (top_k * 4) as u64;
+        sess.htod_f32(x_ptr, x_tok)?;
         unsafe {
-            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
-            let x_ptr = self.ensure_scratch(&mut scratch.a, hidden * 4)?;
-            let meta_bytes = top_k * 4 * 2; // ids[top_k] + weights[top_k]
-            let meta_ptr = self.ensure_scratch(&mut scratch.b, meta_bytes.max(64))?;
-            let act_ptr = self.ensure_scratch(&mut scratch.c, top_k * moe_inter * 4)?;
-            let out_ptr = self.ensure_scratch(&mut scratch.d, hidden * 4)?;
-
-            let ids_ptr = meta_ptr;
-            let wts_ptr = meta_ptr + (top_k * 4) as u64;
-
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(x_ptr, x_tok.as_ptr() as *const c_void, hidden * 4),
-                "cuMemcpyHtoD_v2(moe_x)",
-            )?;
             check_cu(
                 (self.fns.cuMemcpyHtoD_v2)(
                     ids_ptr,
@@ -676,95 +1638,28 @@ impl CudaBackend {
                 ),
                 "cuMemcpyHtoD_v2(moe_wts)",
             )?;
-
-            // Kernel 1: fused gate+up+GeGLU for all top_k experts in parallel
-            let mut x_arg = x_ptr;
-            let mut wgu_arg = gu_buf.ptr;
-            let mut ids_arg = ids_ptr;
-            let mut act_arg = act_ptr;
-            let mut tk_u = top_k as u32;
-            let mut mi_u = moe_inter as u32;
-            let mut hid_u = hidden as u32;
-            let mut gqt_u = gu_qtype;
-            let mut grb_u = gu_row_bytes as u32;
-            let mut gstride_u = gu_expert_stride as u64;
-            let mut mode_u = if is_silu { 1u32 } else { 0u32 };
-
-            let mut p1: [*mut c_void; 11] = [
-                &mut x_arg as *mut _ as *mut c_void,
-                &mut wgu_arg as *mut _ as *mut c_void,
-                &mut ids_arg as *mut _ as *mut c_void,
-                &mut act_arg as *mut _ as *mut c_void,
-                &mut tk_u as *mut _ as *mut c_void,
-                &mut mi_u as *mut _ as *mut c_void,
-                &mut hid_u as *mut _ as *mut c_void,
-                &mut gqt_u as *mut _ as *mut c_void,
-                &mut grb_u as *mut _ as *mut c_void,
-                &mut gstride_u as *mut _ as *mut c_void,
-                &mut mode_u as *mut _ as *mut c_void,
-            ];
-            check_cu(
-                (self.fns.cuLaunchKernel)(
-                    self.fn_moe_gate_up_geglu,
-                    mi_u.div_ceil(4),
-                    tk_u,
-                    1,
-                    32,
-                    4,
-                    1,
-                    0,
-                    ptr::null_mut(),
-                    p1.as_mut_ptr(),
-                    ptr::null_mut(),
-                ),
-                "cuLaunchKernel(moe_gate_up_geglu_quant)",
-            )?;
-
-            // Kernel 2: fused down-projection + weighted sum across all top_k experts
-            let mut wdn_arg = dn_buf.ptr;
-            let mut wts_arg = wts_ptr;
-            let mut out_arg = out_ptr;
-            let mut dqt_u = dn_qtype;
-            let mut drb_u = dn_row_bytes as u32;
-            let mut dstride_u = dn_expert_stride as u64;
-
-            let mut p2: [*mut c_void; 11] = [
-                &mut act_arg as *mut _ as *mut c_void,
-                &mut wdn_arg as *mut _ as *mut c_void,
-                &mut ids_arg as *mut _ as *mut c_void,
-                &mut wts_arg as *mut _ as *mut c_void,
-                &mut out_arg as *mut _ as *mut c_void,
-                &mut tk_u as *mut _ as *mut c_void,
-                &mut hid_u as *mut _ as *mut c_void,
-                &mut mi_u as *mut _ as *mut c_void,
-                &mut dqt_u as *mut _ as *mut c_void,
-                &mut drb_u as *mut _ as *mut c_void,
-                &mut dstride_u as *mut _ as *mut c_void,
-            ];
-            check_cu(
-                (self.fns.cuLaunchKernel)(
-                    self.fn_moe_down_reduce,
-                    hid_u.div_ceil(4),
-                    1,
-                    1,
-                    32,
-                    4,
-                    1,
-                    0,
-                    ptr::null_mut(),
-                    p2.as_mut_ptr(),
-                    ptr::null_mut(),
-                ),
-                "cuLaunchKernel(moe_down_reduce_quant)",
-            )?;
-
-            let mut out = vec![0.0f32; hidden];
-            check_cu(
-                (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, out_ptr, hidden * 4),
-                "cuMemcpyDtoH_v2(moe_out)",
-            )?;
-            Ok(out)
         }
+        sess.moe_experts_batched(
+            x_ptr,
+            gu_buf,
+            gu_qtype,
+            gu_row_bytes,
+            gu_expert_stride,
+            dn_buf,
+            dn_qtype,
+            dn_row_bytes,
+            dn_expert_stride,
+            ids_ptr,
+            wts_ptr,
+            act_ptr,
+            out_ptr,
+            1,
+            top_k,
+            hidden,
+            moe_inter,
+            is_silu,
+        )?;
+        sess.dtoh_f32(out_ptr, hidden)
     }
 
     pub fn rmsnorm(
@@ -775,118 +1670,87 @@ impl CudaBackend {
         dim: usize,
         eps: f32,
     ) -> Result<Vec<f32>> {
-        let mut scratch = self.lock.lock().unwrap();
-        unsafe {
-            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
-            let a_ptr = self.ensure_scratch(&mut scratch.a, x.len() * 4)?;
-            let b_ptr = self.ensure_scratch(&mut scratch.b, dim.max(4) * 4)?;
-            let c_ptr = self.ensure_scratch(&mut scratch.c, x.len() * 4)?;
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(a_ptr, x.as_ptr() as *const c_void, x.len() * 4),
-                "cuMemcpyHtoD_v2",
-            )?;
-            if let Some(w) = weight {
-                check_cu(
-                    (self.fns.cuMemcpyHtoD_v2)(b_ptr, w.as_ptr() as *const c_void, w.len() * 4),
-                    "cuMemcpyHtoD_v2",
-                )?;
-            }
-
-            let mut a_arg = a_ptr;
-            let mut b_arg = b_ptr;
-            let mut c_arg = c_ptr;
-            let mut r_u = rows as u32;
-            let mut d_u = dim as u32;
-            let mut eps_f = eps;
-            let mut ws_u = if weight.is_some() { 1u32 } else { 0u32 };
-
-            let mut params: [*mut c_void; 7] = [
-                &mut a_arg as *mut _ as *mut c_void,
-                &mut b_arg as *mut _ as *mut c_void,
-                &mut c_arg as *mut _ as *mut c_void,
-                &mut r_u as *mut _ as *mut c_void,
-                &mut d_u as *mut _ as *mut c_void,
-                &mut eps_f as *mut _ as *mut c_void,
-                &mut ws_u as *mut _ as *mut c_void,
-            ];
-            check_cu(
-                (self.fns.cuLaunchKernel)(
-                    self.fn_rmsnorm,
-                    r_u,
-                    1,
-                    1,
-                    32,
-                    1,
-                    1,
-                    0,
-                    ptr::null_mut(),
-                    params.as_mut_ptr(),
-                    ptr::null_mut(),
-                ),
-                "cuLaunchKernel(rmsnorm_f32)",
-            )?;
-            let mut out = vec![0.0f32; x.len()];
-            check_cu(
-                (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, c_ptr, x.len() * 4),
-                "cuMemcpyDtoH_v2",
-            )?;
-            Ok(out)
+        let mut sess = self.begin_session()?;
+        let a_ptr = sess.ensure_slot(SCRATCH_H, x.len() * 4)?;
+        let b_ptr = sess.ensure_slot(SCRATCH_NORMED, dim.max(4) * 4)?;
+        let c_ptr = sess.ensure_slot(SCRATCH_TMP, x.len() * 4)?;
+        sess.htod_f32(a_ptr, x)?;
+        if let Some(w) = weight {
+            sess.htod_f32(b_ptr, w)?;
         }
+        sess.rmsnorm(a_ptr, weight.map(|_| b_ptr), c_ptr, rows, dim, eps)?;
+        sess.dtoh_f32(c_ptr, x.len())
     }
 
     pub fn geglu(&self, gate: &[f32], up: &[f32], is_silu: bool) -> Result<Vec<f32>> {
         let len = gate.len();
-        let mut scratch = self.lock.lock().unwrap();
-        unsafe {
-            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
-            let a_ptr = self.ensure_scratch(&mut scratch.a, len * 4)?;
-            let b_ptr = self.ensure_scratch(&mut scratch.b, len * 4)?;
-            let c_ptr = self.ensure_scratch(&mut scratch.c, len * 4)?;
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(a_ptr, gate.as_ptr() as *const c_void, len * 4),
-                "cuMemcpyHtoD_v2",
-            )?;
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(b_ptr, up.as_ptr() as *const c_void, len * 4),
-                "cuMemcpyHtoD_v2",
-            )?;
+        let mut sess = self.begin_session()?;
+        let a_ptr = sess.ensure_slot(SCRATCH_H, len * 4)?;
+        let b_ptr = sess.ensure_slot(SCRATCH_NORMED, len * 4)?;
+        let c_ptr = sess.ensure_slot(SCRATCH_TMP, len * 4)?;
+        sess.htod_f32(a_ptr, gate)?;
+        sess.htod_f32(b_ptr, up)?;
+        sess.geglu(a_ptr, b_ptr, c_ptr, len, is_silu)?;
+        sess.dtoh_f32(c_ptr, len)
+    }
 
-            let mut a_arg = a_ptr;
-            let mut b_arg = b_ptr;
-            let mut c_arg = c_ptr;
-            let mut len_u = len as u32;
-            let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+    /// Standalone test/helper wrapper for `gqa_attn_f32` (causal / sliding / vision-bidir).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attention_host(
+        &self,
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        seq_len: usize,
+        past_len: usize,
+        total_kv: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        sliding_window: Option<usize>,
+        vision_block_ids: Option<&[i32]>,
+    ) -> Result<Vec<f32>> {
+        let mut sess = self.begin_session()?;
+        let q_ptr = sess.ensure_slot(SCRATCH_Q, q.len() * 4)?;
+        let k_ptr = sess.ensure_slot(SCRATCH_K, k_cache.len() * 4)?;
+        let v_ptr = sess.ensure_slot(SCRATCH_V, v_cache.len() * 4)?;
+        let o_ptr = sess.ensure_slot(SCRATCH_ATTN_OUT, q.len() * 4)?;
+        sess.htod_f32(q_ptr, q)?;
+        sess.htod_f32(k_ptr, k_cache)?;
+        sess.htod_f32(v_ptr, v_cache)?;
+        let vb_ptr = if let Some(bids) = vision_block_ids {
+            let p = sess.ensure_slot(SCRATCH_VIS_BIDS, bids.len() * 4)?;
+            sess.htod_i32(p, bids)?;
+            Some(p)
+        } else {
+            None
+        };
+        sess.gqa_attention(
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            vb_ptr,
+            o_ptr,
+            seq_len,
+            past_len,
+            total_kv,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            sliding_window,
+        )?;
+        sess.dtoh_f32(o_ptr, q.len())
+    }
 
-            let mut params: [*mut c_void; 5] = [
-                &mut a_arg as *mut _ as *mut c_void,
-                &mut b_arg as *mut _ as *mut c_void,
-                &mut c_arg as *mut _ as *mut c_void,
-                &mut len_u as *mut _ as *mut c_void,
-                &mut mode_u as *mut _ as *mut c_void,
-            ];
-            check_cu(
-                (self.fns.cuLaunchKernel)(
-                    self.fn_geglu,
-                    len_u.div_ceil(128),
-                    1,
-                    1,
-                    128,
-                    1,
-                    1,
-                    0,
-                    ptr::null_mut(),
-                    params.as_mut_ptr(),
-                    ptr::null_mut(),
-                ),
-                "cuLaunchKernel(geglu_f32)",
-            )?;
-            let mut out = vec![0.0f32; len];
-            check_cu(
-                (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, c_ptr, len * 4),
-                "cuMemcpyDtoH_v2",
-            )?;
-            Ok(out)
+    /// Standalone test/helper wrapper for `argmax_f32` + `softcap_inplace_f32`.
+    pub fn softcap_argmax_host(&self, logits: &[f32], cap: Option<f32>) -> Result<u32> {
+        let mut sess = self.begin_session()?;
+        let l_ptr = sess.ensure_slot(SCRATCH_LOGITS, logits.len() * 4)?;
+        sess.htod_f32(l_ptr, logits)?;
+        if let Some(c) = cap {
+            sess.softcap_inplace(l_ptr, logits.len(), c)?;
         }
+        sess.argmax_u32(l_ptr, logits.len())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -914,29 +1778,19 @@ impl CudaBackend {
             .map(|&p| if p { 1u8 } else { 0u8 })
             .collect();
 
-        let mut scratch = self.lock.lock().unwrap();
+        let mut sess = self.begin_session()?;
+        let qkv_ptr = sess.ensure_slot(SCRATCH_H, q_bytes + k_bytes + v_bytes)?;
+        let pad_ptr = sess.ensure_slot(SCRATCH_NORMED, pad_u8.len().max(4))?;
+        let o_ptr = sess.ensure_slot(SCRATCH_TMP, q_bytes)?;
+
+        let q_ptr = qkv_ptr;
+        let k_ptr = qkv_ptr + q_bytes as u64;
+        let v_ptr = k_ptr + k_bytes as u64;
+
+        sess.htod_f32(q_ptr, q)?;
+        sess.htod_f32(k_ptr, k)?;
+        sess.htod_f32(v_ptr, v)?;
         unsafe {
-            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
-            let qkv_ptr = self.ensure_scratch(&mut scratch.a, q_bytes + k_bytes + v_bytes)?;
-            let pad_ptr = self.ensure_scratch(&mut scratch.b, pad_u8.len().max(4))?;
-            let o_ptr = self.ensure_scratch(&mut scratch.c, q_bytes)?;
-
-            let q_ptr = qkv_ptr;
-            let k_ptr = qkv_ptr + q_bytes as u64;
-            let v_ptr = k_ptr + k_bytes as u64;
-
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(q_ptr, q.as_ptr() as *const c_void, q_bytes),
-                "cuMemcpyHtoD_v2(q)",
-            )?;
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(k_ptr, k.as_ptr() as *const c_void, k_bytes),
-                "cuMemcpyHtoD_v2(k)",
-            )?;
-            check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(v_ptr, v.as_ptr() as *const c_void, v_bytes),
-                "cuMemcpyHtoD_v2(v)",
-            )?;
             check_cu(
                 (self.fns.cuMemcpyHtoD_v2)(pad_ptr, pad_u8.as_ptr() as *const c_void, pad_u8.len()),
                 "cuMemcpyHtoD_v2(pad)",
@@ -980,30 +1834,20 @@ impl CudaBackend {
                 ),
                 "cuLaunchKernel(vision_attn_f32)",
             )?;
-            let mut out = vec![0.0f32; q.len()];
-            check_cu(
-                (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, o_ptr, q_bytes),
-                "cuMemcpyDtoH_v2(o)",
-            )?;
-            Ok(out)
         }
+        sess.dtoh_f32(o_ptr, q.len())
     }
 }
 
 impl Drop for CudaBackend {
     fn drop(&mut self) {
-        unsafe {
-            let _ = (self.fns.cuCtxSetCurrent)(self.ctx);
-            if let Ok(mut s) = self.lock.lock() {
-                s.a = None;
-                s.b = None;
-                s.c = None;
-                s.d = None;
-                s.e = None;
+        if let Ok(mut s) = self.lock.lock() {
+            for slot in &mut s.slots {
+                *slot = None;
             }
-            let _ = (self.fns.cuModuleUnload)(self.module);
-            let _ = (self.fns.cuCtxDestroy_v2)(self.ctx);
         }
+        // `self.handle: Arc<CudaContextHandle>` drops automatically once every CudaBuffer
+        // (weights, scratch, and any live KvCache) has been freed.
     }
 }
 
@@ -1101,8 +1945,16 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const unsigned char* q, 
     }
 }
 
-// Coalesced warp-level quantized dot product between `xrow[K]` and `wrow[row_bytes]`.
-// All 32 lanes in a warp cooperate on the same row for 100% coalesced global memory reads.
+__device__ __forceinline__ float apply_act(float g, unsigned int mode) {
+    if (mode == 0u) {
+        const float c = 0.7978845608028654f;
+        return 0.5f * g * (1.0f + tanhf(c * (g + 0.044715f * g * g * g)));
+    }
+    return g / (1.0f + expf(-g));
+}
+
+// Vectorized coalesced warp-level dot product between `xrow[K]` and `wrow[row_bytes]`.
+// Supports F32 (qtype==0), F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K.
 __device__ __forceinline__ float dot_quant_warp(
     const float* __restrict__ xrow,
     const unsigned char* __restrict__ wrow,
@@ -1113,44 +1965,76 @@ __device__ __forceinline__ float dot_quant_warp(
     float sum = 0.0f;
 
     if (qtype == 2u) {
-        // Q4_0: 16 lanes per 32-weight block -> 2 consecutive blocks per warp iteration (100% coalesced)
+        // Q4_0: 4 lanes per 32-weight block (8 blocks/iter), 2x u16 aligned loads + 2x float4 loads
         unsigned int nb = K / 32u;
-        unsigned int half = tid >> 4;
-        unsigned int l16 = tid & 15u;
-        for (unsigned int b = half; b < nb; b += 2u) {
+        unsigned int grp = tid >> 2;
+        unsigned int lane4 = (tid & 3u) * 4u;
+        for (unsigned int b = grp; b < nb; b += 8u) {
             const unsigned char* blk = wrow + (size_t)b * 18u;
-            float d = f16_to_f32(read_u16(blk));
-            unsigned char q = blk[2u + l16];
+            float d = f16_to_f32(*(const unsigned short*)blk);
+            unsigned short u0 = *(const unsigned short*)(blk + 2u + lane4);
+            unsigned short u1 = *(const unsigned short*)(blk + 4u + lane4);
+            unsigned int q4 = (unsigned int)u0 | ((unsigned int)u1 << 16);
             const float* xb = xrow + b * 32u;
-            float v0 = (float)((int)(q & 0xFu) - 8);
-            float v1 = (float)((int)(q >> 4) - 8);
-            float bsum = fmaf(xb[l16], v0, xb[l16 + 16u] * v1);
+            float4 xlo = *(const float4*)(xb + lane4);
+            float4 xhi = *(const float4*)(xb + 16u + lane4);
+            float bsum = 0.0f;
+            bsum = fmaf(xlo.x, (float)((int)((q4      ) & 0xFu) - 8), bsum);
+            bsum = fmaf(xlo.y, (float)((int)((q4 >>  8) & 0xFu) - 8), bsum);
+            bsum = fmaf(xlo.z, (float)((int)((q4 >> 16) & 0xFu) - 8), bsum);
+            bsum = fmaf(xlo.w, (float)((int)((q4 >> 24) & 0xFu) - 8), bsum);
+            bsum = fmaf(xhi.x, (float)((int)((q4 >>  4) & 0xFu) - 8), bsum);
+            bsum = fmaf(xhi.y, (float)((int)((q4 >> 12) & 0xFu) - 8), bsum);
+            bsum = fmaf(xhi.z, (float)((int)((q4 >> 20) & 0xFu) - 8), bsum);
+            bsum = fmaf(xhi.w, (float)((int)((q4 >> 28) & 0xFu) - 8), bsum);
             sum = fmaf(bsum, d, sum);
         }
     } else if (qtype == 8u) {
-        // Q8_0: all 32 lanes cooperate on 1 32-weight block (32 contiguous bytes + 32 contiguous floats)
+        // Q8_0: 8 lanes per 32-weight block (4 blocks/iter), 2x u16 aligned loads + float4, zero shuffles!
         unsigned int nb = K / 32u;
-        for (unsigned int b = 0u; b < nb; ++b) {
+        unsigned int grp = tid >> 3;
+        unsigned int lane4 = (tid & 7u) * 4u;
+        for (unsigned int b = grp; b < nb; b += 4u) {
             const unsigned char* blk = wrow + (size_t)b * 34u;
-            float d = (tid == 0u) ? f16_to_f32(read_u16(blk)) : 0.0f;
-            d = __shfl_sync(0xFFFFFFFFu, d, 0);
-            signed char q = (signed char)blk[2u + tid];
-            sum = fmaf(xrow[b * 32u + tid] * (float)q, d, sum);
+            float d = f16_to_f32(*(const unsigned short*)blk);
+            unsigned short u0 = *(const unsigned short*)(blk + 2u + lane4);
+            unsigned short u1 = *(const unsigned short*)(blk + 4u + lane4);
+            float4 xv = *(const float4*)(xrow + b * 32u + lane4);
+            float q0 = (float)(signed char)(u0 & 0xFFu);
+            float q1 = (float)(signed char)(u0 >> 8);
+            float q2 = (float)(signed char)(u1 & 0xFFu);
+            float q3 = (float)(signed char)(u1 >> 8);
+            float bsum = fmaf(xv.x, q0, fmaf(xv.y, q1, fmaf(xv.z, q2, xv.w * q3)));
+            sum = fmaf(bsum, d, sum);
+        }
+    } else if (qtype == 0u) {
+        // F32: float4 vectorized when K % 4 == 0 and pointers are 16-byte aligned
+        const float* wp = (const float*)wrow;
+        if ((K & 3u) == 0u && (((size_t)xrow & 15u) == 0u) && (((size_t)wp & 15u) == 0u)) {
+            unsigned int k4 = K >> 2;
+            const float4* xp4 = (const float4*)xrow;
+            const float4* wp4 = (const float4*)wp;
+            for (unsigned int i = tid; i < k4; i += 32u) {
+                float4 xv = xp4[i];
+                float4 wv = wp4[i];
+                sum = fmaf(xv.x, wv.x, fmaf(xv.y, wv.y, fmaf(xv.z, wv.z, fmaf(xv.w, wv.w, sum))));
+            }
+        } else {
+            for (unsigned int k = tid; k < K; k += 32u) {
+                sum = fmaf(xrow[k], wp[k], sum);
+            }
         }
     } else if (qtype == 1u) {
-        // F16: 32 lanes stride by 32 (64 contiguous bytes per transaction)
         const unsigned short* wp = (const unsigned short*)wrow;
         for (unsigned int k = tid; k < K; k += 32u) {
             sum = fmaf(xrow[k], f16_to_f32(wp[k]), sum);
         }
     } else if (qtype == 30u) {
-        // BF16: 32 lanes stride by 32
         const unsigned short* wp = (const unsigned short*)wrow;
         for (unsigned int k = tid; k < K; k += 32u) {
             sum = fmaf(xrow[k], bf16_to_f32(wp[k]), sum);
         }
     } else if (qtype == 3u) {
-        // Q4_1: 16 lanes per block
         unsigned int nb = K / 32u;
         unsigned int half = tid >> 4;
         unsigned int l16 = tid & 15u;
@@ -1164,7 +2048,6 @@ __device__ __forceinline__ float dot_quant_warp(
             sum = fmaf(xb[l16 + 16u], (float)(q >> 4) * d + m, sum);
         }
     } else if (qtype == 6u) {
-        // Q5_0: 16 lanes per block
         unsigned int nb = K / 32u;
         unsigned int half = tid >> 4;
         unsigned int l16 = tid & 15u;
@@ -1184,7 +2067,6 @@ __device__ __forceinline__ float dot_quant_warp(
             sum = fmaf(bsum, d, sum);
         }
     } else if (qtype == 7u) {
-        // Q5_1: 16 lanes per block
         unsigned int nb = K / 32u;
         unsigned int half = tid >> 4;
         unsigned int l16 = tid & 15u;
@@ -1201,7 +2083,6 @@ __device__ __forceinline__ float dot_quant_warp(
             sum = fmaf(xb[l16 + 16u], (float)((q >> 4) | xh1) * d + m, sum);
         }
     } else if (qtype == 12u) {
-        // Q4_K: 32 lanes cooperate on each 256-weight super-block (32 contiguous bytes per group)
         unsigned int nb = K / 256u;
         for (unsigned int b = 0u; b < nb; ++b) {
             const unsigned char* blk = wrow + (size_t)b * 144u;
@@ -1223,7 +2104,6 @@ __device__ __forceinline__ float dot_quant_warp(
             }
         }
     } else if (qtype == 13u) {
-        // Q5_K: 32 lanes cooperate on each 256-weight super-block
         unsigned int nb = K / 256u;
         for (unsigned int b = 0u; b < nb; ++b) {
             const unsigned char* blk = wrow + (size_t)b * 176u;
@@ -1251,7 +2131,6 @@ __device__ __forceinline__ float dot_quant_warp(
             }
         }
     } else if (qtype == 14u) {
-        // Q6_K: 32 lanes cooperate on each 256-weight super-block
         unsigned int nb = K / 256u;
         int is = (int)(tid >> 4);
         for (unsigned int b = 0u; b < nb; ++b) {
@@ -1279,6 +2158,117 @@ __device__ __forceinline__ float dot_quant_warp(
     }
 
     return warp_sum(sum);
+}
+
+// Compute TWO dot products sharing the same `xrow` load (halves X traffic & loop overhead!).
+__device__ __forceinline__ void dot_quant_warp_pair(
+    const float* __restrict__ xrow,
+    const unsigned char* __restrict__ wrow0,
+    const unsigned char* __restrict__ wrow1,
+    unsigned int K,
+    unsigned int qtype,
+    unsigned int tid,
+    float* out0,
+    float* out1
+) {
+    if (qtype == 2u) {
+        unsigned int nb = K / 32u;
+        unsigned int grp = tid >> 2;
+        unsigned int lane4 = (tid & 3u) * 4u;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        for (unsigned int b = grp; b < nb; b += 8u) {
+            const float* xb = xrow + b * 32u;
+            float4 xlo = *(const float4*)(xb + lane4);
+            float4 xhi = *(const float4*)(xb + 16u + lane4);
+
+            const unsigned char* blk0 = wrow0 + (size_t)b * 18u;
+            float d0 = f16_to_f32(*(const unsigned short*)blk0);
+            unsigned int q0 = (unsigned int)(*(const unsigned short*)(blk0 + 2u + lane4))
+                            | ((unsigned int)(*(const unsigned short*)(blk0 + 4u + lane4)) << 16);
+            float b0 = 0.0f;
+            b0 = fmaf(xlo.x, (float)((int)((q0      ) & 0xFu) - 8), b0);
+            b0 = fmaf(xlo.y, (float)((int)((q0 >>  8) & 0xFu) - 8), b0);
+            b0 = fmaf(xlo.z, (float)((int)((q0 >> 16) & 0xFu) - 8), b0);
+            b0 = fmaf(xlo.w, (float)((int)((q0 >> 24) & 0xFu) - 8), b0);
+            b0 = fmaf(xhi.x, (float)((int)((q0 >>  4) & 0xFu) - 8), b0);
+            b0 = fmaf(xhi.y, (float)((int)((q0 >> 12) & 0xFu) - 8), b0);
+            b0 = fmaf(xhi.z, (float)((int)((q0 >> 20) & 0xFu) - 8), b0);
+            b0 = fmaf(xhi.w, (float)((int)((q0 >> 28) & 0xFu) - 8), b0);
+            sum0 = fmaf(b0, d0, sum0);
+
+            const unsigned char* blk1 = wrow1 + (size_t)b * 18u;
+            float d1 = f16_to_f32(*(const unsigned short*)blk1);
+            unsigned int q1 = (unsigned int)(*(const unsigned short*)(blk1 + 2u + lane4))
+                            | ((unsigned int)(*(const unsigned short*)(blk1 + 4u + lane4)) << 16);
+            float b1 = 0.0f;
+            b1 = fmaf(xlo.x, (float)((int)((q1      ) & 0xFu) - 8), b1);
+            b1 = fmaf(xlo.y, (float)((int)((q1 >>  8) & 0xFu) - 8), b1);
+            b1 = fmaf(xlo.z, (float)((int)((q1 >> 16) & 0xFu) - 8), b1);
+            b1 = fmaf(xlo.w, (float)((int)((q1 >> 24) & 0xFu) - 8), b1);
+            b1 = fmaf(xhi.x, (float)((int)((q1 >>  4) & 0xFu) - 8), b1);
+            b1 = fmaf(xhi.y, (float)((int)((q1 >> 12) & 0xFu) - 8), b1);
+            b1 = fmaf(xhi.z, (float)((int)((q1 >> 20) & 0xFu) - 8), b1);
+            b1 = fmaf(xhi.w, (float)((int)((q1 >> 28) & 0xFu) - 8), b1);
+            sum1 = fmaf(b1, d1, sum1);
+        }
+        *out0 = warp_sum(sum0);
+        *out1 = warp_sum(sum1);
+        return;
+    }
+    if (qtype == 8u) {
+        unsigned int nb = K / 32u;
+        unsigned int grp = tid >> 3;
+        unsigned int lane4 = (tid & 7u) * 4u;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        for (unsigned int b = grp; b < nb; b += 4u) {
+            float4 xv = *(const float4*)(xrow + b * 32u + lane4);
+
+            const unsigned char* blk0 = wrow0 + (size_t)b * 34u;
+            float d0 = f16_to_f32(*(const unsigned short*)blk0);
+            unsigned short a0 = *(const unsigned short*)(blk0 + 2u + lane4);
+            unsigned short a1 = *(const unsigned short*)(blk0 + 4u + lane4);
+            float b0 = fmaf(xv.x, (float)(signed char)(a0 & 0xFFu),
+                       fmaf(xv.y, (float)(signed char)(a0 >> 8),
+                       fmaf(xv.z, (float)(signed char)(a1 & 0xFFu),
+                            xv.w * (float)(signed char)(a1 >> 8))));
+            sum0 = fmaf(b0, d0, sum0);
+
+            const unsigned char* blk1 = wrow1 + (size_t)b * 34u;
+            float d1 = f16_to_f32(*(const unsigned short*)blk1);
+            unsigned short c0 = *(const unsigned short*)(blk1 + 2u + lane4);
+            unsigned short c1 = *(const unsigned short*)(blk1 + 4u + lane4);
+            float b1 = fmaf(xv.x, (float)(signed char)(c0 & 0xFFu),
+                       fmaf(xv.y, (float)(signed char)(c0 >> 8),
+                       fmaf(xv.z, (float)(signed char)(c1 & 0xFFu),
+                            xv.w * (float)(signed char)(c1 >> 8))));
+            sum1 = fmaf(b1, d1, sum1);
+        }
+        *out0 = warp_sum(sum0);
+        *out1 = warp_sum(sum1);
+        return;
+    }
+    if (qtype == 0u && (K & 3u) == 0u
+        && (((size_t)xrow & 15u) == 0u)
+        && (((size_t)wrow0 & 15u) == 0u)
+        && (((size_t)wrow1 & 15u) == 0u)) {
+        unsigned int k4 = K >> 2;
+        const float4* xp4 = (const float4*)xrow;
+        const float4* w0p4 = (const float4*)wrow0;
+        const float4* w1p4 = (const float4*)wrow1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        for (unsigned int i = tid; i < k4; i += 32u) {
+            float4 xv = xp4[i];
+            float4 w0 = w0p4[i];
+            float4 w1 = w1p4[i];
+            sum0 = fmaf(xv.x, w0.x, fmaf(xv.y, w0.y, fmaf(xv.z, w0.z, fmaf(xv.w, w0.w, sum0))));
+            sum1 = fmaf(xv.x, w1.x, fmaf(xv.y, w1.y, fmaf(xv.z, w1.z, fmaf(xv.w, w1.w, sum1))));
+        }
+        *out0 = warp_sum(sum0);
+        *out1 = warp_sum(sum1);
+        return;
+    }
+    *out0 = dot_quant_warp(xrow, wrow0, K, qtype, tid);
+    *out1 = dot_quant_warp(xrow, wrow1, K, qtype, tid);
 }
 
 __global__ void matmul_f32(
@@ -1320,8 +2310,19 @@ __global__ void matvec_f32(
     unsigned int tid = threadIdx.x;
     const float* wrow = W + (size_t)row * K;
     float sum = 0.0f;
-    for (unsigned int k = tid; k < K; k += 32u) {
-        sum = fmaf(X[k], wrow[k], sum);
+    if ((K & 3u) == 0u && (((size_t)X & 15u) == 0u) && (((size_t)wrow & 15u) == 0u)) {
+        unsigned int k4 = K >> 2;
+        const float4* xp4 = (const float4*)X;
+        const float4* wp4 = (const float4*)wrow;
+        for (unsigned int i = tid; i < k4; i += 32u) {
+            float4 xv = xp4[i];
+            float4 wv = wp4[i];
+            sum = fmaf(xv.x, wv.x, fmaf(xv.y, wv.y, fmaf(xv.z, wv.z, fmaf(xv.w, wv.w, sum))));
+        }
+    } else {
+        for (unsigned int k = tid; k < K; k += 32u) {
+            sum = fmaf(X[k], wrow[k], sum);
+        }
     }
     sum = warp_sum(sum);
     if (tid == 0u) Y[row] = sum;
@@ -1345,12 +2346,63 @@ __global__ void matvec_quant(
     if (tid == 0u) Y[(size_t)m_idx * N + row] = sum;
 }
 
-// Fused MoE gate+up+GeGLU for all top_k selected experts in a single launch.
+// 2-row-per-warp single-token GEMV for Q4_0 / Q8_0 (halves X traffic and loop overhead).
+__global__ void matvec_quant_2row(
+    const float* __restrict__ X,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int N, unsigned int K,
+    unsigned int qtype, unsigned int row_bytes
+) {
+    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 2u;
+    if (row0 >= N) return;
+    unsigned int tid = threadIdx.x;
+    const unsigned char* w0 = W + (size_t)row0 * row_bytes;
+    if (row0 + 1u < N) {
+        const unsigned char* w1 = w0 + (size_t)row_bytes;
+        float s0, s1;
+        dot_quant_warp_pair(X, w0, w1, K, qtype, tid, &s0, &s1);
+        if (tid == 0u) {
+            Y[row0] = s0;
+            Y[row0 + 1u] = s1;
+        }
+    } else {
+        float s0 = dot_quant_warp(X, w0, K, qtype, tid);
+        if (tid == 0u) Y[row0] = s0;
+    }
+}
+
+// Fused dense MLP gate + up + GeGLU/SwiGLU in 1 launch (reads X once, zero intermediate VRAM).
+__global__ void mlp_gate_up_geglu(
+    const float* __restrict__ X,
+    const unsigned char* __restrict__ W_gate,
+    const unsigned char* __restrict__ W_up,
+    float* __restrict__ Out,
+    unsigned int M, unsigned int N, unsigned int K,
+    unsigned int qtype, unsigned int row_bytes, unsigned int mode
+) {
+    unsigned int row = blockIdx.x * 4u + threadIdx.y;
+    unsigned int m_idx = blockIdx.y;
+    if (row >= N || m_idx >= M) return;
+
+    unsigned int tid = threadIdx.x;
+    const float* xrow = X + (size_t)m_idx * K;
+    const unsigned char* wg = W_gate + (size_t)row * row_bytes;
+    const unsigned char* wu = W_up + (size_t)row * row_bytes;
+    float g, u;
+    dot_quant_warp_pair(xrow, wg, wu, K, qtype, tid, &g, &u);
+    if (tid == 0u) {
+        Out[(size_t)m_idx * N + row] = apply_act(g, mode) * u;
+    }
+}
+
+// Batched fused MoE gate+up+GeGLU for all tokens `seq_len` and all `top_k` selected experts.
 __global__ void moe_gate_up_geglu_quant(
     const float* __restrict__ X,
     const unsigned char* __restrict__ W_gu,
     const unsigned int* __restrict__ exp_ids,
     float* __restrict__ Out_act,
+    unsigned int seq_len,
     unsigned int top_k,
     unsigned int moe_inter,
     unsigned int hidden,
@@ -1361,32 +2413,37 @@ __global__ void moe_gate_up_geglu_quant(
 ) {
     unsigned int r = blockIdx.x * 4u + threadIdx.y;
     unsigned int k_idx = blockIdx.y;
-    if (r >= moe_inter || k_idx >= top_k) return;
+    unsigned int t = blockIdx.z;
+    if (r >= moe_inter || k_idx >= top_k || t >= seq_len) return;
 
     unsigned int tid = threadIdx.x;
-    unsigned int exp_id = exp_ids[k_idx];
+    unsigned int exp_id = exp_ids[(size_t)t * top_k + k_idx];
+    const float* x_tok = X + (size_t)t * hidden;
     const unsigned char* w_exp = W_gu + (size_t)exp_id * (size_t)expert_stride;
-    float g = dot_quant_warp(X, w_exp + (size_t)r * row_bytes, hidden, qtype, tid);
-    float u = dot_quant_warp(X, w_exp + (size_t)(r + moe_inter) * row_bytes, hidden, qtype, tid);
+    float g, u;
+    dot_quant_warp_pair(
+        x_tok,
+        w_exp + (size_t)r * row_bytes,
+        w_exp + (size_t)(r + moe_inter) * row_bytes,
+        hidden,
+        qtype,
+        tid,
+        &g,
+        &u
+    );
     if (tid == 0u) {
-        float act;
-        if (mode == 0u) {
-            const float c = 0.7978845608028654f;
-            act = 0.5f * g * (1.0f + tanhf(c * (g + 0.044715f * g * g * g)));
-        } else {
-            act = g / (1.0f + expf(-g));
-        }
-        Out_act[(size_t)k_idx * moe_inter + r] = act * u;
+        Out_act[((size_t)t * top_k + k_idx) * moe_inter + r] = apply_act(g, mode) * u;
     }
 }
 
-// Fused MoE down-projection + weighted sum across all top_k selected experts.
+// Batched fused MoE down-projection + weighted sum across all `top_k` selected experts.
 __global__ void moe_down_reduce_quant(
     const float* __restrict__ Act,
     const unsigned char* __restrict__ W_dn,
     const unsigned int* __restrict__ exp_ids,
     const float* __restrict__ exp_weights,
     float* __restrict__ Out,
+    unsigned int seq_len,
     unsigned int top_k,
     unsigned int hidden,
     unsigned int moe_inter,
@@ -1395,28 +2452,30 @@ __global__ void moe_down_reduce_quant(
     unsigned long long expert_stride
 ) {
     unsigned int row = blockIdx.x * 4u + threadIdx.y;
-    if (row >= hidden) return;
+    unsigned int t = blockIdx.y;
+    if (row >= hidden || t >= seq_len) return;
 
     unsigned int tid = threadIdx.x;
     float total = 0.0f;
     for (unsigned int k_idx = 0u; k_idx < top_k; ++k_idx) {
-        unsigned int exp_id = exp_ids[k_idx];
+        unsigned int exp_id = exp_ids[(size_t)t * top_k + k_idx];
         const unsigned char* wrow = W_dn + (size_t)exp_id * (size_t)expert_stride + (size_t)row * row_bytes;
-        const float* xrow = Act + (size_t)k_idx * moe_inter;
+        const float* xrow = Act + ((size_t)t * top_k + k_idx) * moe_inter;
         float val = dot_quant_warp(xrow, wrow, moe_inter, qtype, tid);
         if (tid == 0u) {
-            total = fmaf(val, exp_weights[k_idx], total);
+            total = fmaf(val, exp_weights[(size_t)t * top_k + k_idx], total);
         }
     }
     if (tid == 0u) {
-        Out[row] = total;
+        Out[(size_t)t * hidden + row] = total;
     }
 }
 
+// Safe for in-place (X == Y): no __restrict__ on X/Y, warp-sync separates read and write loops.
 __global__ void rmsnorm_f32(
-    const float* __restrict__ X,
+    const float* X,
     const float* __restrict__ W,
-    float* __restrict__ Y,
+    float* Y,
     unsigned int rows, unsigned int D, float eps, unsigned int with_scale
 ) {
     unsigned int row = blockIdx.x;
@@ -1440,22 +2499,431 @@ __global__ void rmsnorm_f32(
 }
 
 __global__ void geglu_f32(
-    const float* __restrict__ G,
+    const float* G,
     const float* __restrict__ U,
-    float* __restrict__ O,
+    float* O,
     unsigned int len, unsigned int mode
 ) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= len) return;
-    float g = G[idx];
-    float act;
-    if (mode == 0u) {
-        const float k = 0.7978845608028654f;
-        act = 0.5f * g * (1.0f + tanhf(k * (g + 0.044715f * g * g * g)));
-    } else {
-        act = g / (1.0f + expf(-g));
+    O[idx] = apply_act(G[idx], mode) * U[idx];
+}
+
+__global__ void rope_inplace_f32(
+    float* __restrict__ X,
+    const float* __restrict__ inv_freq,
+    unsigned int seq_len,
+    unsigned int past_len,
+    unsigned int num_heads,
+    unsigned int head_dim
+) {
+    unsigned int half = head_dim >> 1;
+    unsigned int total = seq_len * num_heads * half;
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    unsigned int i = idx % half;
+    unsigned int th = idx / half;
+    unsigned int h = th % num_heads;
+    unsigned int t = th / num_heads;
+
+    float angle = (float)(past_len + t) * inv_freq[i];
+    float s, c;
+    sincosf(angle, &s, &c);
+    size_t base = ((size_t)t * num_heads + h) * head_dim;
+    float x1 = X[base + i];
+    float x2 = X[base + half + i];
+    X[base + i]        = fmaf(x1, c, -x2 * s);
+    X[base + half + i] = fmaf(x2, c,  x1 * s);
+}
+
+// 4-warp FlashDecoding split-KV GQA attention (supports head_dim <= 512, causal, sliding, vision-bidir).
+__global__ void gqa_attn_f32(
+    const float* __restrict__ Q,
+    const float* __restrict__ K_cache,
+    const float* __restrict__ V_cache,
+    const int* __restrict__ vis_bids,
+    float* __restrict__ O,
+    unsigned int seq_len,
+    unsigned int past_len,
+    unsigned int total_kv,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int sliding_window,
+    unsigned int has_vis_bidir
+) {
+    unsigned int qi = blockIdx.x;
+    unsigned int h  = blockIdx.y;
+    if (qi >= seq_len || h >= num_heads) return;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int w   = threadIdx.y; // 0..3
+    unsigned int kv_groups = num_heads / num_kv_heads;
+    unsigned int kvh = h / kv_groups;
+    unsigned int q_pos = past_len + qi;
+
+    const float* q_vec = Q + ((size_t)qi * num_heads + h) * head_dim;
+    float q_reg[16];
+    float o_reg[16];
+    unsigned int n_elems = (head_dim + 31u) / 32u;
+    for (unsigned int i = 0u; i < n_elems; ++i) {
+        unsigned int d = tid + i * 32u;
+        q_reg[i] = (d < head_dim) ? q_vec[d] : 0.0f;
+        o_reg[i] = 0.0f;
     }
-    O[idx] = act * U[idx];
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    if (has_vis_bidir) {
+        int qb = vis_bids[qi];
+        for (unsigned int ki = w; ki < total_kv; ki += 4u) {
+            bool causal = (ki <= q_pos);
+            bool same_block = (qb >= 0 && qb == vis_bids[ki]);
+            unsigned int dist = (q_pos >= ki) ? (q_pos - ki) : (ki - q_pos);
+            bool in_win = (sliding_window == 0u) || (dist < sliding_window);
+            if (!((causal || same_block) && in_win)) continue;
+
+            const float* k_vec = K_cache + ((size_t)ki * num_kv_heads + kvh) * head_dim;
+            float dot = 0.0f;
+            for (unsigned int i = 0u; i < n_elems; ++i) {
+                unsigned int d = tid + i * 32u;
+                if (d < head_dim) dot = fmaf(q_reg[i], k_vec[d], dot);
+            }
+            dot = warp_sum(dot);
+            float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+            float new_m = fmaxf(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+            float exp_s   = expf(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            const float* v_vec = V_cache + ((size_t)ki * num_kv_heads + kvh) * head_dim;
+            for (unsigned int i = 0u; i < n_elems; ++i) {
+                unsigned int d = tid + i * 32u;
+                if (d < head_dim) o_reg[i] = fmaf(exp_s, v_vec[d], o_reg[i] * exp_old);
+            }
+        }
+    } else {
+        unsigned int ki_end = (q_pos + 1u < total_kv) ? (q_pos + 1u) : total_kv;
+        unsigned int ki_start = (sliding_window > 0u && q_pos + 1u > sliding_window)
+                              ? (q_pos + 1u - sliding_window) : 0u;
+        for (unsigned int ki = ki_start + w; ki < ki_end; ki += 4u) {
+            const float* k_vec = K_cache + ((size_t)ki * num_kv_heads + kvh) * head_dim;
+            float dot = 0.0f;
+            for (unsigned int i = 0u; i < n_elems; ++i) {
+                unsigned int d = tid + i * 32u;
+                if (d < head_dim) dot = fmaf(q_reg[i], k_vec[d], dot);
+            }
+            dot = warp_sum(dot);
+            float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+            float new_m = fmaxf(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+            float exp_s   = expf(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            const float* v_vec = V_cache + ((size_t)ki * num_kv_heads + kvh) * head_dim;
+            for (unsigned int i = 0u; i < n_elems; ++i) {
+                unsigned int d = tid + i * 32u;
+                if (d < head_dim) o_reg[i] = fmaf(exp_s, v_vec[d], o_reg[i] * exp_old);
+            }
+        }
+    }
+
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_o[4][512];
+
+    if (tid == 0u) {
+        sm_m[w] = m_max;
+        sm_l[w] = l_sum;
+    }
+    for (unsigned int i = 0u; i < n_elems; ++i) {
+        unsigned int d = tid + i * 32u;
+        if (d < head_dim) sm_o[w][d] = o_reg[i];
+    }
+    __syncthreads();
+
+    if (w == 0u) {
+        float g_m = -1e30f;
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            if (sm_l[j] > 0.0f) g_m = fmaxf(g_m, sm_m[j]);
+        }
+        float a0 = (sm_l[0] > 0.0f) ? expf(sm_m[0] - g_m) : 0.0f;
+        float a1 = (sm_l[1] > 0.0f) ? expf(sm_m[1] - g_m) : 0.0f;
+        float a2 = (sm_l[2] > 0.0f) ? expf(sm_m[2] - g_m) : 0.0f;
+        float a3 = (sm_l[3] > 0.0f) ? expf(sm_m[3] - g_m) : 0.0f;
+        float g_l = sm_l[0] * a0 + sm_l[1] * a1 + sm_l[2] * a2 + sm_l[3] * a3;
+        float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        float* o_vec = O + ((size_t)qi * num_heads + h) * head_dim;
+        for (unsigned int i = 0u; i < n_elems; ++i) {
+            unsigned int d = tid + i * 32u;
+            if (d < head_dim) {
+                float acc = a0 * sm_o[0][d] + a1 * sm_o[1][d]
+                          + a2 * sm_o[2][d] + a3 * sm_o[3][d];
+                o_vec[d] = acc * inv_l;
+            }
+        }
+    }
+}
+
+__global__ void residual_add_f32(
+    float* dst, const float* a, const float* b, unsigned int len
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < len) dst[idx] = a[idx] + b[idx];
+}
+
+__global__ void scale_inplace_f32(float* x, float scale, unsigned int len) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < len) x[idx] *= scale;
+}
+
+__global__ void ple_combine_f32(
+    const float* normed, const float* token_ple, float* out, unsigned int len, float scale
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < len) out[idx] = (normed[idx] + token_ple[idx]) * scale;
+}
+
+__global__ void ple_gate_act_mul_f32(
+    const float* gate,
+    const float* __restrict__ all_ple,
+    float* out,
+    unsigned int seq_len,
+    unsigned int num_layers,
+    unsigned int layer_idx,
+    unsigned int ple_dim,
+    unsigned int mode
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= seq_len * ple_dim) return;
+    unsigned int t = idx / ple_dim;
+    unsigned int d = idx % ple_dim;
+    float p = all_ple[((size_t)t * num_layers + layer_idx) * ple_dim + d];
+    out[idx] = apply_act(gate[idx], mode) * p;
+}
+
+__global__ void moe_router_scale_f32(
+    const float* x,
+    const float* __restrict__ router_scale,
+    float* out,
+    unsigned int seq_len,
+    unsigned int hidden,
+    float root_inv
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= seq_len * hidden) return;
+    unsigned int d = idx % hidden;
+    out[idx] = x[idx] * router_scale[d] * root_inv;
+}
+
+// On-GPU MoE softmax + deterministic top-K expert selection + renormalization + per_expert_scale.
+__global__ void moe_topk_softmax_f32(
+    const float* __restrict__ scores,
+    const float* __restrict__ per_expert_scale,
+    unsigned int* __restrict__ out_ids,
+    float* __restrict__ out_wts,
+    unsigned int seq_len,
+    unsigned int num_experts,
+    unsigned int top_k
+) {
+    unsigned int t = blockIdx.x;
+    if (t >= seq_len) return;
+    unsigned int tid = threadIdx.x;
+    const float* srow = scores + (size_t)t * num_experts;
+
+    __shared__ float sm_p[256];
+
+    // 1. Warp max
+    float local_max = -1e30f;
+    for (unsigned int e = tid; e < num_experts; e += 32u) {
+        local_max = fmaxf(local_max, srow[e]);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFFu, local_max, off));
+    }
+    float max_val = __shfl_sync(0xFFFFFFFFu, local_max, 0);
+
+    // 2. Exp + warp sum
+    float local_sum = 0.0f;
+    for (unsigned int e = tid; e < num_experts; e += 32u) {
+        float ev = expf(srow[e] - max_val);
+        sm_p[e] = ev;
+        local_sum += ev;
+    }
+    float sum_val = __shfl_sync(0xFFFFFFFFu, warp_sum(local_sum), 0);
+    float inv_sum = (sum_val > 0.0f) ? (1.0f / sum_val) : 0.0f;
+    for (unsigned int e = tid; e < num_experts; e += 32u) {
+        sm_p[e] *= inv_sum;
+    }
+    __syncwarp();
+
+    // 3. Deterministic top-K selection (tie-breaks toward smaller expert index)
+    unsigned int sel_ids[16];
+    float sel_p[16];
+    float w_sum = 0.0f;
+
+    for (unsigned int k = 0u; k < top_k; ++k) {
+        float best_v = -1.0f;
+        unsigned int best_i = 0xFFFFFFFFu;
+        for (unsigned int e = tid; e < num_experts; e += 32u) {
+            float v = sm_p[e];
+            if (v > best_v || (v == best_v && e < best_i)) {
+                best_v = v;
+                best_i = e;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+            unsigned int oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (tid == 0u) {
+            if (best_i >= num_experts) {
+                best_i = 0u;
+                best_v = 0.0f;
+            }
+            sel_ids[k] = best_i;
+            sel_p[k] = best_v;
+            w_sum += best_v;
+            sm_p[best_i] = -2.0f;
+        }
+        __syncwarp();
+    }
+
+    if (tid == 0u) {
+        float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
+        for (unsigned int k = 0u; k < top_k; ++k) {
+            unsigned int id = sel_ids[k];
+            out_ids[(size_t)t * top_k + k] = id;
+            out_wts[(size_t)t * top_k + k] = (sel_p[k] * inv_w) * per_expert_scale[id];
+        }
+    }
+}
+
+__global__ void softcap_inplace_f32(float* logits, unsigned int len, float cap) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < len) {
+        logits[idx] = tanhf(logits[idx] / cap) * cap;
+    }
+}
+
+__global__ void argmax_stage1_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ out_vals,
+    unsigned int* __restrict__ out_idxs,
+    unsigned int len
+) {
+    unsigned int tid = threadIdx.x;
+    unsigned int stride = gridDim.x * blockDim.x;
+    float best_v = -3.402823466e+38f;
+    unsigned int best_i = 0xFFFFFFFFu;
+
+    for (unsigned int i = blockIdx.x * blockDim.x + tid; i < len; i += stride) {
+        float v = logits[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    // Warp reduce
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        unsigned int oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float sm_v[8];
+    __shared__ unsigned int sm_i[8];
+    unsigned int warp_id = tid >> 5;
+    unsigned int lane_id = tid & 31u;
+    if (lane_id == 0u) {
+        sm_v[warp_id] = best_v;
+        sm_i[warp_id] = best_i;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float bv = sm_v[0];
+        unsigned int bi = sm_i[0];
+        for (unsigned int w = 1u; w < 8u; ++w) {
+            if (sm_v[w] > bv || (sm_v[w] == bv && sm_i[w] < bi)) {
+                bv = sm_v[w];
+                bi = sm_i[w];
+            }
+        }
+        out_vals[blockIdx.x] = bv;
+        out_idxs[blockIdx.x] = bi;
+    }
+}
+
+__global__ void argmax_stage2_f32(
+    const float* __restrict__ in_vals,
+    const unsigned int* __restrict__ in_idxs,
+    unsigned int* __restrict__ out_idx,
+    unsigned int n_blocks
+) {
+    unsigned int tid = threadIdx.x;
+    float best_v = (tid < n_blocks) ? in_vals[tid] : -3.402823466e+38f;
+    unsigned int best_i = (tid < n_blocks) ? in_idxs[tid] : 0xFFFFFFFFu;
+
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        unsigned int oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float sm_v[4];
+    __shared__ unsigned int sm_i[4];
+    unsigned int warp_id = tid >> 5;
+    unsigned int lane_id = tid & 31u;
+    if (lane_id == 0u) {
+        sm_v[warp_id] = best_v;
+        sm_i[warp_id] = best_i;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float bv = sm_v[0];
+        unsigned int bi = sm_i[0];
+        for (unsigned int w = 1u; w < 4u; ++w) {
+            if (sm_v[w] > bv || (sm_v[w] == bv && sm_i[w] < bi)) {
+                bv = sm_v[w];
+                bi = sm_i[w];
+            }
+        }
+        out_idx[0] = (bi == 0xFFFFFFFFu) ? 0u : bi;
+    }
+}
+
+__global__ void concat_two_f32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ Out,
+    unsigned int seq_len,
+    unsigned int dim
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= seq_len * dim) return;
+    unsigned int t = idx / dim;
+    unsigned int d = idx % dim;
+    size_t obase = (size_t)t * (2u * dim);
+    Out[obase + d]       = A[idx];
+    Out[obase + dim + d] = B[idx];
 }
 
 __global__ void vision_attn_f32(
@@ -1508,7 +2976,7 @@ __global__ void vision_attn_f32(
         float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
 
         float new_m = fmaxf(m_max, s);
-        float exp_old = expf(m_max - new_m);
+        float exp_old = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
         float exp_s   = expf(s - new_m);
         l_sum = l_sum * exp_old + exp_s;
         m_max = new_m;

@@ -10,28 +10,35 @@
 
 use std::path::Path;
 
-use crate::backend::cpu::{dot_f32, softmax_inplace};
+use crate::backend::cpu::causal_gqa_attention;
+use crate::backend::cuda::{
+    CudaBackend, SCRATCH_ATTN_OUT, SCRATCH_FF_OUT, SCRATCH_H, SCRATCH_K, SCRATCH_LOGITS,
+    SCRATCH_MLP_ACT, SCRATCH_MLP_UP, SCRATCH_MOE_H1, SCRATCH_NORMED, SCRATCH_Q, SCRATCH_TMP,
+    SCRATCH_V,
+};
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
 use crate::formats::gguf::GgufFile;
 use crate::model::config::{Gemma4TextConfig, RopeParams};
-use crate::model::text::{apply_rope_inplace, compute_inv_freq, compute_rope_cos_sin, KvCache};
+use crate::model::text::{
+    apply_rope_inplace, compute_inv_freq, compute_rope_cos_sin, GpuNorm, KvCache,
+};
 
 struct MtpLayer {
     is_sliding: bool,
     head_dim: usize,
     num_heads: usize,
     kv_source_layer: usize,
-    attn_norm: Vec<f32>,
+    attn_norm: GpuNorm,
     q_proj: WeightMatrix,
-    q_norm: Vec<f32>,
+    q_norm: GpuNorm,
     o_proj: WeightMatrix,
-    post_attention_norm: Vec<f32>,
-    ffn_norm: Vec<f32>,
+    post_attention_norm: GpuNorm,
+    ffn_norm: GpuNorm,
     gate_proj: WeightMatrix,
     up_proj: WeightMatrix,
     down_proj: WeightMatrix,
-    post_ffw_norm: Vec<f32>,
+    post_ffw_norm: GpuNorm,
     layer_scalar: f32,
 }
 
@@ -47,10 +54,10 @@ pub struct Gemma4MtpDrafter {
     pre_proj: WeightMatrix,
     post_proj: WeightMatrix,
     layers: Vec<MtpLayer>,
-    output_norm: Vec<f32>,
+    output_norm: GpuNorm,
     lm_head: WeightMatrix,
-    sliding_inv_freq: Vec<f32>,
-    full_inv_freq: Vec<f32>,
+    sliding_inv_freq: GpuNorm,
+    full_inv_freq: GpuNorm,
 }
 
 impl Gemma4MtpDrafter {
@@ -148,7 +155,7 @@ impl Gemma4MtpDrafter {
 
         let pre_proj = load_wm("nextn.pre_projection.weight")?;
         let post_proj = load_wm("nextn.post_projection.weight")?;
-        let output_norm = gguf.load_f32("output_norm.weight")?.1;
+        let output_norm = GpuNorm::new(gguf.load_f32("output_norm.weight")?.1, backend)?;
         let lm_head = if gguf.contains("output.weight") {
             load_wm("output.weight")?
         } else {
@@ -177,40 +184,60 @@ impl Gemma4MtpDrafter {
                 head_dim: layer_head_dim,
                 num_heads,
                 kv_source_layer,
-                attn_norm: gguf.load_f32(&format!("blk.{i}.attn_norm.weight"))?.1,
+                attn_norm: GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.attn_norm.weight"))?.1,
+                    backend,
+                )?,
                 q_proj: load_wm(&format!("blk.{i}.attn_q.weight"))?,
-                q_norm: gguf.load_f32(&format!("blk.{i}.attn_q_norm.weight"))?.1,
+                q_norm: GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.attn_q_norm.weight"))?.1,
+                    backend,
+                )?,
                 o_proj: load_wm(&format!("blk.{i}.attn_output.weight"))?,
-                post_attention_norm: gguf
-                    .load_f32(&format!("blk.{i}.post_attention_norm.weight"))?
-                    .1,
-                ffn_norm: gguf.load_f32(&format!("blk.{i}.ffn_norm.weight"))?.1,
+                post_attention_norm: GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.post_attention_norm.weight"))?
+                        .1,
+                    backend,
+                )?,
+                ffn_norm: GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.ffn_norm.weight"))?.1,
+                    backend,
+                )?,
                 gate_proj: load_wm(&format!("blk.{i}.ffn_gate.weight"))?,
                 up_proj: load_wm(&format!("blk.{i}.ffn_up.weight"))?,
                 down_proj: load_wm(&format!("blk.{i}.ffn_down.weight"))?,
-                post_ffw_norm: gguf.load_f32(&format!("blk.{i}.post_ffw_norm.weight"))?.1,
+                post_ffw_norm: GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.post_ffw_norm.weight"))?.1,
+                    backend,
+                )?,
                 layer_scalar,
             });
         }
 
-        let sliding_inv_freq = compute_inv_freq(
-            head_dim,
-            &RopeParams {
-                rope_type: "default".to_string(),
-                rope_theta: rope_freq_swa,
-                partial_rotary_factor: 1.0,
-                factor: 1.0,
-            },
-        );
-        let full_inv_freq = compute_inv_freq(
-            global_head_dim,
-            &RopeParams {
-                rope_type: "proportional".to_string(),
-                rope_theta: rope_freq_full,
-                partial_rotary_factor: target_cfg.full_rope.partial_rotary_factor,
-                factor: target_cfg.full_rope.factor,
-            },
-        );
+        let sliding_inv_freq = GpuNorm::new(
+            compute_inv_freq(
+                head_dim,
+                &RopeParams {
+                    rope_type: "default".to_string(),
+                    rope_theta: rope_freq_swa,
+                    partial_rotary_factor: 1.0,
+                    factor: 1.0,
+                },
+            ),
+            backend,
+        )?;
+        let full_inv_freq = GpuNorm::new(
+            compute_inv_freq(
+                global_head_dim,
+                &RopeParams {
+                    rope_type: "proportional".to_string(),
+                    rope_theta: rope_freq_full,
+                    partial_rotary_factor: target_cfg.full_rope.partial_rotary_factor,
+                    factor: target_cfg.full_rope.factor,
+                },
+            ),
+            backend,
+        )?;
 
         Ok(Self {
             num_layers,
@@ -246,6 +273,20 @@ impl Gemma4MtpDrafter {
         target_cache: &KvCache,
         backend: &Backend,
     ) -> (Vec<f32>, Vec<f32>) {
+        if let Backend::Cuda(cu) = backend {
+            match self.forward_cuda(
+                target_embd_scaled,
+                h_in,
+                pos_start,
+                seq_len,
+                target_cache,
+                cu,
+            ) {
+                Ok(out) => return out,
+                Err(e) => eprintln!("[CUDA fallback mtp]: {e}"),
+            }
+        }
+
         let d_t = self.target_hidden_size;
         let d = self.hidden_size;
         let eps = self.rms_norm_eps;
@@ -261,19 +302,35 @@ impl Gemma4MtpDrafter {
         let mut hidden_states = backend.linear(&xh, &self.pre_proj, None, seq_len);
 
         // 2. Precompute RoPE cos/sin for positions [pos_start .. pos_start + seq_len]
-        let (sliding_cos, sliding_sin) =
-            compute_rope_cos_sin(pos_start, seq_len, self.head_dim, &self.sliding_inv_freq);
+        let (sliding_cos, sliding_sin) = compute_rope_cos_sin(
+            pos_start,
+            seq_len,
+            self.head_dim,
+            self.sliding_inv_freq.as_slice(),
+        );
         let (full_cos, full_sin) = compute_rope_cos_sin(
             pos_start,
             seq_len,
             self.global_head_dim,
-            &self.full_inv_freq,
+            self.full_inv_freq.as_slice(),
         );
+        let num_threads = match backend {
+            Backend::Cpu { num_threads } => *num_threads,
+            _ => std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
+        };
 
         // 3. Drafter decoder layers (KV-shared with target model)
         for layer in &self.layers {
             let residual = hidden_states.clone();
-            let normed = backend.rmsnorm(&hidden_states, Some(&layer.attn_norm), seq_len, d, eps);
+            let normed = backend.rmsnorm(
+                &hidden_states,
+                Some(layer.attn_norm.as_slice()),
+                seq_len,
+                d,
+                eps,
+            );
 
             let (cos, sin) = if layer.is_sliding {
                 (&sliding_cos, &sliding_sin)
@@ -284,7 +341,7 @@ impl Gemma4MtpDrafter {
             let mut q = backend.linear(&normed, &layer.q_proj, None, seq_len);
             q = backend.rmsnorm(
                 &q,
-                Some(&layer.q_norm),
+                Some(layer.q_norm.as_slice()),
                 seq_len * layer.num_heads,
                 layer.head_dim,
                 eps,
@@ -294,56 +351,29 @@ impl Gemma4MtpDrafter {
             let kv = target_cache.layers[layer.kv_source_layer]
                 .as_ref()
                 .expect("MTP drafter KV source layer missing from target cache");
-            let total_kv = kv.seq_len;
-            let num_kv_heads = kv.num_kv_heads;
-            let kv_groups = layer.num_heads / num_kv_heads;
-            let hd = layer.head_dim;
-
-            let mut attn_out = vec![0.0f32; seq_len * layer.num_heads * hd];
-            let mut scores = vec![0.0f32; total_kv];
-
-            for h in 0..layer.num_heads {
-                let kvh = h / kv_groups;
-                for qi in 0..seq_len {
-                    let q_pos = pos_start + qi;
-                    let q_vec =
-                        &q[(qi * layer.num_heads + h) * hd..(qi * layer.num_heads + h + 1) * hd];
-                    for ki in 0..total_kv {
-                        let causal = ki <= q_pos;
-                        let in_win = if layer.is_sliding {
-                            q_pos >= ki && (q_pos - ki) < self.sliding_window
-                        } else {
-                            true
-                        };
-                        if causal && in_win {
-                            let k_vec = &kv.k[(ki * num_kv_heads + kvh) * hd
-                                ..(ki * num_kv_heads + kvh + 1) * hd];
-                            scores[ki] = dot_f32(q_vec, k_vec);
-                        } else {
-                            scores[ki] = f32::NEG_INFINITY;
-                        }
-                    }
-                    softmax_inplace(&mut scores);
-                    let o_vec = &mut attn_out
-                        [(qi * layer.num_heads + h) * hd..(qi * layer.num_heads + h + 1) * hd];
-                    for ki in 0..total_kv {
-                        let w = scores[ki];
-                        if w == 0.0 {
-                            continue;
-                        }
-                        let v_vec = &kv.v
-                            [(ki * num_kv_heads + kvh) * hd..(ki * num_kv_heads + kvh + 1) * hd];
-                        for j in 0..hd {
-                            o_vec[j] += w * v_vec[j];
-                        }
-                    }
-                }
-            }
+            let attn_out = causal_gqa_attention(
+                &q,
+                &kv.k,
+                &kv.v,
+                seq_len,
+                pos_start,
+                kv.seq_len,
+                layer.num_heads,
+                kv.num_kv_heads,
+                layer.head_dim,
+                if layer.is_sliding {
+                    Some(self.sliding_window)
+                } else {
+                    None
+                },
+                None,
+                num_threads,
+            );
 
             let attn_proj = backend.linear(&attn_out, &layer.o_proj, None, seq_len);
             let attn_normed = backend.rmsnorm(
                 &attn_proj,
-                Some(&layer.post_attention_norm),
+                Some(layer.post_attention_norm.as_slice()),
                 seq_len,
                 d,
                 eps,
@@ -354,7 +384,13 @@ impl Gemma4MtpDrafter {
 
             // GeGLU MLP
             let residual = hidden_states.clone();
-            let mlp_in = backend.rmsnorm(&hidden_states, Some(&layer.ffn_norm), seq_len, d, eps);
+            let mlp_in = backend.rmsnorm(
+                &hidden_states,
+                Some(layer.ffn_norm.as_slice()),
+                seq_len,
+                d,
+                eps,
+            );
             let ff_out = backend.mlp_geglu(
                 &mlp_in,
                 &layer.gate_proj,
@@ -363,7 +399,13 @@ impl Gemma4MtpDrafter {
                 seq_len,
                 false,
             );
-            let ff_normed = backend.rmsnorm(&ff_out, Some(&layer.post_ffw_norm), seq_len, d, eps);
+            let ff_normed = backend.rmsnorm(
+                &ff_out,
+                Some(layer.post_ffw_norm.as_slice()),
+                seq_len,
+                d,
+                eps,
+            );
             for i in 0..hidden_states.len() {
                 hidden_states[i] = residual[i] + ff_normed[i];
             }
@@ -376,9 +418,233 @@ impl Gemma4MtpDrafter {
         }
 
         // 4. Final output norm -> draft logits + recurrent h_next
-        let normed = backend.rmsnorm(&hidden_states, Some(&self.output_norm), seq_len, d, eps);
+        let normed = backend.rmsnorm(
+            &hidden_states,
+            Some(self.output_norm.as_slice()),
+            seq_len,
+            d,
+            eps,
+        );
         let logits = backend.linear(&normed, &self.lm_head, None, seq_len);
         let h_next = backend.linear(&normed, &self.post_proj, None, seq_len);
         (logits, h_next)
+    }
+
+    /// Full GPU-resident MTP drafter pass reading directly from the target model's CUDA KV cache.
+    fn forward_cuda(
+        &self,
+        target_embd_scaled: &[f32],
+        h_in: &[f32],
+        pos_start: usize,
+        seq_len: usize,
+        target_cache: &KvCache,
+        cu: &CudaBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let d_t = self.target_hidden_size;
+        let d = self.hidden_size;
+        let eps = self.rms_norm_eps;
+        let vocab = self.lm_head.out_features;
+        let max_q = self
+            .layers
+            .iter()
+            .map(|l| l.num_heads * l.head_dim)
+            .max()
+            .unwrap_or(d);
+        let max_inter = self
+            .layers
+            .iter()
+            .map(|l| l.gate_proj.out_features)
+            .max()
+            .unwrap_or(d);
+
+        let mut sess = cu.begin_session()?;
+        let emb_ptr = sess.ensure_slot(SCRATCH_K, seq_len * d_t * 4)?;
+        let hin_ptr = sess.ensure_slot(SCRATCH_V, seq_len * d_t * 4)?;
+        let tmp_ptr = sess.ensure_slot(SCRATCH_TMP, seq_len * (2 * d_t).max(d) * 4)?;
+        let h_ptr = sess.ensure_slot(SCRATCH_H, seq_len * d * 4)?;
+        let normed_ptr = sess.ensure_slot(SCRATCH_NORMED, seq_len * d * 4)?;
+        let q_ptr = sess.ensure_slot(SCRATCH_Q, seq_len * max_q * 4)?;
+        let attn_out_ptr = sess.ensure_slot(SCRATCH_ATTN_OUT, seq_len * max_q * 4)?;
+        let mlp_act_ptr = sess.ensure_slot(SCRATCH_MLP_ACT, seq_len * max_inter * 4)?;
+        let mlp_up_ptr = sess.ensure_slot(SCRATCH_MLP_UP, seq_len * max_inter * 4)?;
+        let ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * d * 4)?;
+        let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, seq_len * vocab * 4)?;
+        let hnext_ptr = sess.ensure_slot(SCRATCH_MOE_H1, seq_len * d_t * 4)?;
+
+        sess.htod_f32(emb_ptr, target_embd_scaled)?;
+        sess.htod_f32(hin_ptr, h_in)?;
+        sess.concat_two(emb_ptr, hin_ptr, tmp_ptr, seq_len, d_t)?;
+
+        let pre_desc = self
+            .pre_proj
+            .cuda_desc()
+            .ok_or_else(|| Error::Backend("missing CUDA mtp pre_proj".into()))?;
+        sess.linear(tmp_ptr, pre_desc, h_ptr, seq_len)?;
+
+        let sliding_freq_ptr = self
+            .sliding_inv_freq
+            .cuda_ptr()
+            .ok_or_else(|| Error::Backend("missing CUDA mtp sliding_inv_freq".into()))?;
+        let full_freq_ptr = self
+            .full_inv_freq
+            .cuda_ptr()
+            .ok_or_else(|| Error::Backend("missing CUDA mtp full_inv_freq".into()))?;
+
+        for layer in &self.layers {
+            sess.rmsnorm(
+                h_ptr,
+                layer.attn_norm.cuda_ptr(),
+                normed_ptr,
+                seq_len,
+                d,
+                eps,
+            )?;
+
+            let q_desc = layer
+                .q_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA mtp q_proj".into()))?;
+            sess.linear(normed_ptr, q_desc, q_ptr, seq_len)?;
+            sess.rmsnorm(
+                q_ptr,
+                layer.q_norm.cuda_ptr(),
+                q_ptr,
+                seq_len * layer.num_heads,
+                layer.head_dim,
+                eps,
+            )?;
+            let inv_freq_ptr = if layer.is_sliding {
+                sliding_freq_ptr
+            } else {
+                full_freq_ptr
+            };
+            sess.rope_inplace(
+                q_ptr,
+                inv_freq_ptr,
+                seq_len,
+                pos_start,
+                layer.num_heads,
+                layer.head_dim,
+            )?;
+
+            let kv = target_cache.layers[layer.kv_source_layer]
+                .as_ref()
+                .ok_or_else(|| Error::Backend("MTP KV source layer missing".into()))?;
+            let src_k = kv
+                .gpu_k
+                .as_ref()
+                .ok_or_else(|| Error::Backend("MTP target CUDA KV cache K missing".into()))?
+                .ptr();
+            let src_v = kv
+                .gpu_v
+                .as_ref()
+                .ok_or_else(|| Error::Backend("MTP target CUDA KV cache V missing".into()))?
+                .ptr();
+            sess.gqa_attention(
+                q_ptr,
+                src_k,
+                src_v,
+                None,
+                attn_out_ptr,
+                seq_len,
+                pos_start,
+                kv.seq_len,
+                layer.num_heads,
+                kv.num_kv_heads,
+                layer.head_dim,
+                if layer.is_sliding {
+                    Some(self.sliding_window)
+                } else {
+                    None
+                },
+            )?;
+
+            let o_desc = layer
+                .o_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA mtp o_proj".into()))?;
+            sess.linear(attn_out_ptr, o_desc, tmp_ptr, seq_len)?;
+            sess.rmsnorm(
+                tmp_ptr,
+                layer.post_attention_norm.cuda_ptr(),
+                tmp_ptr,
+                seq_len,
+                d,
+                eps,
+            )?;
+            sess.residual_add(h_ptr, h_ptr, tmp_ptr, seq_len * d)?;
+
+            // GeGLU MLP
+            sess.rmsnorm(
+                h_ptr,
+                layer.ffn_norm.cuda_ptr(),
+                normed_ptr,
+                seq_len,
+                d,
+                eps,
+            )?;
+            let gd = layer
+                .gate_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA mtp gate_proj".into()))?;
+            let ud = layer
+                .up_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA mtp up_proj".into()))?;
+            let dd = layer
+                .down_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA mtp down_proj".into()))?;
+            if gd.quant == ud.quant {
+                sess.mlp_gate_up_geglu(normed_ptr, gd, ud, mlp_act_ptr, seq_len, false)?;
+            } else {
+                sess.linear(normed_ptr, gd, mlp_act_ptr, seq_len)?;
+                sess.linear(normed_ptr, ud, mlp_up_ptr, seq_len)?;
+                sess.geglu(
+                    mlp_act_ptr,
+                    mlp_up_ptr,
+                    mlp_act_ptr,
+                    seq_len * gd.out_features,
+                    false,
+                )?;
+            }
+            sess.linear(mlp_act_ptr, dd, ff_out_ptr, seq_len)?;
+            sess.rmsnorm(
+                ff_out_ptr,
+                layer.post_ffw_norm.cuda_ptr(),
+                tmp_ptr,
+                seq_len,
+                d,
+                eps,
+            )?;
+            sess.residual_add(h_ptr, h_ptr, tmp_ptr, seq_len * d)?;
+
+            if layer.layer_scalar != 1.0 {
+                sess.scale_inplace(h_ptr, layer.layer_scalar, seq_len * d)?;
+            }
+        }
+
+        sess.rmsnorm(
+            h_ptr,
+            self.output_norm.cuda_ptr(),
+            normed_ptr,
+            seq_len,
+            d,
+            eps,
+        )?;
+        let lm_desc = self
+            .lm_head
+            .cuda_desc()
+            .ok_or_else(|| Error::Backend("missing CUDA mtp lm_head".into()))?;
+        let post_desc = self
+            .post_proj
+            .cuda_desc()
+            .ok_or_else(|| Error::Backend("missing CUDA mtp post_proj".into()))?;
+        sess.linear(normed_ptr, lm_desc, logits_ptr, seq_len)?;
+        sess.linear(normed_ptr, post_desc, hnext_ptr, seq_len)?;
+
+        let logits = sess.dtoh_f32(logits_ptr, seq_len * vocab)?;
+        let h_next = sess.dtoh_f32(hnext_ptr, seq_len * d_t)?;
+        Ok((logits, h_next))
     }
 }

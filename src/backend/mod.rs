@@ -50,7 +50,7 @@ pub struct WeightMatrix {
 }
 
 impl WeightMatrix {
-    fn cuda_desc(&self) -> Option<CudaWeightDesc<'_>> {
+    pub(crate) fn cuda_desc(&self) -> Option<CudaWeightDesc<'_>> {
         let GpuWeightBuf::Cuda { buf, byte_offset } = self.gpu_buf.as_ref()? else {
             return None;
         };
@@ -67,6 +67,46 @@ impl WeightMatrix {
             out_features: self.out_features,
             in_features: self.in_features,
         })
+    }
+
+    /// If `exps` share a single contiguous CUDA allocation (packed 3D MoE experts, either
+    /// F32 or GGML quantized), returns `(buf, qtype_id, row_bytes, expert_stride)`.
+    pub(crate) fn cuda_packed_moe_slices(
+        exps: &[WeightMatrix],
+    ) -> Option<(&CudaBuffer, u32, usize, usize)> {
+        let first = exps.first()?;
+        let GpuWeightBuf::Cuda {
+            buf: buf0,
+            byte_offset: off0,
+        } = first.gpu_buf.as_ref()?
+        else {
+            return None;
+        };
+        if *off0 != 0 {
+            return None;
+        }
+        let (qtype_id, row_bytes) = match &first.storage {
+            WeightStorage::F32(_) => (0u32, first.in_features * 4),
+            WeightStorage::Quantized { ggml_type, .. } => {
+                (*ggml_type as u32, ggml_type.row_bytes(first.in_features))
+            }
+        };
+        let stride = if exps.len() >= 2 {
+            let GpuWeightBuf::Cuda {
+                buf: buf1,
+                byte_offset: off1,
+            } = exps[1].gpu_buf.as_ref()?
+            else {
+                return None;
+            };
+            if !Arc::ptr_eq(buf0, buf1) || *off1 == 0 {
+                return None;
+            }
+            *off1
+        } else {
+            first.out_features * row_bytes
+        };
+        Some((buf0, qtype_id, row_bytes, stride))
     }
 
     pub fn new(
@@ -416,65 +456,31 @@ impl Backend {
     ) -> Vec<f32> {
         let hidden = x_tok.len();
         if let Backend::Cuda(cu) = self {
-            if gate_up_exps.len() >= 2 && down_exps.len() >= 2 {
-                if let (
-                    Some(GpuWeightBuf::Cuda {
-                        buf: gu_buf0,
-                        byte_offset: gu_off0,
-                    }),
-                    Some(GpuWeightBuf::Cuda {
-                        buf: gu_buf1,
-                        byte_offset: gu_off1,
-                    }),
-                    Some(GpuWeightBuf::Cuda {
-                        buf: dn_buf0,
-                        byte_offset: dn_off0,
-                    }),
-                    Some(GpuWeightBuf::Cuda {
-                        buf: dn_buf1,
-                        byte_offset: dn_off1,
-                    }),
-                    WeightStorage::Quantized {
-                        ggml_type: gu_qt, ..
-                    },
-                    WeightStorage::Quantized {
-                        ggml_type: dn_qt, ..
-                    },
-                ) = (
-                    &gate_up_exps[0].gpu_buf,
-                    &gate_up_exps[1].gpu_buf,
-                    &down_exps[0].gpu_buf,
-                    &down_exps[1].gpu_buf,
-                    &gate_up_exps[0].storage,
-                    &down_exps[0].storage,
+            if let (
+                Some((gu_buf, gu_qt, gu_rb, gu_stride)),
+                Some((dn_buf, dn_qt, dn_rb, dn_stride)),
+            ) = (
+                WeightMatrix::cuda_packed_moe_slices(gate_up_exps),
+                WeightMatrix::cuda_packed_moe_slices(down_exps),
+            ) {
+                match cu.moe_top_k_quantized_resident(
+                    x_tok,
+                    gu_buf,
+                    gu_qt,
+                    gu_rb,
+                    gu_stride,
+                    dn_buf,
+                    dn_qt,
+                    dn_rb,
+                    dn_stride,
+                    expert_ids,
+                    expert_weights,
+                    hidden,
+                    moe_inter,
+                    is_silu,
                 ) {
-                    if Arc::ptr_eq(gu_buf0, gu_buf1)
-                        && Arc::ptr_eq(dn_buf0, dn_buf1)
-                        && *gu_off0 == 0
-                        && *dn_off0 == 0
-                        && *gu_off1 > 0
-                        && *dn_off1 > 0
-                    {
-                        match cu.moe_top_k_quantized_resident(
-                            x_tok,
-                            gu_buf0,
-                            *gu_qt as u32,
-                            gu_qt.row_bytes(hidden),
-                            *gu_off1,
-                            dn_buf0,
-                            *dn_qt as u32,
-                            dn_qt.row_bytes(moe_inter),
-                            *dn_off1,
-                            expert_ids,
-                            expert_weights,
-                            hidden,
-                            moe_inter,
-                            is_silu,
-                        ) {
-                            Ok(out) => return out,
-                            Err(e) => eprintln!("[CUDA fallback moe_top_k]: {e}"),
-                        }
-                    }
+                    Ok(out) => return out,
+                    Err(e) => eprintln!("[CUDA fallback moe_top_k]: {e}"),
                 }
             }
         }

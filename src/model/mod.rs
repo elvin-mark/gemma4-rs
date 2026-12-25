@@ -340,18 +340,14 @@ impl Gemma4Model {
         Ok(logits)
     }
 
-    /// Run a forward pass and return `(logits, post_final_norm_hidden)`.
-    ///
-    /// When `all_logits` is true, returns `logits` `[seq_len, vocab]` and `hidden` `[seq_len, hidden]`.
-    /// Otherwise returns only the last position's `logits` `[vocab]` and `hidden` `[hidden]`.
-    pub fn forward_with_hidden(
+    /// Prepare token embeddings, optional PLE token embeddings, and optional vision block IDs.
+    #[allow(clippy::type_complexity)]
+    fn prepare_embeddings(
         &self,
         input_ids: &[u32],
         images: &[ProcessedImage],
         audios: &[ProcessedAudio],
-        cache: &mut KvCache,
-        all_logits: bool,
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>, Option<Vec<i32>>)> {
         let seq_len = input_ids.len();
         let hidden = self.config.text_config.hidden_size;
         let pad_id = self.config.text_config.pad_token_id;
@@ -439,15 +435,52 @@ impl Gemma4Model {
             }
         }
 
-        let has_vis_blocks = cur_vis_block >= 0;
+        let vis_opt = if cur_vis_block >= 0 {
+            Some(vision_block_ids)
+        } else {
+            None
+        };
+        Ok((inputs_embeds, token_ple, vis_opt))
+    }
+
+    /// Run a forward pass and return `(logits, post_final_norm_hidden)`.
+    ///
+    /// When `all_logits` is true, returns `logits` `[seq_len, vocab]` and `hidden` `[seq_len, hidden]`.
+    /// Otherwise returns only the last position's `logits` `[vocab]` and `hidden` `[hidden]`.
+    pub fn forward_with_hidden(
+        &self,
+        input_ids: &[u32],
+        images: &[ProcessedImage],
+        audios: &[ProcessedAudio],
+        cache: &mut KvCache,
+        all_logits: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let seq_len = input_ids.len();
+        let hidden = self.config.text_config.hidden_size;
+        let (inputs_embeds, token_ple, vis_opt) =
+            self.prepare_embeddings(input_ids, images, audios)?;
+
+        if let Backend::Cuda(cu) = &self.backend {
+            match self.language_model.forward_cuda_with_lm_head(
+                &inputs_embeds,
+                token_ple.as_deref(),
+                vis_opt.as_deref(),
+                seq_len,
+                cache,
+                &self.lm_head,
+                self.config.text_config.final_logit_softcapping,
+                all_logits,
+                cu,
+            ) {
+                Ok(pair) => return Ok(pair),
+                Err(e) => eprintln!("[CUDA fallback forward_with_hidden]: {e}"),
+            }
+        }
+
         let hidden_out = self.language_model.forward(
             &inputs_embeds,
             token_ple.as_deref(),
-            if has_vis_blocks {
-                Some(&vision_block_ids)
-            } else {
-                None
-            },
+            vis_opt.as_deref(),
             seq_len,
             cache,
             &self.backend,
@@ -471,6 +504,37 @@ impl Gemma4Model {
         }
 
         Ok((logits, h_ret))
+    }
+
+    /// Greedy next-token fast path: on CUDA runs the entire decoder + `lm_head` + `softcap`
+    /// + two-stage `argmax` in VRAM, transferring only 4 bytes (`u32`) back to the host.
+    pub fn forward_greedy_next_token(
+        &self,
+        input_ids: &[u32],
+        images: &[ProcessedImage],
+        audios: &[ProcessedAudio],
+        cache: &mut KvCache,
+    ) -> Result<u32> {
+        if let Backend::Cuda(cu) = &self.backend {
+            let seq_len = input_ids.len();
+            let (inputs_embeds, token_ple, vis_opt) =
+                self.prepare_embeddings(input_ids, images, audios)?;
+            match self.language_model.forward_cuda_greedy(
+                &inputs_embeds,
+                token_ple.as_deref(),
+                vis_opt.as_deref(),
+                seq_len,
+                cache,
+                &self.lm_head,
+                self.config.text_config.final_logit_softcapping,
+                cu,
+            ) {
+                Ok(tok) => return Ok(tok),
+                Err(e) => eprintln!("[CUDA fallback forward_greedy]: {e}"),
+            }
+        }
+        let logits = self.forward(input_ids, images, audios, cache, false)?;
+        Ok(argmax(&logits))
     }
 
     /// Generate tokens autoregressively, invoking `on_token(token_id)` for each generated token.
@@ -501,10 +565,26 @@ impl Gemma4Model {
             return Ok(generated);
         }
 
+        if params.temperature <= 0.0 {
+            let mut next_id =
+                self.forward_greedy_next_token(prompt_ids, images, audios, &mut cache)?;
+            for step in 0..params.max_new_tokens {
+                if self.config.eos_token_ids.contains(&next_id) {
+                    break;
+                }
+                generated.push(next_id);
+                on_token(next_id);
+                if step + 1 < params.max_new_tokens {
+                    next_id = self.forward_greedy_next_token(&[next_id], &[], &[], &mut cache)?;
+                }
+            }
+            return Ok(generated);
+        }
+
         // Prefill
         let mut logits = self.forward(prompt_ids, images, audios, &mut cache, false)?;
 
-        for _ in 0..params.max_new_tokens {
+        for step in 0..params.max_new_tokens {
             let next_id = sample_token(&mut logits, params, &mut rng_state);
             if self.config.eos_token_ids.contains(&next_id) {
                 break;
@@ -512,8 +592,10 @@ impl Gemma4Model {
             generated.push(next_id);
             on_token(next_id);
 
-            // Decode next single token using KV cache
-            logits = self.forward(&[next_id], &[], &[], &mut cache, false)?;
+            // Decode next single token using KV cache (skip extra unused forward on last token)
+            if step + 1 < params.max_new_tokens {
+                logits = self.forward(&[next_id], &[], &[], &mut cache, false)?;
+            }
         }
 
         Ok(generated)

@@ -1,17 +1,53 @@
 //! Gemma 4 Text Decoder (`Gemma4TextModel`) with PLE, KV Sharing, Sliding Window, Proportional RoPE, and MoE.
 
-use crate::backend::cpu::{axpy_f32, dot_f32, gelu_pytorch_tanh, silu, softmax_inplace};
+use crate::backend::cpu::{gelu_pytorch_tanh, silu, softmax_inplace};
+use crate::backend::cuda::{
+    CUdeviceptr, CudaBackend, CudaBuffer, CudaSession, SCRATCH_ARGMAX_OUT, SCRATCH_ATTN_OUT,
+    SCRATCH_FF_OUT, SCRATCH_H, SCRATCH_K, SCRATCH_LOGITS, SCRATCH_MLP_ACT, SCRATCH_MLP_UP,
+    SCRATCH_MOE_H1, SCRATCH_MOE_META, SCRATCH_MOE_SCORES, SCRATCH_MOE_X2, SCRATCH_NORMED,
+    SCRATCH_PLE_ALL, SCRATCH_PLE_TOK, SCRATCH_Q, SCRATCH_TMP, SCRATCH_V, SCRATCH_VIS_BIDS,
+};
 use crate::backend::{Backend, WeightMatrix};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::formats::gguf::{dequantize_row, GgmlType, GgufFile};
 use crate::formats::safetensors::SafeTensors;
 use crate::model::config::{Gemma4TextConfig, RopeParams};
 
-/// Per-layer KV cache storing `[seq_len, num_kv_heads * head_dim]` contiguous f32 tensors.
-#[derive(Debug, Clone)]
+/// 1D f32 parameter vector (RMSNorm weights, router scales, RoPE inv_freq) kept on host
+/// and optionally uploaded once to CUDA VRAM for zero-PCIe-bounce GPU-resident decoding.
+pub(crate) struct GpuNorm {
+    host: Vec<f32>,
+    cuda: Option<CudaBuffer>,
+}
+
+impl GpuNorm {
+    pub(crate) fn new(host: Vec<f32>, backend: &Backend) -> Result<Self> {
+        let cuda = match backend {
+            Backend::Cuda(cu) => Some(cu.create_buffer_f32(&host)?),
+            _ => None,
+        };
+        Ok(Self { host, cuda })
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[f32] {
+        &self.host
+    }
+
+    #[inline]
+    pub(crate) fn cuda_ptr(&self) -> Option<CUdeviceptr> {
+        self.cuda.as_ref().map(|b| b.ptr())
+    }
+}
+
+/// Per-layer KV cache storing `[seq_len, num_kv_heads * head_dim]` contiguous f32 tensors
+/// in host RAM (CPU/Vulkan) or directly in GPU VRAM (CUDA).
+#[derive(Debug)]
 pub struct LayerKvCache {
     pub k: Vec<f32>,
     pub v: Vec<f32>,
+    pub(crate) gpu_k: Option<CudaBuffer>,
+    pub(crate) gpu_v: Option<CudaBuffer>,
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub seq_len: usize,
@@ -22,6 +58,8 @@ impl LayerKvCache {
         Self {
             k: Vec::new(),
             v: Vec::new(),
+            gpu_k: None,
+            gpu_v: None,
             num_kv_heads,
             head_dim,
             seq_len: 0,
@@ -43,15 +81,19 @@ impl LayerKvCache {
     fn truncate(&mut self, new_seq_len: usize) {
         if new_seq_len < self.seq_len {
             let keep = new_seq_len * self.num_kv_heads * self.head_dim;
-            self.k.truncate(keep);
-            self.v.truncate(keep);
+            if !self.k.is_empty() {
+                self.k.truncate(keep);
+            }
+            if !self.v.is_empty() {
+                self.v.truncate(keep);
+            }
             self.seq_len = new_seq_len;
         }
     }
 }
 
 /// Full KV cache across all non-shared decoder layers.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct KvCache {
     pub layers: Vec<Option<LayerKvCache>>,
     pub seq_len: usize,
@@ -99,9 +141,9 @@ struct TextAttention {
     use_k_eq_v: bool,
     kv_source_layer: Option<usize>, // Some(src) if this layer shares KV from `src`
     q_proj: WeightMatrix,
-    q_norm: Vec<f32>,
+    q_norm: GpuNorm,
     k_proj: Option<WeightMatrix>,
-    k_norm: Option<Vec<f32>>,
+    k_norm: Option<GpuNorm>,
     v_proj: Option<WeightMatrix>,
     o_proj: WeightMatrix,
 }
@@ -114,8 +156,8 @@ struct TextMlp {
 
 struct TextMoE {
     router_proj: WeightMatrix,
-    router_scale: Vec<f32>,
-    per_expert_scale: Vec<f32>,
+    router_scale: GpuNorm,
+    per_expert_scale: GpuNorm,
     /// Per-expert fused `[2 * moe_inter, hidden_size]` weights (kept compressed in GPU VRAM / CPU RAM)
     gate_up_exps: Vec<WeightMatrix>,
     /// Per-expert `[hidden_size, moe_inter]` weights (kept compressed in GPU VRAM / CPU RAM)
@@ -123,22 +165,22 @@ struct TextMoE {
     num_experts: usize,
     top_k: usize,
     moe_inter: usize,
-    pre_ff_norm_2: Vec<f32>,
-    post_ff_norm_1: Vec<f32>,
-    post_ff_norm_2: Vec<f32>,
+    pre_ff_norm_2: GpuNorm,
+    post_ff_norm_1: GpuNorm,
+    post_ff_norm_2: GpuNorm,
 }
 
 struct PerLayerInputBlock {
     gate: WeightMatrix,
     proj: WeightMatrix,
-    post_norm: Vec<f32>,
+    post_norm: GpuNorm,
 }
 
 struct DecoderLayer {
-    input_layernorm: Vec<f32>,
-    post_attention_layernorm: Vec<f32>,
-    pre_feedforward_layernorm: Vec<f32>,
-    post_feedforward_layernorm: Vec<f32>,
+    input_layernorm: GpuNorm,
+    post_attention_layernorm: GpuNorm,
+    pre_feedforward_layernorm: GpuNorm,
+    post_feedforward_layernorm: GpuNorm,
     self_attn: TextAttention,
     mlp: TextMlp,
     moe: Option<TextMoE>,
@@ -248,7 +290,7 @@ impl EmbeddingTable {
 struct PleModelWeights {
     embed_tokens_per_layer: EmbeddingTable, // [vocab_ple, num_layers * ple_dim]
     per_layer_model_projection: WeightMatrix,
-    per_layer_projection_norm: Vec<f32>,
+    per_layer_projection_norm: GpuNorm,
 }
 
 pub struct Gemma4TextModel {
@@ -256,9 +298,9 @@ pub struct Gemma4TextModel {
     pub embed_tokens: EmbeddingTable, // [vocab_size, hidden_size]
     ple_weights: Option<PleModelWeights>,
     layers: Vec<DecoderLayer>,
-    norm: Vec<f32>,
-    sliding_inv_freq: Vec<f32>,
-    full_inv_freq: Vec<f32>,
+    norm: GpuNorm,
+    sliding_inv_freq: GpuNorm,
+    full_inv_freq: GpuNorm,
 }
 
 impl Gemma4TextModel {
@@ -285,7 +327,7 @@ impl Gemma4TextModel {
             Some(PleModelWeights {
                 embed_tokens_per_layer,
                 per_layer_model_projection,
-                per_layer_projection_norm,
+                per_layer_projection_norm: GpuNorm::new(per_layer_projection_norm, backend)?,
             })
         } else {
             None
@@ -310,7 +352,10 @@ impl Gemma4TextModel {
 
             let (qs, qw) = st.load_f32(&format!("{lp}.self_attn.q_proj.weight"))?;
             let q_proj = WeightMatrix::new(qs[0], qs[1], qw, backend)?;
-            let q_norm = st.load_f32(&format!("{lp}.self_attn.q_norm.weight"))?.1;
+            let q_norm = GpuNorm::new(
+                st.load_f32(&format!("{lp}.self_attn.q_norm.weight"))?.1,
+                backend,
+            )?;
             let (os, ow) = st.load_f32(&format!("{lp}.self_attn.o_proj.weight"))?;
             let o_proj = WeightMatrix::new(os[0], os[1], ow, backend)?;
 
@@ -319,7 +364,10 @@ impl Gemma4TextModel {
             } else {
                 let (ks, kw) = st.load_f32(&format!("{lp}.self_attn.k_proj.weight"))?;
                 let kp = WeightMatrix::new(ks[0], ks[1], kw, backend)?;
-                let kn = st.load_f32(&format!("{lp}.self_attn.k_norm.weight"))?.1;
+                let kn = GpuNorm::new(
+                    st.load_f32(&format!("{lp}.self_attn.k_norm.weight"))?.1,
+                    backend,
+                )?;
                 let vp = if use_k_eq_v {
                     None
                 } else {
@@ -356,28 +404,32 @@ impl Gemma4TextModel {
             let moe = if config.enable_moe_block {
                 let (rps, rpw) = st.load_f32(&format!("{lp}.router.proj.weight"))?;
                 let router_proj = WeightMatrix::new(rps[0], rps[1], rpw, backend)?;
-                let router_scale = st.load_f32(&format!("{lp}.router.scale"))?.1;
-                let per_expert_scale = st.load_f32(&format!("{lp}.router.per_expert_scale"))?.1;
+                let router_scale =
+                    GpuNorm::new(st.load_f32(&format!("{lp}.router.scale"))?.1, backend)?;
+                let per_expert_scale = GpuNorm::new(
+                    st.load_f32(&format!("{lp}.router.per_expert_scale"))?.1,
+                    backend,
+                )?;
                 let (_, gate_up_flat) = st.load_f32(&format!("{lp}.experts.gate_up_proj"))?;
                 let (_, down_flat) = st.load_f32(&format!("{lp}.experts.down_proj"))?;
-                let gu_stride = 2 * config.moe_intermediate_size * config.hidden_size;
-                let d_stride = config.hidden_size * config.moe_intermediate_size;
-                let mut gate_up_exps = Vec::with_capacity(config.num_experts);
-                let mut down_exps = Vec::with_capacity(config.num_experts);
-                for e in 0..config.num_experts {
-                    gate_up_exps.push(WeightMatrix::new(
-                        2 * config.moe_intermediate_size,
-                        config.hidden_size,
-                        gate_up_flat[e * gu_stride..(e + 1) * gu_stride].to_vec(),
-                        backend,
-                    )?);
-                    down_exps.push(WeightMatrix::new(
-                        config.hidden_size,
-                        config.moe_intermediate_size,
-                        down_flat[e * d_stride..(e + 1) * d_stride].to_vec(),
-                        backend,
-                    )?);
-                }
+                let gu_bytes: Vec<u8> = gate_up_flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let dn_bytes: Vec<u8> = down_flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let gate_up_exps = WeightMatrix::from_quantized_packed_slices(
+                    config.num_experts,
+                    2 * config.moe_intermediate_size,
+                    config.hidden_size,
+                    GgmlType::F32,
+                    &gu_bytes,
+                    backend,
+                )?;
+                let down_exps = WeightMatrix::from_quantized_packed_slices(
+                    config.num_experts,
+                    config.hidden_size,
+                    config.moe_intermediate_size,
+                    GgmlType::F32,
+                    &dn_bytes,
+                    backend,
+                )?;
                 Some(TextMoE {
                     router_proj,
                     router_scale,
@@ -387,15 +439,21 @@ impl Gemma4TextModel {
                     num_experts: config.num_experts,
                     top_k: config.top_k_experts,
                     moe_inter: config.moe_intermediate_size,
-                    pre_ff_norm_2: st
-                        .load_f32(&format!("{lp}.pre_feedforward_layernorm_2.weight"))?
-                        .1,
-                    post_ff_norm_1: st
-                        .load_f32(&format!("{lp}.post_feedforward_layernorm_1.weight"))?
-                        .1,
-                    post_ff_norm_2: st
-                        .load_f32(&format!("{lp}.post_feedforward_layernorm_2.weight"))?
-                        .1,
+                    pre_ff_norm_2: GpuNorm::new(
+                        st.load_f32(&format!("{lp}.pre_feedforward_layernorm_2.weight"))?
+                            .1,
+                        backend,
+                    )?,
+                    post_ff_norm_1: GpuNorm::new(
+                        st.load_f32(&format!("{lp}.post_feedforward_layernorm_1.weight"))?
+                            .1,
+                        backend,
+                    )?,
+                    post_ff_norm_2: GpuNorm::new(
+                        st.load_f32(&format!("{lp}.post_feedforward_layernorm_2.weight"))?
+                            .1,
+                        backend,
+                    )?,
                 })
             } else {
                 None
@@ -404,9 +462,11 @@ impl Gemma4TextModel {
             let ple = if config.hidden_size_per_layer_input > 0 {
                 let (pgs, pgw) = st.load_f32(&format!("{lp}.per_layer_input_gate.weight"))?;
                 let (pps, ppw) = st.load_f32(&format!("{lp}.per_layer_projection.weight"))?;
-                let post_norm = st
-                    .load_f32(&format!("{lp}.post_per_layer_input_norm.weight"))?
-                    .1;
+                let post_norm = GpuNorm::new(
+                    st.load_f32(&format!("{lp}.post_per_layer_input_norm.weight"))?
+                        .1,
+                    backend,
+                )?;
                 Some(PerLayerInputBlock {
                     gate: WeightMatrix::new(pgs[0], pgs[1], pgw, backend)?,
                     proj: WeightMatrix::new(pps[0], pps[1], ppw, backend)?,
@@ -421,16 +481,25 @@ impl Gemma4TextModel {
                 .unwrap_or(1.0);
 
             layers.push(DecoderLayer {
-                input_layernorm: st.load_f32(&format!("{lp}.input_layernorm.weight"))?.1,
-                post_attention_layernorm: st
-                    .load_f32(&format!("{lp}.post_attention_layernorm.weight"))?
-                    .1,
-                pre_feedforward_layernorm: st
-                    .load_f32(&format!("{lp}.pre_feedforward_layernorm.weight"))?
-                    .1,
-                post_feedforward_layernorm: st
-                    .load_f32(&format!("{lp}.post_feedforward_layernorm.weight"))?
-                    .1,
+                input_layernorm: GpuNorm::new(
+                    st.load_f32(&format!("{lp}.input_layernorm.weight"))?.1,
+                    backend,
+                )?,
+                post_attention_layernorm: GpuNorm::new(
+                    st.load_f32(&format!("{lp}.post_attention_layernorm.weight"))?
+                        .1,
+                    backend,
+                )?,
+                pre_feedforward_layernorm: GpuNorm::new(
+                    st.load_f32(&format!("{lp}.pre_feedforward_layernorm.weight"))?
+                        .1,
+                    backend,
+                )?,
+                post_feedforward_layernorm: GpuNorm::new(
+                    st.load_f32(&format!("{lp}.post_feedforward_layernorm.weight"))?
+                        .1,
+                    backend,
+                )?,
                 self_attn,
                 mlp,
                 moe,
@@ -439,9 +508,15 @@ impl Gemma4TextModel {
             });
         }
 
-        let norm = st.load_f32(&format!("{prefix}.norm.weight"))?.1;
-        let sliding_inv_freq = compute_inv_freq(config.head_dim, &config.sliding_rope);
-        let full_inv_freq = compute_inv_freq(config.global_head_dim, &config.full_rope);
+        let norm = GpuNorm::new(st.load_f32(&format!("{prefix}.norm.weight"))?.1, backend)?;
+        let sliding_inv_freq = GpuNorm::new(
+            compute_inv_freq(config.head_dim, &config.sliding_rope),
+            backend,
+        )?;
+        let full_inv_freq = GpuNorm::new(
+            compute_inv_freq(config.global_head_dim, &config.full_rope),
+            backend,
+        )?;
 
         Ok(Self {
             config,
@@ -474,7 +549,7 @@ impl Gemma4TextModel {
             Some(PleModelWeights {
                 embed_tokens_per_layer,
                 per_layer_model_projection,
-                per_layer_projection_norm,
+                per_layer_projection_norm: GpuNorm::new(per_layer_projection_norm, backend)?,
             })
         } else {
             None
@@ -496,14 +571,20 @@ impl Gemma4TextModel {
             let use_k_eq_v = config.attention_k_eq_v && !is_sliding;
 
             let q_proj = load_wm(&format!("blk.{i}.attn_q.weight"))?;
-            let q_norm = gguf.load_f32(&format!("blk.{i}.attn_q_norm.weight"))?.1;
+            let q_norm = GpuNorm::new(
+                gguf.load_f32(&format!("blk.{i}.attn_q_norm.weight"))?.1,
+                backend,
+            )?;
             let o_proj = load_wm(&format!("blk.{i}.attn_output.weight"))?;
 
             let (k_proj, k_norm, v_proj, kv_source_layer) = if is_shared {
                 (None, None, None, last_non_shared(&config.layer_types[i]))
             } else {
                 let kp = load_wm(&format!("blk.{i}.attn_k.weight"))?;
-                let kn = gguf.load_f32(&format!("blk.{i}.attn_k_norm.weight"))?.1;
+                let kn = GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.attn_k_norm.weight"))?.1,
+                    backend,
+                )?;
                 let vp = if use_k_eq_v || !gguf.contains(&format!("blk.{i}.attn_v.weight")) {
                     None
                 } else {
@@ -535,12 +616,18 @@ impl Gemma4TextModel {
 
             let moe = if config.enable_moe_block {
                 let router_proj = load_wm(&format!("blk.{i}.ffn_gate_inp.weight"))?;
-                let router_scale = gguf.load_f32(&format!("blk.{i}.ffn_gate_inp.scale"))?.1;
-                let per_expert_scale = if gguf.contains(&format!("blk.{i}.ffn_down_exps.scale")) {
-                    gguf.load_f32(&format!("blk.{i}.ffn_down_exps.scale"))?.1
-                } else {
-                    vec![1.0f32; config.num_experts]
-                };
+                let router_scale = GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.ffn_gate_inp.scale"))?.1,
+                    backend,
+                )?;
+                let per_expert_scale = GpuNorm::new(
+                    if gguf.contains(&format!("blk.{i}.ffn_down_exps.scale")) {
+                        gguf.load_f32(&format!("blk.{i}.ffn_down_exps.scale"))?.1
+                    } else {
+                        vec![1.0f32; config.num_experts]
+                    },
+                    backend,
+                )?;
 
                 let gate_up_exps = if gguf.contains(&format!("blk.{i}.ffn_gate_up_exps.weight")) {
                     let (info, raw) =
@@ -607,9 +694,18 @@ impl Gemma4TextModel {
                     num_experts: config.num_experts,
                     top_k: config.top_k_experts,
                     moe_inter: config.moe_intermediate_size,
-                    pre_ff_norm_2: gguf.load_f32(&format!("blk.{i}.pre_ffw_norm_2.weight"))?.1,
-                    post_ff_norm_1: gguf.load_f32(&format!("blk.{i}.post_ffw_norm_1.weight"))?.1,
-                    post_ff_norm_2: gguf.load_f32(&format!("blk.{i}.post_ffw_norm_2.weight"))?.1,
+                    pre_ff_norm_2: GpuNorm::new(
+                        gguf.load_f32(&format!("blk.{i}.pre_ffw_norm_2.weight"))?.1,
+                        backend,
+                    )?,
+                    post_ff_norm_1: GpuNorm::new(
+                        gguf.load_f32(&format!("blk.{i}.post_ffw_norm_1.weight"))?.1,
+                        backend,
+                    )?,
+                    post_ff_norm_2: GpuNorm::new(
+                        gguf.load_f32(&format!("blk.{i}.post_ffw_norm_2.weight"))?.1,
+                        backend,
+                    )?,
                 })
             } else {
                 None
@@ -619,7 +715,10 @@ impl Gemma4TextModel {
                 Some(PerLayerInputBlock {
                     gate: load_wm(&format!("blk.{i}.inp_gate.weight"))?,
                     proj: load_wm(&format!("blk.{i}.proj.weight"))?,
-                    post_norm: gguf.load_f32(&format!("blk.{i}.post_norm.weight"))?.1,
+                    post_norm: GpuNorm::new(
+                        gguf.load_f32(&format!("blk.{i}.post_norm.weight"))?.1,
+                        backend,
+                    )?,
                 })
             } else {
                 None
@@ -630,14 +729,23 @@ impl Gemma4TextModel {
                 .unwrap_or(1.0);
 
             layers.push(DecoderLayer {
-                input_layernorm: gguf.load_f32(&format!("blk.{i}.attn_norm.weight"))?.1,
-                post_attention_layernorm: gguf
-                    .load_f32(&format!("blk.{i}.post_attention_norm.weight"))?
-                    .1,
-                pre_feedforward_layernorm: gguf.load_f32(&format!("blk.{i}.ffn_norm.weight"))?.1,
-                post_feedforward_layernorm: gguf
-                    .load_f32(&format!("blk.{i}.post_ffw_norm.weight"))?
-                    .1,
+                input_layernorm: GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.attn_norm.weight"))?.1,
+                    backend,
+                )?,
+                post_attention_layernorm: GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.post_attention_norm.weight"))?
+                        .1,
+                    backend,
+                )?,
+                pre_feedforward_layernorm: GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.ffn_norm.weight"))?.1,
+                    backend,
+                )?,
+                post_feedforward_layernorm: GpuNorm::new(
+                    gguf.load_f32(&format!("blk.{i}.post_ffw_norm.weight"))?.1,
+                    backend,
+                )?,
                 self_attn,
                 mlp,
                 moe,
@@ -646,11 +754,14 @@ impl Gemma4TextModel {
             });
         }
 
-        let norm = gguf.load_f32("output_norm.weight")?.1;
-        let sliding_inv_freq = compute_inv_freq(config.head_dim, &config.sliding_rope);
+        let norm = GpuNorm::new(gguf.load_f32("output_norm.weight")?.1, backend)?;
+        let sliding_inv_freq = GpuNorm::new(
+            compute_inv_freq(config.head_dim, &config.sliding_rope),
+            backend,
+        )?;
 
         // If GGUF stores `rope_freqs.weight`, apply its exact frequency divisors (matches llama.cpp)
-        let full_inv_freq = if gguf.contains("rope_freqs.weight") {
+        let full_inv_freq_vec = if gguf.contains("rope_freqs.weight") {
             let (_, rf) = gguf.load_f32("rope_freqs.weight")?;
             let base = config.full_rope.rope_theta;
             let dim = config.global_head_dim;
@@ -667,6 +778,7 @@ impl Gemma4TextModel {
         } else {
             compute_inv_freq(config.global_head_dim, &config.full_rope)
         };
+        let full_inv_freq = GpuNorm::new(full_inv_freq_vec, backend)?;
 
         Ok(Self {
             config,
@@ -723,6 +835,19 @@ impl Gemma4TextModel {
         cache: &mut KvCache,
         backend: &Backend,
     ) -> Vec<f32> {
+        if let Backend::Cuda(cu) = backend {
+            match self.forward_cuda_hidden(
+                inputs_embeds,
+                token_ple,
+                vision_block_ids,
+                seq_len,
+                cache,
+                cu,
+            ) {
+                Ok(out) => return out,
+                Err(e) => eprintln!("[CUDA fallback text_decoder]: {e}"),
+            }
+        }
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
         let eps = cfg.rms_norm_eps;
@@ -745,7 +870,7 @@ impl Gemma4TextModel {
             }
             let normed = backend.rmsnorm(
                 &proj,
-                Some(&ple_w.per_layer_projection_norm),
+                Some(ple_w.per_layer_projection_norm.as_slice()),
                 seq_len * num_layers,
                 ple_dim,
                 eps,
@@ -763,10 +888,18 @@ impl Gemma4TextModel {
         });
 
         // Precompute RoPE cos/sin for positions [past_len .. past_len + seq_len]
-        let (sliding_cos, sliding_sin) =
-            compute_rope_cos_sin(past_len, seq_len, cfg.head_dim, &self.sliding_inv_freq);
-        let (full_cos, full_sin) =
-            compute_rope_cos_sin(past_len, seq_len, cfg.global_head_dim, &self.full_inv_freq);
+        let (sliding_cos, sliding_sin) = compute_rope_cos_sin(
+            past_len,
+            seq_len,
+            cfg.head_dim,
+            self.sliding_inv_freq.as_slice(),
+        );
+        let (full_cos, full_sin) = compute_rope_cos_sin(
+            past_len,
+            seq_len,
+            cfg.global_head_dim,
+            self.full_inv_freq.as_slice(),
+        );
 
         let mut hidden_states = inputs_embeds.to_vec();
         let ple_dim = cfg.hidden_size_per_layer_input;
@@ -776,7 +909,7 @@ impl Gemma4TextModel {
             let residual = hidden_states.clone();
             let normed = backend.rmsnorm(
                 &hidden_states,
-                Some(&layer.input_layernorm),
+                Some(layer.input_layernorm.as_slice()),
                 seq_len,
                 hidden,
                 eps,
@@ -802,7 +935,7 @@ impl Gemma4TextModel {
             );
             let attn_normed = backend.rmsnorm(
                 &attn_out,
-                Some(&layer.post_attention_layernorm),
+                Some(layer.post_attention_layernorm.as_slice()),
                 seq_len,
                 hidden,
                 eps,
@@ -815,7 +948,7 @@ impl Gemma4TextModel {
             let residual = hidden_states.clone();
             let mlp_in = backend.rmsnorm(
                 &hidden_states,
-                Some(&layer.pre_feedforward_layernorm),
+                Some(layer.pre_feedforward_layernorm.as_slice()),
                 seq_len,
                 hidden,
                 eps,
@@ -830,15 +963,27 @@ impl Gemma4TextModel {
             );
 
             if let Some(moe) = &layer.moe {
-                let h1 = backend.rmsnorm(&ff_out, Some(&moe.post_ff_norm_1), seq_len, hidden, eps);
+                let h1 = backend.rmsnorm(
+                    &ff_out,
+                    Some(moe.post_ff_norm_1.as_slice()),
+                    seq_len,
+                    hidden,
+                    eps,
+                );
                 let h2_raw = self.run_moe(moe, &residual, seq_len, hidden, eps, is_silu, backend);
-                let h2 = backend.rmsnorm(&h2_raw, Some(&moe.post_ff_norm_2), seq_len, hidden, eps);
+                let h2 = backend.rmsnorm(
+                    &h2_raw,
+                    Some(moe.post_ff_norm_2.as_slice()),
+                    seq_len,
+                    hidden,
+                    eps,
+                );
                 ff_out = h1.iter().zip(h2.iter()).map(|(&a, &b)| a + b).collect();
             }
 
             let ff_normed = backend.rmsnorm(
                 &ff_out,
-                Some(&layer.post_feedforward_layernorm),
+                Some(layer.post_feedforward_layernorm.as_slice()),
                 seq_len,
                 hidden,
                 eps,
@@ -864,7 +1009,8 @@ impl Gemma4TextModel {
                     }
                 }
                 let p = backend.linear(&g, &ple_blk.proj, None, seq_len);
-                let p_normed = backend.rmsnorm(&p, Some(&ple_blk.post_norm), seq_len, hidden, eps);
+                let p_normed =
+                    backend.rmsnorm(&p, Some(ple_blk.post_norm.as_slice()), seq_len, hidden, eps);
                 for i in 0..hidden_states.len() {
                     hidden_states[i] = residual[i] + p_normed[i];
                 }
@@ -879,7 +1025,532 @@ impl Gemma4TextModel {
         }
 
         cache.seq_len += seq_len;
-        backend.rmsnorm(&hidden_states, Some(&self.norm), seq_len, hidden, eps)
+        backend.rmsnorm(
+            &hidden_states,
+            Some(self.norm.as_slice()),
+            seq_len,
+            hidden,
+            eps,
+        )
+    }
+
+    /// Execute the entire text decoder stack (PLE, all layers, GPU KV cache, MoE, final RMSNorm)
+    /// completely inside a single CUDA session with zero host syncs or PCIe bounces.
+    /// Returns the device pointer (`SCRATCH_H`) holding `[seq_len, hidden]` post-final-norm states.
+    fn forward_cuda_core(
+        &self,
+        sess: &mut CudaSession<'_>,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+    ) -> Result<CUdeviceptr> {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let eps = cfg.rms_norm_eps;
+        let past_len = cache.seq_len;
+        let is_silu = cfg.hidden_activation == "silu";
+        let num_layers = cfg.num_hidden_layers;
+        let ple_dim = cfg.hidden_size_per_layer_input;
+
+        let max_hd = cfg.head_dim.max(cfg.global_head_dim);
+        let max_q_dim = cfg.num_attention_heads * max_hd;
+        let max_kv_dim = cfg.num_key_value_heads.max(
+            cfg.num_global_key_value_heads
+                .unwrap_or(cfg.num_key_value_heads),
+        ) * max_hd;
+        let max_act = cfg
+            .intermediate_size
+            .max(if cfg.enable_moe_block {
+                cfg.top_k_experts * cfg.moe_intermediate_size
+            } else {
+                0
+            })
+            .max(ple_dim);
+
+        // Pre-allocate/reuse all scratch slots once before entering the layer loop
+        let h_ptr = sess.ensure_slot(SCRATCH_H, seq_len * hidden * 4)?;
+        let normed_ptr = sess.ensure_slot(SCRATCH_NORMED, seq_len * hidden * 4)?;
+        let tmp_ptr =
+            sess.ensure_slot(SCRATCH_TMP, seq_len * hidden.max(cfg.intermediate_size) * 4)?;
+        let q_ptr = sess.ensure_slot(SCRATCH_Q, seq_len * max_q_dim * 4)?;
+        let k_ptr = sess.ensure_slot(SCRATCH_K, seq_len * max_kv_dim * 4)?;
+        let v_ptr = sess.ensure_slot(SCRATCH_V, seq_len * max_kv_dim * 4)?;
+        let attn_out_ptr = sess.ensure_slot(SCRATCH_ATTN_OUT, seq_len * max_q_dim * 4)?;
+        let mlp_act_ptr = sess.ensure_slot(SCRATCH_MLP_ACT, seq_len * max_act * 4)?;
+        let mlp_up_ptr =
+            sess.ensure_slot(SCRATCH_MLP_UP, seq_len * cfg.intermediate_size.max(1) * 4)?;
+        let ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * hidden * 4)?;
+
+        let (moe_h1_ptr, moe_x2_ptr, moe_scores_ptr, moe_ids_ptr, moe_wts_ptr) =
+            if cfg.enable_moe_block {
+                let h1 = sess.ensure_slot(SCRATCH_MOE_H1, seq_len * hidden * 4)?;
+                let x2 = sess.ensure_slot(SCRATCH_MOE_X2, seq_len * hidden * 4)?;
+                let sc = sess.ensure_slot(SCRATCH_MOE_SCORES, seq_len * cfg.num_experts * 4)?;
+                let ids_bytes = seq_len * cfg.top_k_experts * 4;
+                let meta = sess.ensure_slot(SCRATCH_MOE_META, (ids_bytes * 2).max(64))?;
+                (h1, x2, sc, meta, meta + ids_bytes as u64)
+            } else {
+                (0, 0, 0, 0, 0)
+            };
+
+        let vis_bids_ptr = if let Some(bids) = vision_block_ids {
+            let p = sess.ensure_slot(SCRATCH_VIS_BIDS, bids.len() * 4)?;
+            sess.htod_i32(p, bids)?;
+            Some(p)
+        } else {
+            None
+        };
+
+        // Single HtoD upload of input embeddings
+        sess.htod_f32(h_ptr, inputs_embeds)?;
+
+        // Optional PLE projection completely on GPU
+        let ple_all_ptr = if let Some(ple_w) = &self.ple_weights {
+            let ple_len = seq_len * num_layers * ple_dim;
+            let all_p = sess.ensure_slot(SCRATCH_PLE_ALL, ple_len * 4)?;
+            let proj_desc = ple_w
+                .per_layer_model_projection
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA PLE proj weight".into()))?;
+            sess.linear(h_ptr, proj_desc, all_p, seq_len)?;
+            sess.scale_inplace(all_p, (hidden as f32).powf(-0.5), ple_len)?;
+            sess.rmsnorm(
+                all_p,
+                ple_w.per_layer_projection_norm.cuda_ptr(),
+                all_p,
+                seq_len * num_layers,
+                ple_dim,
+                eps,
+            )?;
+            if let Some(t_ple) = token_ple {
+                let tok_p = sess.ensure_slot(SCRATCH_PLE_TOK, ple_len * 4)?;
+                sess.htod_f32(tok_p, t_ple)?;
+                sess.ple_combine(all_p, tok_p, all_p, ple_len, 2.0f32.powf(-0.5))?;
+            }
+            Some(all_p)
+        } else {
+            None
+        };
+
+        let sliding_freq_ptr = self
+            .sliding_inv_freq
+            .cuda_ptr()
+            .ok_or_else(|| Error::Backend("missing CUDA sliding_inv_freq".into()))?;
+        let full_freq_ptr = self
+            .full_inv_freq
+            .cuda_ptr()
+            .ok_or_else(|| Error::Backend("missing CUDA full_inv_freq".into()))?;
+
+        // All decoder layers run back-to-back in VRAM with zero host syncs
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // 1. Pre-attention RMSNorm
+            sess.rmsnorm(
+                h_ptr,
+                layer.input_layernorm.cuda_ptr(),
+                normed_ptr,
+                seq_len,
+                hidden,
+                eps,
+            )?;
+
+            // 2. Self-Attention
+            let attn = &layer.self_attn;
+            let hd = attn.head_dim;
+            let nh = attn.num_heads;
+            let nkvh = attn.num_kv_heads;
+            let inv_freq_ptr = if attn.is_sliding {
+                sliding_freq_ptr
+            } else {
+                full_freq_ptr
+            };
+
+            let q_desc = attn
+                .q_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA q_proj".into()))?;
+            sess.linear(normed_ptr, q_desc, q_ptr, seq_len)?;
+            sess.rmsnorm(q_ptr, attn.q_norm.cuda_ptr(), q_ptr, seq_len * nh, hd, eps)?;
+            sess.rope_inplace(q_ptr, inv_freq_ptr, seq_len, past_len, nh, hd)?;
+
+            let kv_layer_idx = match attn.kv_source_layer {
+                Some(src) => src,
+                None => {
+                    let k_desc = attn
+                        .k_proj
+                        .as_ref()
+                        .and_then(|w| w.cuda_desc())
+                        .ok_or_else(|| Error::Backend("missing CUDA k_proj".into()))?;
+                    sess.linear(normed_ptr, k_desc, k_ptr, seq_len)?;
+                    if attn.use_k_eq_v {
+                        // Compute V norm from raw K before K is normed & roped!
+                        sess.rmsnorm(k_ptr, None, v_ptr, seq_len * nkvh, hd, eps)?;
+                    } else {
+                        let v_desc = attn
+                            .v_proj
+                            .as_ref()
+                            .and_then(|w| w.cuda_desc())
+                            .ok_or_else(|| Error::Backend("missing CUDA v_proj".into()))?;
+                        sess.linear(normed_ptr, v_desc, v_ptr, seq_len)?;
+                        sess.rmsnorm(v_ptr, None, v_ptr, seq_len * nkvh, hd, eps)?;
+                    }
+                    let kn_ptr = attn.k_norm.as_ref().and_then(|n| n.cuda_ptr());
+                    sess.rmsnorm(k_ptr, kn_ptr, k_ptr, seq_len * nkvh, hd, eps)?;
+                    sess.rope_inplace(k_ptr, inv_freq_ptr, seq_len, past_len, nkvh, hd)?;
+
+                    // Append into GPU-resident KV cache
+                    let kv = cache.layers[layer_idx].as_mut().unwrap();
+                    let kv_dim = nkvh * hd;
+                    let old_bytes = past_len * kv_dim * 4;
+                    let add_bytes = seq_len * kv_dim * 4;
+                    let need_bytes = old_bytes + add_bytes;
+                    let dst_k = sess.ensure_kv_buf(&mut kv.gpu_k, old_bytes, need_bytes)?;
+                    let dst_v = sess.ensure_kv_buf(&mut kv.gpu_v, old_bytes, need_bytes)?;
+                    sess.dtod_bytes(dst_k + old_bytes as u64, k_ptr, add_bytes)?;
+                    sess.dtod_bytes(dst_v + old_bytes as u64, v_ptr, add_bytes)?;
+                    kv.seq_len = past_len + seq_len;
+                    layer_idx
+                }
+            };
+
+            let kv_src = cache.layers[kv_layer_idx].as_ref().unwrap();
+            let src_k_ptr = kv_src
+                .gpu_k
+                .as_ref()
+                .ok_or_else(|| Error::Backend("missing CUDA KV cache K buffer".into()))?
+                .ptr();
+            let src_v_ptr = kv_src
+                .gpu_v
+                .as_ref()
+                .ok_or_else(|| Error::Backend("missing CUDA KV cache V buffer".into()))?
+                .ptr();
+            let sliding_win = if attn.is_sliding {
+                Some(cfg.sliding_window)
+            } else {
+                None
+            };
+            let use_vis_bidir = attn.is_sliding
+                && cfg.use_bidirectional_attention.as_deref() == Some("vision")
+                && past_len == 0
+                && vis_bids_ptr.is_some();
+
+            sess.gqa_attention(
+                q_ptr,
+                src_k_ptr,
+                src_v_ptr,
+                if use_vis_bidir { vis_bids_ptr } else { None },
+                attn_out_ptr,
+                seq_len,
+                past_len,
+                kv_src.seq_len,
+                nh,
+                nkvh,
+                hd,
+                sliding_win,
+            )?;
+
+            let o_desc = attn
+                .o_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA o_proj".into()))?;
+            sess.linear(attn_out_ptr, o_desc, tmp_ptr, seq_len)?;
+            sess.rmsnorm(
+                tmp_ptr,
+                layer.post_attention_layernorm.cuda_ptr(),
+                tmp_ptr,
+                seq_len,
+                hidden,
+                eps,
+            )?;
+            sess.residual_add(h_ptr, h_ptr, tmp_ptr, seq_len * hidden)?;
+
+            // 3. Dense MLP (+ Optional Parallel MoE)
+            sess.rmsnorm(
+                h_ptr,
+                layer.pre_feedforward_layernorm.cuda_ptr(),
+                normed_ptr,
+                seq_len,
+                hidden,
+                eps,
+            )?;
+            let gd = layer
+                .mlp
+                .gate_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA mlp.gate_proj".into()))?;
+            let ud = layer
+                .mlp
+                .up_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA mlp.up_proj".into()))?;
+            let dd = layer
+                .mlp
+                .down_proj
+                .cuda_desc()
+                .ok_or_else(|| Error::Backend("missing CUDA mlp.down_proj".into()))?;
+            if gd.quant == ud.quant {
+                sess.mlp_gate_up_geglu(normed_ptr, gd, ud, mlp_act_ptr, seq_len, is_silu)?;
+            } else {
+                sess.linear(normed_ptr, gd, mlp_act_ptr, seq_len)?;
+                sess.linear(normed_ptr, ud, mlp_up_ptr, seq_len)?;
+                sess.geglu(
+                    mlp_act_ptr,
+                    mlp_up_ptr,
+                    mlp_act_ptr,
+                    seq_len * gd.out_features,
+                    is_silu,
+                )?;
+            }
+            sess.linear(mlp_act_ptr, dd, ff_out_ptr, seq_len)?;
+
+            if let Some(moe) = &layer.moe {
+                // Branch 1: post-norm dense MLP
+                sess.rmsnorm(
+                    ff_out_ptr,
+                    moe.post_ff_norm_1.cuda_ptr(),
+                    moe_h1_ptr,
+                    seq_len,
+                    hidden,
+                    eps,
+                )?;
+
+                // Branch 2: MoE router + top-K experts completely on GPU
+                sess.rmsnorm(h_ptr, None, normed_ptr, seq_len, hidden, eps)?;
+                let rs_ptr = moe
+                    .router_scale
+                    .cuda_ptr()
+                    .ok_or_else(|| Error::Backend("missing CUDA router_scale".into()))?;
+                sess.moe_router_scale(
+                    normed_ptr,
+                    rs_ptr,
+                    normed_ptr,
+                    seq_len,
+                    hidden,
+                    (hidden as f32).powf(-0.5),
+                )?;
+                let rp_desc = moe
+                    .router_proj
+                    .cuda_desc()
+                    .ok_or_else(|| Error::Backend("missing CUDA router_proj".into()))?;
+                sess.linear(normed_ptr, rp_desc, moe_scores_ptr, seq_len)?;
+                let pes_ptr = moe
+                    .per_expert_scale
+                    .cuda_ptr()
+                    .ok_or_else(|| Error::Backend("missing CUDA per_expert_scale".into()))?;
+                sess.moe_topk_softmax(
+                    moe_scores_ptr,
+                    pes_ptr,
+                    moe_ids_ptr,
+                    moe_wts_ptr,
+                    seq_len,
+                    moe.num_experts,
+                    moe.top_k,
+                )?;
+
+                sess.rmsnorm(
+                    h_ptr,
+                    moe.pre_ff_norm_2.cuda_ptr(),
+                    moe_x2_ptr,
+                    seq_len,
+                    hidden,
+                    eps,
+                )?;
+                let (gu_buf, gu_qt, gu_rb, gu_stride) =
+                    WeightMatrix::cuda_packed_moe_slices(&moe.gate_up_exps)
+                        .ok_or_else(|| Error::Backend("missing CUDA packed gate_up_exps".into()))?;
+                let (dn_buf, dn_qt, dn_rb, dn_stride) =
+                    WeightMatrix::cuda_packed_moe_slices(&moe.down_exps)
+                        .ok_or_else(|| Error::Backend("missing CUDA packed down_exps".into()))?;
+                sess.moe_experts_batched(
+                    moe_x2_ptr,
+                    gu_buf,
+                    gu_qt,
+                    gu_rb,
+                    gu_stride,
+                    dn_buf,
+                    dn_qt,
+                    dn_rb,
+                    dn_stride,
+                    moe_ids_ptr,
+                    moe_wts_ptr,
+                    mlp_act_ptr,
+                    tmp_ptr,
+                    seq_len,
+                    moe.top_k,
+                    hidden,
+                    moe.moe_inter,
+                    is_silu,
+                )?;
+                sess.rmsnorm(
+                    tmp_ptr,
+                    moe.post_ff_norm_2.cuda_ptr(),
+                    tmp_ptr,
+                    seq_len,
+                    hidden,
+                    eps,
+                )?;
+                sess.residual_add(ff_out_ptr, moe_h1_ptr, tmp_ptr, seq_len * hidden)?;
+            }
+
+            sess.rmsnorm(
+                ff_out_ptr,
+                layer.post_feedforward_layernorm.cuda_ptr(),
+                tmp_ptr,
+                seq_len,
+                hidden,
+                eps,
+            )?;
+            sess.residual_add(h_ptr, h_ptr, tmp_ptr, seq_len * hidden)?;
+
+            // 4. Per-layer input residual (E2B / E4B)
+            if let (Some(ple_blk), Some(all_p)) = (&layer.ple, ple_all_ptr) {
+                let pg_desc = ple_blk
+                    .gate
+                    .cuda_desc()
+                    .ok_or_else(|| Error::Backend("missing CUDA ple.gate".into()))?;
+                let pp_desc = ple_blk
+                    .proj
+                    .cuda_desc()
+                    .ok_or_else(|| Error::Backend("missing CUDA ple.proj".into()))?;
+                sess.linear(h_ptr, pg_desc, mlp_act_ptr, seq_len)?;
+                sess.ple_gate_act_mul(
+                    mlp_act_ptr,
+                    all_p,
+                    mlp_act_ptr,
+                    seq_len,
+                    num_layers,
+                    layer_idx,
+                    ple_dim,
+                    is_silu,
+                )?;
+                sess.linear(mlp_act_ptr, pp_desc, tmp_ptr, seq_len)?;
+                sess.rmsnorm(
+                    tmp_ptr,
+                    ple_blk.post_norm.cuda_ptr(),
+                    tmp_ptr,
+                    seq_len,
+                    hidden,
+                    eps,
+                )?;
+                sess.residual_add(h_ptr, h_ptr, tmp_ptr, seq_len * hidden)?;
+            }
+
+            // 5. Layer scalar
+            if layer.layer_scalar != 1.0 {
+                sess.scale_inplace(h_ptr, layer.layer_scalar, seq_len * hidden)?;
+            }
+        }
+
+        cache.seq_len += seq_len;
+        sess.rmsnorm(h_ptr, self.norm.cuda_ptr(), h_ptr, seq_len, hidden, eps)?;
+        Ok(h_ptr)
+    }
+
+    fn forward_cuda_hidden(
+        &self,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+        cu: &CudaBackend,
+    ) -> Result<Vec<f32>> {
+        let mut sess = cu.begin_session()?;
+        let h_ptr = self.forward_cuda_core(
+            &mut sess,
+            inputs_embeds,
+            token_ple,
+            vision_block_ids,
+            seq_len,
+            cache,
+        )?;
+        sess.dtoh_f32(h_ptr, seq_len * self.config.hidden_size)
+    }
+
+    /// Full GPU-resident forward pass + `lm_head` + `softcap`, copying only the final
+    /// `(logits, hidden)` back to host in a single sync.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_cuda_with_lm_head(
+        &self,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+        lm_head: &WeightMatrix,
+        softcap: Option<f32>,
+        all_logits: bool,
+        cu: &CudaBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let hidden = self.config.hidden_size;
+        let vocab = lm_head.out_features;
+        let out_rows = if all_logits { seq_len } else { 1 };
+        let lm_desc = lm_head
+            .cuda_desc()
+            .ok_or_else(|| Error::Backend("missing CUDA lm_head".into()))?;
+
+        let mut sess = cu.begin_session()?;
+        let h_ptr = self.forward_cuda_core(
+            &mut sess,
+            inputs_embeds,
+            token_ple,
+            vision_block_ids,
+            seq_len,
+            cache,
+        )?;
+        let h_slice_ptr = if all_logits {
+            h_ptr
+        } else {
+            h_ptr + ((seq_len - 1) * hidden * 4) as u64
+        };
+        let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, out_rows * vocab * 4)?;
+        sess.linear(h_slice_ptr, lm_desc, logits_ptr, out_rows)?;
+        if let Some(cap) = softcap {
+            sess.softcap_inplace(logits_ptr, out_rows * vocab, cap)?;
+        }
+        let logits = sess.dtoh_f32(logits_ptr, out_rows * vocab)?;
+        let h_ret = sess.dtoh_f32(h_slice_ptr, out_rows * hidden)?;
+        Ok((logits, h_ret))
+    }
+
+    /// Full GPU-resident greedy forward pass: executes all layers, GPU KV cache, `lm_head`,
+    /// `softcap`, and two-stage on-GPU `argmax` — copying only **4 bytes** (`u32`) back to host!
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_cuda_greedy(
+        &self,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+        lm_head: &WeightMatrix,
+        softcap: Option<f32>,
+        cu: &CudaBackend,
+    ) -> Result<u32> {
+        let _ = SCRATCH_ARGMAX_OUT;
+        let hidden = self.config.hidden_size;
+        let vocab = lm_head.out_features;
+        let lm_desc = lm_head
+            .cuda_desc()
+            .ok_or_else(|| Error::Backend("missing CUDA lm_head".into()))?;
+
+        let mut sess = cu.begin_session()?;
+        let h_ptr = self.forward_cuda_core(
+            &mut sess,
+            inputs_embeds,
+            token_ple,
+            vision_block_ids,
+            seq_len,
+            cache,
+        )?;
+        let last_h_ptr = h_ptr + ((seq_len - 1) * hidden * 4) as u64;
+        let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, vocab * 4)?;
+        sess.linear(last_h_ptr, lm_desc, logits_ptr, 1)?;
+        if let Some(cap) = softcap {
+            sess.softcap_inplace(logits_ptr, vocab, cap)?;
+        }
+        sess.argmax_u32(logits_ptr, vocab)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -900,10 +1571,15 @@ impl Gemma4TextModel {
         let head_dim = attn.head_dim;
         let num_heads = attn.num_heads;
         let num_kv_heads = attn.num_kv_heads;
-        let kv_groups = num_heads / num_kv_heads;
 
         let mut q = backend.linear(x, &attn.q_proj, None, seq_len);
-        q = backend.rmsnorm(&q, Some(&attn.q_norm), seq_len * num_heads, head_dim, eps);
+        q = backend.rmsnorm(
+            &q,
+            Some(attn.q_norm.as_slice()),
+            seq_len * num_heads,
+            head_dim,
+            eps,
+        );
         apply_rope_inplace(&mut q, cos, sin, seq_len, num_heads, head_dim);
 
         let kv_layer_idx = match attn.kv_source_layer {
@@ -918,7 +1594,7 @@ impl Gemma4TextModel {
 
                 let mut k = backend.rmsnorm(
                     &k_raw,
-                    attn.k_norm.as_deref(),
+                    attn.k_norm.as_ref().map(|n| n.as_slice()),
                     seq_len * num_kv_heads,
                     head_dim,
                     eps,
@@ -946,64 +1622,30 @@ impl Gemma4TextModel {
             && past_len == 0
             && vision_block_ids.is_some();
 
-        let mut attn_out = vec![0.0f32; seq_len * num_heads * head_dim];
-        let mut scores = vec![0.0f32; total_kv];
-
-        for h in 0..num_heads {
-            let kvh = h / kv_groups;
-            for qi in 0..seq_len {
-                let q_pos = past_len + qi;
-                let q_vec =
-                    &q[(qi * num_heads + h) * head_dim..(qi * num_heads + h + 1) * head_dim];
-
-                for ki in 0..total_kv {
-                    let allowed = if use_vision_bidir {
-                        let bids = vision_block_ids.unwrap();
-                        let causal = ki <= q_pos;
-                        let same_block = bids[qi] >= 0 && bids[qi] == bids[ki];
-                        let in_win = match sliding_window {
-                            Some(w) => {
-                                if q_pos >= ki {
-                                    q_pos - ki < w
-                                } else {
-                                    ki - q_pos < w
-                                }
-                            }
-                            None => true,
-                        };
-                        (causal || same_block) && in_win
-                    } else {
-                        let causal = ki <= q_pos;
-                        let in_win = match sliding_window {
-                            Some(w) => q_pos >= ki && (q_pos - ki) < w,
-                            None => true,
-                        };
-                        causal && in_win
-                    };
-
-                    if allowed {
-                        let k_vec = &kv.k[(ki * num_kv_heads + kvh) * head_dim
-                            ..(ki * num_kv_heads + kvh + 1) * head_dim];
-                        scores[ki] = dot_f32(q_vec, k_vec);
-                    } else {
-                        scores[ki] = f32::NEG_INFINITY;
-                    }
-                }
-
-                softmax_inplace(&mut scores);
-                let o_vec = &mut attn_out
-                    [(qi * num_heads + h) * head_dim..(qi * num_heads + h + 1) * head_dim];
-                for ki in 0..total_kv {
-                    let w = scores[ki];
-                    if w == 0.0 {
-                        continue;
-                    }
-                    let v_vec = &kv.v[(ki * num_kv_heads + kvh) * head_dim
-                        ..(ki * num_kv_heads + kvh + 1) * head_dim];
-                    axpy_f32(o_vec, v_vec, w);
-                }
-            }
-        }
+        let num_threads = match backend {
+            Backend::Cpu { num_threads } => *num_threads,
+            _ => std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
+        };
+        let attn_out = crate::backend::cpu::causal_gqa_attention(
+            &q,
+            &kv.k,
+            &kv.v,
+            seq_len,
+            past_len,
+            total_kv,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            sliding_window,
+            if use_vision_bidir {
+                vision_block_ids
+            } else {
+                None
+            },
+            num_threads,
+        );
 
         backend.linear(&attn_out, &attn.o_proj, None, seq_len)
     }
@@ -1022,18 +1664,26 @@ impl Gemma4TextModel {
         // 1. Router
         let mut r_in = backend.rmsnorm(residual, None, seq_len, hidden, eps);
         let root_inv = (hidden as f32).powf(-0.5);
+        let r_scale = moe.router_scale.as_slice();
         for t in 0..seq_len {
             let row = &mut r_in[t * hidden..(t + 1) * hidden];
             for d in 0..hidden {
-                row[d] *= moe.router_scale[d] * root_inv;
+                row[d] *= r_scale[d] * root_inv;
             }
         }
         let mut scores = backend.linear(&r_in, &moe.router_proj, None, seq_len);
 
         // 2. Pre-feedforward layernorm 2 on residual
-        let x2 = backend.rmsnorm(residual, Some(&moe.pre_ff_norm_2), seq_len, hidden, eps);
+        let x2 = backend.rmsnorm(
+            residual,
+            Some(moe.pre_ff_norm_2.as_slice()),
+            seq_len,
+            hidden,
+            eps,
+        );
 
         let mut out = vec![0.0f32; seq_len * hidden];
+        let per_exp = moe.per_expert_scale.as_slice();
 
         for t in 0..seq_len {
             let probs = &mut scores[t * moe.num_experts..(t + 1) * moe.num_experts];
@@ -1049,7 +1699,7 @@ impl Gemma4TextModel {
             let exp_ids: Vec<u32> = indexed.iter().map(|&(idx, _)| idx as u32).collect();
             let exp_wts: Vec<f32> = indexed
                 .iter()
-                .map(|&(idx, p)| (p / weight_sum) * moe.per_expert_scale[idx])
+                .map(|&(idx, p)| (p / weight_sum) * per_exp[idx])
                 .collect();
             let tok_out = backend.moe_top_k(
                 x_tok,
