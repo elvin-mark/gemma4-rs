@@ -1,5 +1,8 @@
 //! Gemma 4 Text Decoder (`Gemma4TextModel`) with PLE, KV Sharing, Sliding Window, Proportional RoPE, and MoE.
 
+use std::io::{Read, Write};
+use std::path::Path;
+
 use crate::backend::cpu::{gelu_pytorch_tanh, silu, softmax_inplace};
 use crate::backend::cuda::{
     CUdeviceptr, CudaBackend, CudaBuffer, CudaGraphExec, CudaSession, SCRATCH_ARGMAX_OUT,
@@ -214,6 +217,438 @@ impl KvCache {
             self.seq_len = new_seq_len;
             self.cuda_graph = None;
         }
+    }
+}
+
+const KV_SNAPSHOT_MAGIC: &[u8; 4] = b"G4KV";
+const KV_SNAPSHOT_VERSION: u32 = 1;
+
+/// Serialized per-layer KV tensor bytes (either CUDA F16 or host F32).
+#[derive(Debug, Clone)]
+pub struct LayerKvSnapshot {
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub sliding_window: usize,
+    pub ring_cap: usize,
+    pub k_bytes: Vec<u8>,
+    pub v_bytes: Vec<u8>,
+}
+
+/// Host-RAM or on-disk snapshot of a `KvCache` + its exact `tokens` prefix.
+#[derive(Debug, Clone)]
+pub struct KvSnapshot {
+    pub fingerprint: u64,
+    pub is_f16: bool,
+    pub seq_len: usize,
+    pub tokens: Vec<u32>,
+    pub layers: Vec<Option<LayerKvSnapshot>>,
+}
+
+impl KvSnapshot {
+    /// Capture the current `KvCache` (downloading F16 tensors from VRAM on CUDA, or copying host F32).
+    pub fn capture(
+        cache: &KvCache,
+        tokens: &[u32],
+        fingerprint: u64,
+        backend: &Backend,
+    ) -> Result<Self> {
+        let is_cuda = matches!(backend, Backend::Cuda(_));
+        let mut layers = Vec::with_capacity(cache.layers.len());
+        match backend {
+            Backend::Cuda(cu) => {
+                let sess = cu.begin_session()?;
+                for layer_opt in &cache.layers {
+                    if let Some(kv) = layer_opt {
+                        let kv_dim = kv.num_kv_heads * kv.head_dim;
+                        let stored_slots = if kv.ring_cap > 0 {
+                            kv.seq_len.min(kv.ring_cap)
+                        } else {
+                            kv.seq_len
+                        };
+                        let nbytes = stored_slots * kv_dim * 2;
+                        let k_bytes = match &kv.gpu_k {
+                            Some(buf) if nbytes > 0 => sess.dtoh_bytes(buf.ptr(), nbytes)?,
+                            _ => Vec::new(),
+                        };
+                        let v_bytes = match &kv.gpu_v {
+                            Some(buf) if nbytes > 0 => sess.dtoh_bytes(buf.ptr(), nbytes)?,
+                            _ => Vec::new(),
+                        };
+                        layers.push(Some(LayerKvSnapshot {
+                            num_kv_heads: kv.num_kv_heads,
+                            head_dim: kv.head_dim,
+                            sliding_window: kv.sliding_window,
+                            ring_cap: kv.ring_cap,
+                            k_bytes,
+                            v_bytes,
+                        }));
+                    } else {
+                        layers.push(None);
+                    }
+                }
+            }
+            _ => {
+                for layer_opt in &cache.layers {
+                    if let Some(kv) = layer_opt {
+                        let kv_dim = kv.num_kv_heads * kv.head_dim;
+                        let stored_slots = if kv.ring_cap > 0 {
+                            kv.seq_len.min(kv.ring_cap)
+                        } else {
+                            kv.seq_len
+                        };
+                        let elems = (stored_slots * kv_dim).min(kv.k.len());
+                        let mut k_bytes = Vec::with_capacity(elems * 4);
+                        for &val in &kv.k[..elems] {
+                            k_bytes.extend_from_slice(&val.to_le_bytes());
+                        }
+                        let mut v_bytes = Vec::with_capacity(elems * 4);
+                        for &val in &kv.v[..elems] {
+                            v_bytes.extend_from_slice(&val.to_le_bytes());
+                        }
+                        layers.push(Some(LayerKvSnapshot {
+                            num_kv_heads: kv.num_kv_heads,
+                            head_dim: kv.head_dim,
+                            sliding_window: kv.sliding_window,
+                            ring_cap: kv.ring_cap,
+                            k_bytes,
+                            v_bytes,
+                        }));
+                    } else {
+                        layers.push(None);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            fingerprint,
+            is_f16: is_cuda,
+            seq_len: cache.seq_len,
+            tokens: tokens.to_vec(),
+            layers,
+        })
+    }
+
+    /// True if truncating this snapshot to `new_seq_len` keeps all sliding-window ring entries intact.
+    pub fn can_truncate(&self, new_seq_len: usize) -> bool {
+        if new_seq_len >= self.seq_len {
+            return true;
+        }
+        for l in self.layers.iter().flatten() {
+            if l.ring_cap > 0 && self.seq_len > l.ring_cap {
+                let need_oldest = new_seq_len.saturating_sub(l.sliding_window);
+                if need_oldest + l.ring_cap < self.seq_len {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Restore this snapshot into a live `KvCache` (uploading F16 tensors to VRAM on CUDA, or host F32).
+    pub fn restore_into(
+        &self,
+        cache: &mut KvCache,
+        expected_fingerprint: u64,
+        backend: &Backend,
+    ) -> Result<()> {
+        if self.fingerprint != expected_fingerprint {
+            return Err(Error::InvalidArg(
+                "KV cache snapshot fingerprint mismatch (different model, quantization, or backend)"
+                    .into(),
+            ));
+        }
+        if self.layers.len() != cache.layers.len() {
+            return Err(Error::InvalidArg(
+                "KV cache snapshot layer count mismatch".into(),
+            ));
+        }
+        cache.cuda_graph = None;
+        match backend {
+            Backend::Cuda(cu) => {
+                if !self.is_f16 {
+                    return Err(Error::InvalidArg(
+                        "KV cache snapshot is host F32, cannot restore into CUDA F16 cache".into(),
+                    ));
+                }
+                let mut sess = cu.begin_session()?;
+                for (dst_opt, src_opt) in cache.layers.iter_mut().zip(self.layers.iter()) {
+                    match (dst_opt, src_opt) {
+                        (Some(dst), Some(src)) => {
+                            let kv_dim = src.num_kv_heads * src.head_dim;
+                            let alloc_slots = if src.ring_cap > 0 {
+                                src.ring_cap
+                            } else {
+                                self.seq_len.max(512)
+                            };
+                            let alloc_bytes = alloc_slots * kv_dim * 2;
+                            let (k_ptr, _) =
+                                sess.ensure_kv_buf(&mut dst.gpu_k, 0, alloc_bytes, alloc_bytes)?;
+                            let (v_ptr, _) =
+                                sess.ensure_kv_buf(&mut dst.gpu_v, 0, alloc_bytes, alloc_bytes)?;
+                            sess.htod_bytes(k_ptr, &src.k_bytes)?;
+                            sess.htod_bytes(v_ptr, &src.v_bytes)?;
+                            dst.ring_cap = src.ring_cap;
+                            dst.sliding_window = src.sliding_window;
+                            dst.seq_len = self.seq_len;
+                        }
+                        (None, None) => {}
+                        _ => {
+                            return Err(Error::InvalidArg(
+                                "KV cache snapshot layer sharing layout mismatch".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                if self.is_f16 {
+                    return Err(Error::InvalidArg(
+                        "KV cache snapshot is CUDA F16, cannot restore into host F32 cache".into(),
+                    ));
+                }
+                for (dst_opt, src_opt) in cache.layers.iter_mut().zip(self.layers.iter()) {
+                    match (dst_opt, src_opt) {
+                        (Some(dst), Some(src)) => {
+                            let kv_dim = src.num_kv_heads * src.head_dim;
+                            let k_f32: Vec<f32> = src
+                                .k_bytes
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|&c| f32::from_le_bytes(c))
+                                .collect();
+                            let v_f32: Vec<f32> = src
+                                .v_bytes
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|&c| f32::from_le_bytes(c))
+                                .collect();
+                            dst.k = k_f32;
+                            dst.v = v_f32;
+                            if src.ring_cap > 0 {
+                                let total = src.ring_cap * kv_dim;
+                                if dst.k.len() < total {
+                                    dst.k.resize(total, 0.0);
+                                    dst.v.resize(total, 0.0);
+                                }
+                            }
+                            dst.ring_cap = src.ring_cap;
+                            dst.sliding_window = src.sliding_window;
+                            dst.seq_len = self.seq_len;
+                        }
+                        (None, None) => {}
+                        _ => {
+                            return Err(Error::InvalidArg(
+                                "KV cache snapshot layer sharing layout mismatch".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        cache.seq_len = self.seq_len;
+        Ok(())
+    }
+
+    /// Persist this snapshot atomically to disk (`<path>.tmp` -> `<path>`).
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp_path = path.with_extension("kvcache.tmp");
+        {
+            let file = std::fs::File::create(&tmp_path)?;
+            let mut w = std::io::BufWriter::new(file);
+            w.write_all(KV_SNAPSHOT_MAGIC)?;
+            w.write_all(&KV_SNAPSHOT_VERSION.to_le_bytes())?;
+            w.write_all(&self.fingerprint.to_le_bytes())?;
+            w.write_all(&[u8::from(self.is_f16)])?;
+            w.write_all(&(self.seq_len as u64).to_le_bytes())?;
+            w.write_all(&(self.tokens.len() as u64).to_le_bytes())?;
+            for &tok in &self.tokens {
+                w.write_all(&tok.to_le_bytes())?;
+            }
+            w.write_all(&(self.layers.len() as u64).to_le_bytes())?;
+            for layer_opt in &self.layers {
+                if let Some(l) = layer_opt {
+                    w.write_all(&[1u8])?;
+                    w.write_all(&(l.num_kv_heads as u32).to_le_bytes())?;
+                    w.write_all(&(l.head_dim as u32).to_le_bytes())?;
+                    w.write_all(&(l.sliding_window as u32).to_le_bytes())?;
+                    w.write_all(&(l.ring_cap as u32).to_le_bytes())?;
+                    w.write_all(&(l.k_bytes.len() as u64).to_le_bytes())?;
+                    w.write_all(&l.k_bytes)?;
+                    w.write_all(&(l.v_bytes.len() as u64).to_le_bytes())?;
+                    w.write_all(&l.v_bytes)?;
+                } else {
+                    w.write_all(&[0u8])?;
+                }
+            }
+            w.flush()?;
+        }
+        if std::fs::rename(&tmp_path, path).is_err() {
+            std::fs::copy(&tmp_path, path)?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        Ok(())
+    }
+
+    /// Load a snapshot from disk, verifying magic, version, and `expected_fingerprint`.
+    pub fn load_from_file(path: &Path, expected_fingerprint: u64) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let mut r = std::io::BufReader::new(file);
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != KV_SNAPSHOT_MAGIC {
+            return Err(Error::InvalidArg("invalid KV cache file magic".into()));
+        }
+        let read_u32 = |r: &mut std::io::BufReader<std::fs::File>| -> Result<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let read_u64 = |r: &mut std::io::BufReader<std::fs::File>| -> Result<u64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        };
+        let version = read_u32(&mut r)?;
+        if version != KV_SNAPSHOT_VERSION {
+            return Err(Error::InvalidArg(format!(
+                "unsupported KV cache version {version}"
+            )));
+        }
+        let fingerprint = read_u64(&mut r)?;
+        if fingerprint != expected_fingerprint {
+            return Err(Error::InvalidArg(
+                "KV cache file fingerprint mismatch (different model, quantization, or backend)"
+                    .into(),
+            ));
+        }
+        let mut f16_b = [0u8; 1];
+        r.read_exact(&mut f16_b)?;
+        let is_f16 = f16_b[0] != 0;
+        let seq_len = read_u64(&mut r)? as usize;
+        let num_tokens = read_u64(&mut r)? as usize;
+        let mut tokens = Vec::with_capacity(num_tokens);
+        for _ in 0..num_tokens {
+            tokens.push(read_u32(&mut r)?);
+        }
+        let num_layers = read_u64(&mut r)? as usize;
+        let mut layers = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            let mut present = [0u8; 1];
+            r.read_exact(&mut present)?;
+            if present[0] == 1 {
+                let num_kv_heads = read_u32(&mut r)? as usize;
+                let head_dim = read_u32(&mut r)? as usize;
+                let sliding_window = read_u32(&mut r)? as usize;
+                let ring_cap = read_u32(&mut r)? as usize;
+                let k_len = read_u64(&mut r)? as usize;
+                let mut k_bytes = vec![0u8; k_len];
+                r.read_exact(&mut k_bytes)?;
+                let v_len = read_u64(&mut r)? as usize;
+                let mut v_bytes = vec![0u8; v_len];
+                r.read_exact(&mut v_bytes)?;
+                layers.push(Some(LayerKvSnapshot {
+                    num_kv_heads,
+                    head_dim,
+                    sliding_window,
+                    ring_cap,
+                    k_bytes,
+                    v_bytes,
+                }));
+            } else {
+                layers.push(None);
+            }
+        }
+        Ok(Self {
+            fingerprint,
+            is_f16,
+            seq_len,
+            tokens,
+            layers,
+        })
+    }
+}
+
+/// Host-RAM LRU cache of prefix `KvSnapshot`s matched by Longest Common Prefix (LCP).
+#[derive(Debug)]
+pub struct PrefixCacheLru {
+    entries: Vec<KvSnapshot>,
+    max_slots: usize,
+}
+
+impl PrefixCacheLru {
+    pub fn new(max_slots: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_slots,
+        }
+    }
+
+    pub fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Insert or update a snapshot in the LRU (evicting the oldest entry if full).
+    pub fn insert(&mut self, snap: KvSnapshot) {
+        if self.max_slots == 0 || snap.tokens.is_empty() {
+            return;
+        }
+        // Replace an existing entry if it is an exact match or strict prefix of the new snapshot.
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.tokens == snap.tokens
+                || (e.tokens.len() <= snap.tokens.len() && snap.tokens.starts_with(&e.tokens))
+        }) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.max_slots {
+            self.entries.remove(0);
+        }
+        self.entries.push(snap);
+    }
+
+    /// Find the entry with the longest lossless common prefix with `prompt_ids`.
+    /// Returns `(entry_index, common_prefix_len)`.
+    pub fn find_best_match(&self, prompt_ids: &[u32]) -> Option<(usize, usize)> {
+        if prompt_ids.len() <= 1 {
+            return None;
+        }
+        let max_common = prompt_ids.len().saturating_sub(1);
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let common = prompt_ids
+                .iter()
+                .zip(entry.tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(max_common);
+            if common == 0 || !entry.can_truncate(common) {
+                continue;
+            }
+            if best.is_none_or(|(_, best_len)| common > best_len) {
+                best = Some((idx, common));
+            }
+        }
+        best
+    }
+
+    /// Touch entry `idx` as most-recently-used and return a reference to it.
+    pub fn touch(&mut self, idx: usize) -> &KvSnapshot {
+        let entry = self.entries.remove(idx);
+        self.entries.push(entry);
+        self.entries.last().unwrap()
     }
 }
 

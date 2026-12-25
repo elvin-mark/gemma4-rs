@@ -56,6 +56,8 @@ COMMON OPTIONS:
   --mtp-steps <N>        Draft tokens per speculative step [default: 4]
   --device <MODE>        auto | cpu | gpu | cuda | vulkan [default: auto]
   --ctx-size, -c <N>     Maximum context length [default: model max_position_embeddings]
+  --kv-cache <PATH>      Load/save prefix KV cache snapshot on disk (generate/chat/serve)
+  --prefix-cache-slots N Host-RAM prefix LRU slots for serve [default: 4]
   --max-tokens <N>       Maximum tokens to generate [default: 128]
   --temperature <F>      Sampling temperature (0 = greedy) [default: 0.0]
   --top-p <F>            Nucleus sampling probability [default: 0.95]
@@ -137,6 +139,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let mut prompt = String::new();
     let mut device = DevicePreference::Auto;
     let mut ctx_size: Option<usize> = None;
+    let mut kv_cache_path: Option<PathBuf> = None;
     let mut params = SamplingParams::default();
     let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut audio_paths: Vec<PathBuf> = Vec::new();
@@ -179,6 +182,10 @@ fn cmd_generate(args: &[String]) -> Result<()> {
                         .parse()
                         .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
                 );
+            }
+            "--kv-cache" => {
+                i += 1;
+                kv_cache_path = Some(PathBuf::from(req_arg(args, i, "--kv-cache")?));
             }
             "--max-tokens" => {
                 i += 1;
@@ -298,19 +305,76 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let raw_ids = tok.encode(&formatted_prompt, true);
     let input_ids = expand_multimodal_tokens(&raw_ids, &model.config, &images, &audios);
 
+    let mut cache = model.new_cache();
+    let mut cached_tokens = Vec::new();
+    if let Some(path) = &kv_cache_path {
+        if path.exists() {
+            match model.load_kv_cache(path, &mut cache) {
+                Ok(toks) => {
+                    eprintln!(
+                        "Loaded prefix KV cache from {} ({} tokens)",
+                        path.display(),
+                        toks.len()
+                    );
+                    cached_tokens = toks;
+                }
+                Err(e) => {
+                    eprintln!("Ignoring incompatible KV cache at {}: {e}", path.display());
+                    cache.clear();
+                }
+            }
+        }
+    }
+
     let t0 = Instant::now();
     let mut first_tok_at: Option<Instant> = None;
     let stdout = io::stdout();
     let mut handle = stdout.lock();
-    let gen = model.generate(&input_ids, &images, &audios, &params, |tok_id| {
-        if first_tok_at.is_none() {
-            first_tok_at = Some(Instant::now());
-        }
-        let s = tok.decode_token(tok_id, true);
-        let _ = write!(handle, "{s}");
-        let _ = handle.flush();
-    })?;
+    let gen = if kv_cache_path.is_some() {
+        model.generate_with_cache(
+            &input_ids,
+            &images,
+            &audios,
+            &params,
+            &mut cache,
+            &mut cached_tokens,
+            |tok_id| {
+                if first_tok_at.is_none() {
+                    first_tok_at = Some(Instant::now());
+                }
+                let s = tok.decode_token(tok_id, true);
+                let _ = write!(handle, "{s}");
+                let _ = handle.flush();
+                true
+            },
+        )?
+    } else {
+        model.generate(&input_ids, &images, &audios, &params, |tok_id| {
+            if first_tok_at.is_none() {
+                first_tok_at = Some(Instant::now());
+            }
+            let s = tok.decode_token(tok_id, true);
+            let _ = write!(handle, "{s}");
+            let _ = handle.flush();
+        })?
+    };
     writeln!(handle)?;
+    if let Some(path) = &kv_cache_path {
+        if cache.seq_len > 0 && cache.seq_len == cached_tokens.len() {
+            if let Err(e) = model.save_kv_cache(path, &cache, &cached_tokens) {
+                eprintln!(
+                    "warning: failed to save KV cache to {}: {e}",
+                    path.display()
+                );
+            } else {
+                eprintln!(
+                    "Saved prefix KV cache to {} ({} tokens)",
+                    path.display(),
+                    cached_tokens.len()
+                );
+            }
+        }
+    }
     let dt = t0.elapsed().as_secs_f64();
     if let (Some(t1), true) = (first_tok_at, gen.len() > 1) {
         let prefill_s = t1.duration_since(t0).as_secs_f64();
@@ -483,6 +547,7 @@ fn cmd_chat(args: &[String]) -> Result<()> {
     let mut mtp_path: Option<PathBuf> = None;
     let mut device = DevicePreference::Auto;
     let mut ctx_size: Option<usize> = None;
+    let mut kv_cache_path: Option<PathBuf> = None;
     let mut params = SamplingParams::default();
     let mut system_prompt: Option<String> = None;
     let mut image_tokens: Option<usize> = None;
@@ -519,6 +584,10 @@ fn cmd_chat(args: &[String]) -> Result<()> {
                         .parse()
                         .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
                 );
+            }
+            "--kv-cache" => {
+                i += 1;
+                kv_cache_path = Some(PathBuf::from(req_arg(args, i, "--kv-cache")?));
             }
             "--max-tokens" => {
                 i += 1;
@@ -565,6 +634,26 @@ fn cmd_chat(args: &[String]) -> Result<()> {
     let mut history: Vec<(String, String)> = Vec::new();
     if let Some(sys) = &system_prompt {
         history.push(("system".into(), sys.clone()));
+    }
+    let mut cache = model.new_cache();
+    let mut cached_tokens = Vec::new();
+    if let Some(path) = &kv_cache_path {
+        if path.exists() {
+            match model.load_kv_cache(path, &mut cache) {
+                Ok(toks) => {
+                    eprintln!(
+                        "Loaded prefix KV cache from {} ({} tokens)",
+                        path.display(),
+                        toks.len()
+                    );
+                    cached_tokens = toks;
+                }
+                Err(e) => {
+                    eprintln!("Ignoring incompatible KV cache at {}: {e}", path.display());
+                    cache.clear();
+                }
+            }
+        }
     }
     let mut all_images: Vec<ProcessedImage> = Vec::new();
     let mut all_audios: Vec<ProcessedAudio> = Vec::new();
@@ -662,13 +751,32 @@ fn cmd_chat(args: &[String]) -> Result<()> {
         let mut reply = String::new();
         let stdout = io::stdout();
         let mut handle = stdout.lock();
-        let _ = model.generate(&input_ids, &all_images, &all_audios, &params, |tok_id| {
-            let s = tok.decode_token(tok_id, true);
-            reply.push_str(&s);
-            let _ = write!(handle, "{s}");
-            let _ = handle.flush();
-        })?;
+        let _ = model.generate_with_cache(
+            &input_ids,
+            &all_images,
+            &all_audios,
+            &params,
+            &mut cache,
+            &mut cached_tokens,
+            |tok_id| {
+                let s = tok.decode_token(tok_id, true);
+                reply.push_str(&s);
+                let _ = write!(handle, "{s}");
+                let _ = handle.flush();
+                true
+            },
+        )?;
         writeln!(handle)?;
+        if let Some(path) = &kv_cache_path {
+            if cache.seq_len > 0 && cache.seq_len == cached_tokens.len() {
+                if let Err(e) = model.save_kv_cache(path, &cache, &cached_tokens) {
+                    eprintln!(
+                        "warning: failed to save KV cache to {}: {e}",
+                        path.display()
+                    );
+                }
+            }
+        }
         history.push(("assistant".into(), reply));
     }
 
@@ -683,6 +791,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let mut port: u16 = 8080;
     let mut device = DevicePreference::Auto;
     let mut ctx_size: Option<usize> = None;
+    let mut kv_cache_path: Option<PathBuf> = None;
+    let mut prefix_cache_slots: usize = 4;
     let mut model_name: Option<String> = None;
 
     let mut i = 0;
@@ -722,6 +832,16 @@ fn cmd_serve(args: &[String]) -> Result<()> {
                         .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
                 );
             }
+            "--kv-cache" => {
+                i += 1;
+                kv_cache_path = Some(PathBuf::from(req_arg(args, i, "--kv-cache")?));
+            }
+            "--prefix-cache-slots" => {
+                i += 1;
+                prefix_cache_slots = req_arg(args, i, "--prefix-cache-slots")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --prefix-cache-slots".into()))?;
+            }
             "--model-name" => {
                 i += 1;
                 model_name = Some(req_arg(args, i, "--model-name")?.to_string());
@@ -748,7 +868,15 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if let Some(c) = ctx_size {
         model.set_ctx_size(c)?;
     }
-    server::serve(&host, port, model, tok, name)
+    server::serve(
+        &host,
+        port,
+        model,
+        tok,
+        name,
+        prefix_cache_slots,
+        kv_cache_path,
+    )
 }
 
 /// Exact numerical verification subcommand used to cross-validate against HuggingFace `transformers`.

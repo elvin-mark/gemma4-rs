@@ -15,7 +15,7 @@ use crate::media::{ProcessedAudio, ProcessedImage};
 use crate::model::audio::Gemma4AudioModel;
 use crate::model::config::Gemma4Config;
 use crate::model::mtp::Gemma4MtpDrafter;
-use crate::model::text::{Gemma4TextModel, KvCache};
+use crate::model::text::{Gemma4TextModel, KvCache, KvSnapshot};
 use crate::model::vision::{Gemma4VisionModel, MultimodalEmbedder};
 
 #[derive(Debug, Clone)]
@@ -333,6 +333,73 @@ impl Gemma4Model {
 
     pub fn new_cache(&self) -> KvCache {
         KvCache::new(&self.config.text_config)
+    }
+
+    /// Deterministic 64-bit model & KV-layout fingerprint (FNV-1a) used to validate `KvSnapshot`s.
+    pub fn kv_cache_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        let tc = &self.config.text_config;
+        mix(&mut h, &(tc.num_hidden_layers as u64).to_le_bytes());
+        mix(&mut h, &(tc.hidden_size as u64).to_le_bytes());
+        mix(&mut h, &(tc.vocab_size as u64).to_le_bytes());
+        mix(&mut h, &(tc.sliding_window as u64).to_le_bytes());
+        mix(&mut h, &(tc.num_kv_shared_layers as u64).to_le_bytes());
+        mix(&mut h, &(tc.head_dim as u64).to_le_bytes());
+        mix(&mut h, &(tc.global_head_dim as u64).to_le_bytes());
+        mix(&mut h, &(tc.num_attention_heads as u64).to_le_bytes());
+        mix(&mut h, &(tc.num_key_value_heads as u64).to_le_bytes());
+        mix(
+            &mut h,
+            &(tc.num_global_key_value_heads.unwrap_or(0) as u64).to_le_bytes(),
+        );
+        for lt in &tc.layer_types {
+            mix(&mut h, lt.as_bytes());
+            mix(&mut h, &[0xff]);
+        }
+        mix(
+            &mut h,
+            &[u8::from(matches!(self.backend, Backend::Cuda(_)))],
+        );
+        // Mix a tiny sample of actual token embedding weights to distinguish quantizations/fine-tunes
+        let sample_ids: [u32; 3] = [
+            0,
+            1.min(tc.vocab_size.saturating_sub(1)) as u32,
+            2.min(tc.vocab_size.saturating_sub(1)) as u32,
+        ];
+        let sample_emb = self.language_model.embed_ids(&sample_ids);
+        for &v in sample_emb.iter().take(64) {
+            mix(&mut h, &v.to_bits().to_le_bytes());
+        }
+        h
+    }
+
+    /// Capture a host-RAM `KvSnapshot` from `cache` + `tokens`.
+    pub fn capture_kv_snapshot(&self, cache: &KvCache, tokens: &[u32]) -> Result<KvSnapshot> {
+        KvSnapshot::capture(cache, tokens, self.kv_cache_fingerprint(), &self.backend)
+    }
+
+    /// Restore `snap` into `cache`, returning its cached token prefix.
+    pub fn restore_kv_snapshot(&self, snap: &KvSnapshot, cache: &mut KvCache) -> Result<Vec<u32>> {
+        snap.restore_into(cache, self.kv_cache_fingerprint(), &self.backend)?;
+        Ok(snap.tokens.clone())
+    }
+
+    /// Save `cache` + `tokens` to `path` on disk.
+    pub fn save_kv_cache(&self, path: &Path, cache: &KvCache, tokens: &[u32]) -> Result<()> {
+        let snap = self.capture_kv_snapshot(cache, tokens)?;
+        snap.save_to_file(path)
+    }
+
+    /// Load a `KvSnapshot` from `path` on disk and restore it into `cache`, returning its `tokens`.
+    pub fn load_kv_cache(&self, path: &Path, cache: &mut KvCache) -> Result<Vec<u32>> {
+        let snap = KvSnapshot::load_from_file(path, self.kv_cache_fingerprint())?;
+        self.restore_kv_snapshot(&snap, cache)
     }
 
     /// Encode an image into language-model embedding space `[num_soft_tokens, text_hidden_size]`.

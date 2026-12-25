@@ -695,6 +695,46 @@ impl<'a> CudaSession<'a> {
         }
     }
 
+    pub(crate) fn htod_bytes(&mut self, dst: CUdeviceptr, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.invalidate_xq8_if(dst);
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuMemcpyHtoDAsync_v2)(
+                    dst,
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    self.stream(),
+                ),
+                "cuMemcpyHtoDAsync_v2(bytes)",
+            )
+        }
+    }
+
+    pub(crate) fn dtoh_bytes(&self, src: CUdeviceptr, len: usize) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        if len > 0 {
+            unsafe {
+                check_cu(
+                    (self.cu.fns.cuMemcpyDtoHAsync_v2)(
+                        out.as_mut_ptr() as *mut c_void,
+                        src,
+                        len,
+                        self.stream(),
+                    ),
+                    "cuMemcpyDtoHAsync_v2(bytes)",
+                )?;
+                check_cu(
+                    (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                    "cuStreamSynchronize(dtoh_bytes)",
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn dtoh_f32(&self, src: CUdeviceptr, len: usize) -> Result<Vec<f32>> {
         let mut out = vec![0.0f32; len];
         if len > 0 {

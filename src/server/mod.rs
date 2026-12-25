@@ -13,7 +13,7 @@ pub mod gemma4_tools;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,7 +25,7 @@ use crate::media::{
     decode_wav_16khz, extract_audio_features, preprocess_image, ProcessedAudio, ProcessedImage,
     RgbImage,
 };
-use crate::model::text::KvCache;
+use crate::model::text::{KvCache, PrefixCacheLru};
 use crate::model::{expand_multimodal_tokens, Gemma4Model, SamplingParams};
 use crate::server::gemma4_tools::{
     format_gemma4_chat_prompt, ChatMessage, ChatToolCall, Gemma4StreamParser, StreamEvent,
@@ -36,6 +36,89 @@ pub struct ServerEngine {
     pub model: Gemma4Model,
     pub kv_cache: KvCache,
     pub cached_tokens: Vec<u32>,
+    pub prefix_lru: PrefixCacheLru,
+    pub kv_cache_path: Option<PathBuf>,
+}
+
+impl ServerEngine {
+    /// Select the best KV cache (live GPU cache vs host-RAM prefix LRU) for `prompt_ids`.
+    /// Saves the outgoing live cache into the LRU before switching conversations so returning
+    /// turns restore in milliseconds instead of re-prefilling.
+    pub fn prepare_prefix_for(&mut self, prompt_ids: &[u32], has_media: bool) {
+        if has_media || prompt_ids.len() <= 1 || self.prefix_lru.max_slots() == 0 {
+            return;
+        }
+        let max_common = prompt_ids.len().saturating_sub(1);
+        let live_common = if self.kv_cache.seq_len == self.cached_tokens.len() {
+            let c = prompt_ids
+                .iter()
+                .zip(self.cached_tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(max_common);
+            if self.kv_cache.can_truncate(c) {
+                c
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        if let Some((_, lru_common)) = self.prefix_lru.find_best_match(prompt_ids) {
+            if lru_common > live_common {
+                // Save outgoing live cache before overwriting it
+                if self.kv_cache.seq_len >= 16 && self.kv_cache.seq_len == self.cached_tokens.len()
+                {
+                    if let Ok(snap) = self
+                        .model
+                        .capture_kv_snapshot(&self.kv_cache, &self.cached_tokens)
+                    {
+                        self.prefix_lru.insert(snap);
+                    }
+                }
+                // Re-lookup after possible insert/evict and restore best matching entry
+                if let Some((idx, _)) = self.prefix_lru.find_best_match(prompt_ids) {
+                    let snap = self.prefix_lru.touch(idx).clone();
+                    if let Ok(toks) = self.model.restore_kv_snapshot(&snap, &mut self.kv_cache) {
+                        self.cached_tokens = toks;
+                    }
+                }
+                return;
+            }
+        }
+
+        // If the incoming prompt diverges sharply from a substantial live cache, preserve the
+        // outgoing live cache in the host-RAM LRU before `generate_with_cache` truncates it.
+        if self.kv_cache.seq_len >= 64
+            && self.kv_cache.seq_len == self.cached_tokens.len()
+            && live_common < self.cached_tokens.len() / 2
+        {
+            if let Ok(snap) = self
+                .model
+                .capture_kv_snapshot(&self.kv_cache, &self.cached_tokens)
+            {
+                self.prefix_lru.insert(snap);
+            }
+        }
+    }
+
+    /// Persist the latest live KV cache to `--kv-cache <PATH>` if configured.
+    pub fn persist_kv_if_configured(&self) {
+        if let Some(path) = &self.kv_cache_path {
+            if self.kv_cache.seq_len > 0 && self.kv_cache.seq_len == self.cached_tokens.len() {
+                if let Err(e) = self
+                    .model
+                    .save_kv_cache(path, &self.kv_cache, &self.cached_tokens)
+                {
+                    eprintln!(
+                        "warning: failed to save KV cache to {}: {e}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub struct ServerState {
@@ -51,16 +134,39 @@ pub fn serve(
     model: Gemma4Model,
     tokenizer: Tokenizer,
     model_name: String,
+    prefix_cache_slots: usize,
+    kv_cache_path: Option<PathBuf>,
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)?;
     let max_ctx_len = model.max_ctx_len;
-    let kv_cache = model.new_cache();
+    let mut kv_cache = model.new_cache();
+    let mut cached_tokens = Vec::new();
+    if let Some(path) = &kv_cache_path {
+        if path.exists() {
+            match model.load_kv_cache(path, &mut kv_cache) {
+                Ok(toks) => {
+                    eprintln!(
+                        "Restored prefix KV cache from {} ({} tokens)",
+                        path.display(),
+                        toks.len()
+                    );
+                    cached_tokens = toks;
+                }
+                Err(e) => {
+                    eprintln!("Ignoring incompatible KV cache at {}: {e}", path.display());
+                    kv_cache.clear();
+                }
+            }
+        }
+    }
     let state = Arc::new(ServerState {
         engine: Mutex::new(ServerEngine {
             model,
             kv_cache,
-            cached_tokens: Vec::new(),
+            cached_tokens,
+            prefix_lru: PrefixCacheLru::new(prefix_cache_slots),
+            kv_cache_path,
         }),
         tokenizer,
         model_name,
@@ -68,7 +174,7 @@ pub fn serve(
     });
 
     eprintln!(
-        "Gemma 4 OpenAI-compatible server listening on http://{addr} (ctx_size={max_ctx_len})"
+        "Gemma 4 OpenAI-compatible server listening on http://{addr} (ctx_size={max_ctx_len}, prefix_cache_slots={prefix_cache_slots})"
     );
     eprintln!(
         "  Endpoints: GET /health, GET /props, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/embeddings"
@@ -528,10 +634,12 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
     );
     let created = unix_timestamp();
 
+    engine.prepare_prefix_for(&input_ids, !images.is_empty() || !audios.is_empty());
     let ServerEngine {
         model,
         kv_cache,
         cached_tokens,
+        ..
     } = &mut *engine;
 
     if is_stream {
@@ -852,10 +960,12 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
     let req_id = format!("cmpl-{}", state.req_counter.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
     let mut engine = state.engine.lock().unwrap();
+    engine.prepare_prefix_for(&input_ids, false);
     let ServerEngine {
         model,
         kv_cache,
         cached_tokens,
+        ..
     } = &mut *engine;
 
     if is_stream {
@@ -916,6 +1026,7 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
         write_sse(stream, &JsonValue::Object(chunk).to_json_string())?;
         stream.write_all(b"data: [DONE]\n\n")?;
         stream.flush()?;
+        engine.persist_kv_if_configured();
         Ok(())
     } else {
         let gen_ids = model.generate_with_cache(

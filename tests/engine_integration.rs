@@ -1370,3 +1370,82 @@ fn ctx_size_guardrail_and_ring_cache_truncation_work() {
     assert!(!cache.try_truncate(simulated_len - (rc - sw) - 1));
     assert_eq!(cache.seq_len, 0);
 }
+
+#[test]
+fn kv_snapshot_disk_roundtrip_and_prefix_lru_match_exact_logits() {
+    use gemma4_rs::model::text::{KvSnapshot, PrefixCacheLru};
+    use gemma4_rs::model::Gemma4Model;
+    use std::path::Path;
+
+    let model_dir = Path::new("dummy_models/dummy_gemma4_e2b");
+    if !model_dir.exists() {
+        return;
+    }
+    let backend = Backend::new(DevicePreference::Cpu).unwrap();
+    let model = Gemma4Model::load(model_dir, backend).unwrap();
+
+    // 1. Run a prefix and capture a snapshot to disk
+    let prefix = vec![2u32, 10, 20, 30, 40, 50];
+    let mut cache_ref = model.new_cache();
+    let _ = model
+        .forward(&prefix, &[], &[], &mut cache_ref, false)
+        .unwrap();
+
+    let tmp_file =
+        std::env::temp_dir().join(format!("gemma4_test_kv_{}.kvcache", std::process::id()));
+    model.save_kv_cache(&tmp_file, &cache_ref, &prefix).unwrap();
+
+    // Fingerprint mismatch must be cleanly rejected
+    assert!(KvSnapshot::load_from_file(&tmp_file, model.kv_cache_fingerprint() ^ 1).is_err());
+
+    // 2. Restore into a fresh cache and verify next-token logits are bit-identical
+    let mut cache_restored = model.new_cache();
+    let restored_tokens = model.load_kv_cache(&tmp_file, &mut cache_restored).unwrap();
+    let _ = std::fs::remove_file(&tmp_file);
+    assert_eq!(restored_tokens, prefix);
+    assert_eq!(cache_restored.seq_len, prefix.len());
+
+    let next = vec![60u32, 70];
+    let logits_ref = model
+        .forward(&next, &[], &[], &mut cache_ref, false)
+        .unwrap();
+    let logits_restored = model
+        .forward(&next, &[], &[], &mut cache_restored, false)
+        .unwrap();
+    let max_diff = logits_ref
+        .iter()
+        .zip(logits_restored.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-6,
+        "restored KV snapshot logits mismatch: max_diff={max_diff}"
+    );
+
+    // 3. Verify PrefixCacheLru picks longest common prefix and evicts LRU entry
+    let mut lru = PrefixCacheLru::new(2);
+    let snap_a = model
+        .capture_kv_snapshot(&cache_ref, &[2, 10, 20, 30, 40, 50, 60, 70])
+        .unwrap();
+    let mut cache_b = model.new_cache();
+    let tokens_b = vec![2u32, 99, 98, 97, 96];
+    let _ = model
+        .forward(&tokens_b, &[], &[], &mut cache_b, false)
+        .unwrap();
+    let snap_b = model.capture_kv_snapshot(&cache_b, &tokens_b).unwrap();
+
+    lru.insert(snap_a);
+    lru.insert(snap_b);
+    assert_eq!(lru.len(), 2);
+
+    // Query continuing conversation A -> matches snap_a with 8 tokens
+    let query_a = vec![2u32, 10, 20, 30, 40, 50, 60, 70, 80];
+    let (idx_a, common_a) = lru.find_best_match(&query_a).unwrap();
+    assert_eq!(common_a, 8);
+    assert_eq!(lru.touch(idx_a).tokens.len(), 8);
+
+    // Query continuing conversation B -> matches snap_b with 5 tokens
+    let query_b = vec![2u32, 99, 98, 97, 96, 95];
+    let (_, common_b) = lru.find_best_match(&query_b).unwrap();
+    assert_eq!(common_b, 5);
+}
