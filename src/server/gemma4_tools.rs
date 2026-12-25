@@ -155,8 +155,11 @@ pub fn format_gemma4_chat_prompt(
     }
 
     let mut prompt = String::new();
-    if !system_text.is_empty() || !tool_decls.is_empty() {
+    if enable_thinking || !system_text.is_empty() || !tool_decls.is_empty() {
         prompt.push_str("<|turn>system\n");
+        if enable_thinking {
+            prompt.push_str("<|think|>\n");
+        }
         prompt.push_str(&system_text);
         prompt.push_str(&tool_decls);
         prompt.push_str("<turn|>\n");
@@ -818,7 +821,7 @@ mod tests {
         ];
 
         let prompt = format_gemma4_chat_prompt(&messages, &[tool], None, true);
-        assert!(prompt.contains("<|turn>system\nYou are a coding agent."));
+        assert!(prompt.contains("<|turn>system\n<|think|>\nYou are a coding agent."));
         assert!(prompt.contains("<|tool>declaration:read_file{description:<|\"|>Read a file from disk<|\"|>,parameters:{properties:{path:{description:<|\"|>Path to file<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"));
         assert!(prompt.contains("<|channel>thought\nLet me inspect Cargo.toml.<channel|>"));
         assert!(

@@ -319,6 +319,11 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
                 .and_then(|k| k.get("enable_thinking"))
         })
         .and_then(|v| v.as_bool())
+        .or_else(|| {
+            req.get("reasoning_effort")
+                .and_then(|v| v.as_str())
+                .map(|s| !matches!(s, "none" | "off" | "disabled"))
+        })
         .unwrap_or(true);
     let stop_sequences = parse_stop_sequences(&req);
     let tools: Vec<JsonValue> = req
