@@ -2,10 +2,11 @@
 
 use crate::backend::cpu::{gelu_pytorch_tanh, silu, softmax_inplace};
 use crate::backend::cuda::{
-    CUdeviceptr, CudaBackend, CudaBuffer, CudaSession, SCRATCH_ARGMAX_OUT, SCRATCH_ATTN_OUT,
-    SCRATCH_FF_OUT, SCRATCH_H, SCRATCH_K, SCRATCH_LOGITS, SCRATCH_MLP_ACT, SCRATCH_MLP_UP,
-    SCRATCH_MOE_H1, SCRATCH_MOE_META, SCRATCH_MOE_SCORES, SCRATCH_MOE_X2, SCRATCH_NORMED,
-    SCRATCH_PLE_ALL, SCRATCH_PLE_TOK, SCRATCH_Q, SCRATCH_TMP, SCRATCH_V, SCRATCH_VIS_BIDS,
+    CUdeviceptr, CudaBackend, CudaBuffer, CudaGraphExec, CudaSession, SCRATCH_ARGMAX_OUT,
+    SCRATCH_ARGMAX_TMP, SCRATCH_ATTN_OUT, SCRATCH_FF_OUT, SCRATCH_H, SCRATCH_K, SCRATCH_LOGITS,
+    SCRATCH_MLP_ACT, SCRATCH_MLP_UP, SCRATCH_MOE_H1, SCRATCH_MOE_META, SCRATCH_MOE_SCORES,
+    SCRATCH_MOE_X2, SCRATCH_NORMED, SCRATCH_PLE_ALL, SCRATCH_PLE_TOK, SCRATCH_Q, SCRATCH_STEP_POS,
+    SCRATCH_TMP, SCRATCH_V, SCRATCH_VIS_BIDS, SCRATCH_XQ8,
 };
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
@@ -97,6 +98,7 @@ impl LayerKvCache {
 pub struct KvCache {
     pub layers: Vec<Option<LayerKvCache>>,
     pub seq_len: usize,
+    pub(crate) cuda_graph: Option<CudaGraphExec>,
 }
 
 impl KvCache {
@@ -113,7 +115,11 @@ impl KvCache {
                 }
             })
             .collect();
-        Self { layers, seq_len: 0 }
+        Self {
+            layers,
+            seq_len: 0,
+            cuda_graph: None,
+        }
     }
 
     pub fn clear(&mut self) {
@@ -121,6 +127,7 @@ impl KvCache {
             c.clear();
         }
         self.seq_len = 0;
+        self.cuda_graph = None;
     }
 
     pub fn truncate(&mut self, new_seq_len: usize) {
@@ -129,8 +136,31 @@ impl KvCache {
                 c.truncate(new_seq_len);
             }
             self.seq_len = new_seq_len;
+            self.cuda_graph = None;
         }
     }
+}
+
+struct CudaCorePtrs {
+    h_ptr: CUdeviceptr,
+    normed_ptr: CUdeviceptr,
+    tmp_ptr: CUdeviceptr,
+    q_ptr: CUdeviceptr,
+    k_ptr: CUdeviceptr,
+    v_ptr: CUdeviceptr,
+    attn_out_ptr: CUdeviceptr,
+    mlp_act_ptr: CUdeviceptr,
+    mlp_up_ptr: CUdeviceptr,
+    ff_out_ptr: CUdeviceptr,
+    xq8_ptr: CUdeviceptr,
+    moe_h1_ptr: CUdeviceptr,
+    moe_x2_ptr: CUdeviceptr,
+    moe_scores_ptr: CUdeviceptr,
+    moe_ids_ptr: CUdeviceptr,
+    moe_wts_ptr: CUdeviceptr,
+    ple_all_ptr: Option<CUdeviceptr>,
+    ple_tok_ptr: Option<CUdeviceptr>,
+    vis_bids_ptr: Option<CUdeviceptr>,
 }
 
 struct TextAttention {
@@ -1061,23 +1091,21 @@ impl Gemma4TextModel {
         )
     }
 
-    /// Execute the entire text decoder stack (PLE, all layers, GPU KV cache, MoE, final RMSNorm)
-    /// completely inside a single CUDA session with zero host syncs or PCIe bounces.
-    /// Returns the device pointer (`SCRATCH_H`) holding `[seq_len, hidden]` post-final-norm states.
-    fn forward_cuda_core(
+    /// Pre-allocate all CUDA scratch slots and non-shared KV buffers before launching kernels
+    /// (required for zero-allocation CUDA Graph capture and replay).
+    /// Returns `(scratch_ptrs, any_kv_reallocated)`.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_cuda_core_ptrs(
         &self,
         sess: &mut CudaSession<'_>,
-        inputs_embeds: &[f32],
-        token_ple: Option<&[f32]>,
-        vision_block_ids: Option<&[i32]>,
         seq_len: usize,
+        past_len: usize,
+        has_token_ple: bool,
+        vis_bids_len: Option<usize>,
         cache: &mut KvCache,
-    ) -> Result<CUdeviceptr> {
+    ) -> Result<(CudaCorePtrs, bool)> {
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
-        let eps = cfg.rms_norm_eps;
-        let past_len = cache.seq_len;
-        let is_silu = cfg.hidden_activation == "silu";
         let num_layers = cfg.num_hidden_layers;
         let ple_dim = cfg.hidden_size_per_layer_input;
 
@@ -1107,15 +1135,13 @@ impl Gemma4TextModel {
             .map(|l| l.mlp.gate_proj.out_features.max(l.mlp.up_proj.out_features))
             .max()
             .unwrap_or(cfg.intermediate_size);
-        let max_act = max_inter
-            .max(if cfg.enable_moe_block {
-                cfg.top_k_experts * cfg.moe_intermediate_size
-            } else {
-                0
-            })
-            .max(ple_dim);
+        let moe_act_len = if cfg.enable_moe_block {
+            cfg.top_k_experts * cfg.moe_intermediate_size
+        } else {
+            0
+        };
+        let max_act = max_inter.max(moe_act_len).max(ple_dim);
 
-        // Pre-allocate/reuse all scratch slots once before entering the layer loop
         let h_ptr = sess.ensure_slot(SCRATCH_H, seq_len * hidden * 4)?;
         let normed_ptr = sess.ensure_slot(SCRATCH_NORMED, seq_len * hidden * 4)?;
         let tmp_ptr = sess.ensure_slot(SCRATCH_TMP, seq_len * hidden.max(max_inter) * 4)?;
@@ -1126,6 +1152,14 @@ impl Gemma4TextModel {
         let mlp_act_ptr = sess.ensure_slot(SCRATCH_MLP_ACT, seq_len * max_act * 4)?;
         let mlp_up_ptr = sess.ensure_slot(SCRATCH_MLP_UP, seq_len * max_inter.max(1) * 4)?;
         let ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * hidden * 4)?;
+
+        // Size Q8_0 activation scratch once for the largest quantized GEMV / MoE activation input
+        let max_q8_elems = hidden
+            .max(max_q_dim)
+            .max(max_inter)
+            .max(moe_act_len)
+            .max(ple_dim);
+        let xq8_ptr = sess.ensure_slot(SCRATCH_XQ8, seq_len * max_q8_elems.div_ceil(32) * 36)?;
 
         let (moe_h1_ptr, moe_x2_ptr, moe_scores_ptr, moe_ids_ptr, moe_wts_ptr) =
             if cfg.enable_moe_block {
@@ -1139,36 +1173,96 @@ impl Gemma4TextModel {
                 (0, 0, 0, 0, 0)
             };
 
-        let all_bidir_vec = if cfg.is_bidirectional_encoder {
-            Some(vec![0i32; seq_len])
-        } else {
-            None
-        };
-        let eff_vis_bids = if cfg.is_bidirectional_encoder {
-            all_bidir_vec.as_deref()
-        } else {
-            vision_block_ids
-        };
-        let vis_bids_ptr = if let Some(bids) = eff_vis_bids {
-            let p = sess.ensure_slot(SCRATCH_VIS_BIDS, bids.len() * 4)?;
-            sess.htod_i32(p, bids)?;
-            Some(p)
-        } else {
-            None
-        };
-
-        // Single HtoD upload of input embeddings
-        sess.htod_f32(h_ptr, inputs_embeds)?;
-
-        // Optional PLE projection completely on GPU
-        let ple_all_ptr = if let Some(ple_w) = &self.ple_weights {
+        let (ple_all_ptr, ple_tok_ptr) = if self.ple_weights.is_some() {
             let ple_len = seq_len * num_layers * ple_dim;
             let all_p = sess.ensure_slot(SCRATCH_PLE_ALL, ple_len * 4)?;
+            let tok_p = if has_token_ple {
+                Some(sess.ensure_slot(SCRATCH_PLE_TOK, ple_len * 4)?)
+            } else {
+                None
+            };
+            (Some(all_p), tok_p)
+        } else {
+            (None, None)
+        };
+
+        let vis_bids_ptr = if let Some(n) = vis_bids_len {
+            Some(sess.ensure_slot(SCRATCH_VIS_BIDS, n * 4)?)
+        } else {
+            None
+        };
+
+        // Pre-allocate all non-shared KV buffers (min 512 tokens to amortize growth & keep CUDA graphs valid)
+        let mut any_kv_realloc = false;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if layer.self_attn.kv_source_layer.is_none() {
+                let kv = cache.layers[layer_idx].as_mut().unwrap();
+                let kv_dim = layer.self_attn.num_kv_heads * layer.self_attn.head_dim;
+                let old_bytes = past_len * kv_dim * 4;
+                let need_bytes = (past_len + seq_len) * kv_dim * 4;
+                let min_bytes = 512 * kv_dim * 4;
+                let (_, rk) =
+                    sess.ensure_kv_buf(&mut kv.gpu_k, old_bytes, need_bytes, min_bytes)?;
+                let (_, rv) =
+                    sess.ensure_kv_buf(&mut kv.gpu_v, old_bytes, need_bytes, min_bytes)?;
+                any_kv_realloc |= rk || rv;
+            }
+        }
+
+        Ok((
+            CudaCorePtrs {
+                h_ptr,
+                normed_ptr,
+                tmp_ptr,
+                q_ptr,
+                k_ptr,
+                v_ptr,
+                attn_out_ptr,
+                mlp_act_ptr,
+                mlp_up_ptr,
+                ff_out_ptr,
+                xq8_ptr,
+                moe_h1_ptr,
+                moe_x2_ptr,
+                moe_scores_ptr,
+                moe_ids_ptr,
+                moe_wts_ptr,
+                ple_all_ptr,
+                ple_tok_ptr,
+                vis_bids_ptr,
+            },
+            any_kv_realloc,
+        ))
+    }
+
+    /// Launch only GPU kernels for the full text decoder stack (zero allocations, zero HtoD/DtoH,
+    /// zero host syncs) — safe for both direct execution and CUDA Graph capture.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cuda_core_launch(
+        &self,
+        sess: &mut CudaSession<'_>,
+        ptrs: &CudaCorePtrs,
+        seq_len: usize,
+        past_len: usize,
+        d_pos_ptr: Option<CUdeviceptr>,
+        cache: &KvCache,
+    ) -> Result<CUdeviceptr> {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let eps = cfg.rms_norm_eps;
+        let is_silu = cfg.hidden_activation == "silu";
+        let num_layers = cfg.num_hidden_layers;
+        let ple_dim = cfg.hidden_size_per_layer_input;
+        let total_kv = past_len + seq_len;
+
+        // Optional PLE projection completely on GPU
+        if let (Some(ple_w), Some(all_p)) = (&self.ple_weights, ptrs.ple_all_ptr) {
+            let ple_len = seq_len * num_layers * ple_dim;
             let proj_desc = ple_w
                 .per_layer_model_projection
                 .cuda_desc()
                 .ok_or_else(|| Error::Backend("missing CUDA PLE proj weight".into()))?;
-            sess.linear(h_ptr, proj_desc, all_p, seq_len)?;
+            sess.linear(ptrs.h_ptr, proj_desc, all_p, seq_len)?;
             sess.scale_inplace(all_p, (hidden as f32).powf(-0.5), ple_len)?;
             sess.rmsnorm(
                 all_p,
@@ -1178,15 +1272,10 @@ impl Gemma4TextModel {
                 ple_dim,
                 eps,
             )?;
-            if let Some(t_ple) = token_ple {
-                let tok_p = sess.ensure_slot(SCRATCH_PLE_TOK, ple_len * 4)?;
-                sess.htod_f32(tok_p, t_ple)?;
+            if let Some(tok_p) = ptrs.ple_tok_ptr {
                 sess.ple_combine(all_p, tok_p, all_p, ple_len, 2.0f32.powf(-0.5))?;
             }
-            Some(all_p)
-        } else {
-            None
-        };
+        }
 
         let sliding_freq_ptr = self
             .sliding_inv_freq
@@ -1197,13 +1286,12 @@ impl Gemma4TextModel {
             .cuda_ptr()
             .ok_or_else(|| Error::Backend("missing CUDA full_inv_freq".into()))?;
 
-        // All decoder layers run back-to-back in VRAM with zero host syncs
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             // 1. Pre-attention RMSNorm
             sess.rmsnorm(
-                h_ptr,
+                ptrs.h_ptr,
                 layer.input_layernorm.cuda_ptr(),
-                normed_ptr,
+                ptrs.normed_ptr,
                 seq_len,
                 hidden,
                 eps,
@@ -1224,46 +1312,102 @@ impl Gemma4TextModel {
                 .q_proj
                 .cuda_desc()
                 .ok_or_else(|| Error::Backend("missing CUDA q_proj".into()))?;
-            sess.linear(normed_ptr, q_desc, q_ptr, seq_len)?;
-            sess.rmsnorm(q_ptr, attn.q_norm.cuda_ptr(), q_ptr, seq_len * nh, hd, eps)?;
-            sess.rope_inplace(q_ptr, inv_freq_ptr, seq_len, past_len, nh, hd)?;
+
+            // Quantize pre-attention normed vector to Q8_0 once and share across Q, K, V dp4a GEMVs
+            let qx_opt = if seq_len == 1 && hidden.is_multiple_of(32) {
+                let q_dp4a = matches!(q_desc.quant, Some((2 | 8, _)));
+                let k_dp4a = attn
+                    .k_proj
+                    .as_ref()
+                    .and_then(|w| w.cuda_desc())
+                    .is_some_and(|d| matches!(d.quant, Some((2 | 8, _))));
+                let v_dp4a = attn
+                    .v_proj
+                    .as_ref()
+                    .and_then(|w| w.cuda_desc())
+                    .is_some_and(|d| matches!(d.quant, Some((2 | 8, _))));
+                if q_dp4a || k_dp4a || v_dp4a {
+                    sess.quantize_q8_0(ptrs.normed_ptr, ptrs.xq8_ptr, 1, hidden)?;
+                    Some(ptrs.xq8_ptr)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            sess.linear_prequant(ptrs.normed_ptr, qx_opt, q_desc, ptrs.q_ptr, seq_len)?;
+            // Fused Q RMSNorm + RoPE (in-place on q_ptr)
+            sess.rmsnorm_rope_kv(
+                ptrs.q_ptr,
+                attn.q_norm.cuda_ptr(),
+                Some(inv_freq_ptr),
+                ptrs.q_ptr,
+                seq_len,
+                past_len,
+                d_pos_ptr,
+                nh,
+                hd,
+                eps,
+                false,
+            )?;
 
             let kv_layer_idx = match attn.kv_source_layer {
                 Some(src) => src,
                 None => {
+                    let kv = cache.layers[layer_idx].as_ref().unwrap();
+                    let dst_k = kv
+                        .gpu_k
+                        .as_ref()
+                        .ok_or_else(|| Error::Backend("missing CUDA KV cache K buffer".into()))?
+                        .ptr();
+                    let dst_v = kv
+                        .gpu_v
+                        .as_ref()
+                        .ok_or_else(|| Error::Backend("missing CUDA KV cache V buffer".into()))?
+                        .ptr();
+
                     let k_desc = attn
                         .k_proj
                         .as_ref()
                         .and_then(|w| w.cuda_desc())
                         .ok_or_else(|| Error::Backend("missing CUDA k_proj".into()))?;
-                    sess.linear(normed_ptr, k_desc, k_ptr, seq_len)?;
+                    sess.linear_prequant(ptrs.normed_ptr, qx_opt, k_desc, ptrs.k_ptr, seq_len)?;
+
                     if attn.use_k_eq_v {
-                        // Compute V norm from raw K before K is normed & roped!
-                        sess.rmsnorm(k_ptr, None, v_ptr, seq_len * nkvh, hd, eps)?;
+                        // Fused V RMSNorm written directly to KV cache at position (reads raw k_ptr)
+                        sess.rmsnorm_rope_kv(
+                            ptrs.k_ptr, None, None, dst_v, seq_len, past_len, d_pos_ptr, nkvh, hd,
+                            eps, true,
+                        )?;
                     } else {
                         let v_desc = attn
                             .v_proj
                             .as_ref()
                             .and_then(|w| w.cuda_desc())
                             .ok_or_else(|| Error::Backend("missing CUDA v_proj".into()))?;
-                        sess.linear(normed_ptr, v_desc, v_ptr, seq_len)?;
-                        sess.rmsnorm(v_ptr, None, v_ptr, seq_len * nkvh, hd, eps)?;
+                        sess.linear_prequant(ptrs.normed_ptr, qx_opt, v_desc, ptrs.v_ptr, seq_len)?;
+                        sess.rmsnorm_rope_kv(
+                            ptrs.v_ptr, None, None, dst_v, seq_len, past_len, d_pos_ptr, nkvh, hd,
+                            eps, true,
+                        )?;
                     }
-                    let kn_ptr = attn.k_norm.as_ref().and_then(|n| n.cuda_ptr());
-                    sess.rmsnorm(k_ptr, kn_ptr, k_ptr, seq_len * nkvh, hd, eps)?;
-                    sess.rope_inplace(k_ptr, inv_freq_ptr, seq_len, past_len, nkvh, hd)?;
 
-                    // Append into GPU-resident KV cache
-                    let kv = cache.layers[layer_idx].as_mut().unwrap();
-                    let kv_dim = nkvh * hd;
-                    let old_bytes = past_len * kv_dim * 4;
-                    let add_bytes = seq_len * kv_dim * 4;
-                    let need_bytes = old_bytes + add_bytes;
-                    let dst_k = sess.ensure_kv_buf(&mut kv.gpu_k, old_bytes, need_bytes)?;
-                    let dst_v = sess.ensure_kv_buf(&mut kv.gpu_v, old_bytes, need_bytes)?;
-                    sess.dtod_bytes(dst_k + old_bytes as u64, k_ptr, add_bytes)?;
-                    sess.dtod_bytes(dst_v + old_bytes as u64, v_ptr, add_bytes)?;
-                    kv.seq_len = past_len + seq_len;
+                    // Fused K RMSNorm + RoPE written directly to KV cache at position (zero DtoD!)
+                    let kn_ptr = attn.k_norm.as_ref().and_then(|n| n.cuda_ptr());
+                    sess.rmsnorm_rope_kv(
+                        ptrs.k_ptr,
+                        kn_ptr,
+                        Some(inv_freq_ptr),
+                        dst_k,
+                        seq_len,
+                        past_len,
+                        d_pos_ptr,
+                        nkvh,
+                        hd,
+                        eps,
+                        true,
+                    )?;
                     layer_idx
                 }
             };
@@ -1291,23 +1435,28 @@ impl Gemma4TextModel {
                 None
             };
             let use_vis_bidir = if cfg.is_bidirectional_encoder {
-                vis_bids_ptr.is_some()
+                ptrs.vis_bids_ptr.is_some()
             } else {
                 attn.is_sliding
                     && cfg.use_bidirectional_attention.as_deref() == Some("vision")
                     && past_len == 0
-                    && vis_bids_ptr.is_some()
+                    && ptrs.vis_bids_ptr.is_some()
             };
 
-            sess.gqa_attention(
-                q_ptr,
+            sess.gqa_attention_pos(
+                ptrs.q_ptr,
                 src_k_ptr,
                 src_v_ptr,
-                if use_vis_bidir { vis_bids_ptr } else { None },
-                attn_out_ptr,
+                if use_vis_bidir {
+                    ptrs.vis_bids_ptr
+                } else {
+                    None
+                },
+                ptrs.attn_out_ptr,
                 seq_len,
                 past_len,
-                kv_src.seq_len,
+                total_kv,
+                d_pos_ptr,
                 nh,
                 nkvh,
                 hd,
@@ -1318,22 +1467,23 @@ impl Gemma4TextModel {
                 .o_proj
                 .cuda_desc()
                 .ok_or_else(|| Error::Backend("missing CUDA o_proj".into()))?;
-            sess.linear(attn_out_ptr, o_desc, tmp_ptr, seq_len)?;
-            sess.rmsnorm(
-                tmp_ptr,
+            sess.linear(ptrs.attn_out_ptr, o_desc, ptrs.tmp_ptr, seq_len)?;
+            // Fused post-attention RMSNorm + residual add
+            sess.rmsnorm_residual_add(
+                ptrs.tmp_ptr,
                 layer.post_attention_layernorm.cuda_ptr(),
-                tmp_ptr,
+                ptrs.h_ptr,
                 seq_len,
                 hidden,
                 eps,
+                1.0,
             )?;
-            sess.residual_add(h_ptr, h_ptr, tmp_ptr, seq_len * hidden)?;
 
             // 3. Dense MLP (+ Optional Parallel MoE)
             sess.rmsnorm(
-                h_ptr,
+                ptrs.h_ptr,
                 layer.pre_feedforward_layernorm.cuda_ptr(),
-                normed_ptr,
+                ptrs.normed_ptr,
                 seq_len,
                 hidden,
                 eps,
@@ -1354,41 +1504,48 @@ impl Gemma4TextModel {
                 .cuda_desc()
                 .ok_or_else(|| Error::Backend("missing CUDA mlp.down_proj".into()))?;
             if gd.quant == ud.quant {
-                sess.mlp_gate_up_geglu(normed_ptr, gd, ud, mlp_act_ptr, seq_len, is_silu)?;
+                sess.mlp_gate_up_geglu(
+                    ptrs.normed_ptr,
+                    gd,
+                    ud,
+                    ptrs.mlp_act_ptr,
+                    seq_len,
+                    is_silu,
+                )?;
             } else {
-                sess.linear(normed_ptr, gd, mlp_act_ptr, seq_len)?;
-                sess.linear(normed_ptr, ud, mlp_up_ptr, seq_len)?;
+                sess.linear(ptrs.normed_ptr, gd, ptrs.mlp_act_ptr, seq_len)?;
+                sess.linear(ptrs.normed_ptr, ud, ptrs.mlp_up_ptr, seq_len)?;
                 sess.geglu(
-                    mlp_act_ptr,
-                    mlp_up_ptr,
-                    mlp_act_ptr,
+                    ptrs.mlp_act_ptr,
+                    ptrs.mlp_up_ptr,
+                    ptrs.mlp_act_ptr,
                     seq_len * gd.out_features,
                     is_silu,
                 )?;
             }
-            sess.linear(mlp_act_ptr, dd, ff_out_ptr, seq_len)?;
+            sess.linear(ptrs.mlp_act_ptr, dd, ptrs.ff_out_ptr, seq_len)?;
 
-            if let Some(moe) = &layer.moe {
+            let ff_src_ptr = if let Some(moe) = &layer.moe {
                 // Branch 1: post-norm dense MLP
                 sess.rmsnorm(
-                    ff_out_ptr,
+                    ptrs.ff_out_ptr,
                     moe.post_ff_norm_1.cuda_ptr(),
-                    moe_h1_ptr,
+                    ptrs.moe_h1_ptr,
                     seq_len,
                     hidden,
                     eps,
                 )?;
 
                 // Branch 2: MoE router + top-K experts completely on GPU
-                sess.rmsnorm(h_ptr, None, normed_ptr, seq_len, hidden, eps)?;
+                sess.rmsnorm(ptrs.h_ptr, None, ptrs.normed_ptr, seq_len, hidden, eps)?;
                 let rs_ptr = moe
                     .router_scale
                     .cuda_ptr()
                     .ok_or_else(|| Error::Backend("missing CUDA router_scale".into()))?;
                 sess.moe_router_scale(
-                    normed_ptr,
+                    ptrs.normed_ptr,
                     rs_ptr,
-                    normed_ptr,
+                    ptrs.normed_ptr,
                     seq_len,
                     hidden,
                     (hidden as f32).powf(-0.5),
@@ -1397,25 +1554,25 @@ impl Gemma4TextModel {
                     .router_proj
                     .cuda_desc()
                     .ok_or_else(|| Error::Backend("missing CUDA router_proj".into()))?;
-                sess.linear(normed_ptr, rp_desc, moe_scores_ptr, seq_len)?;
+                sess.linear(ptrs.normed_ptr, rp_desc, ptrs.moe_scores_ptr, seq_len)?;
                 let pes_ptr = moe
                     .per_expert_scale
                     .cuda_ptr()
                     .ok_or_else(|| Error::Backend("missing CUDA per_expert_scale".into()))?;
                 sess.moe_topk_softmax(
-                    moe_scores_ptr,
+                    ptrs.moe_scores_ptr,
                     pes_ptr,
-                    moe_ids_ptr,
-                    moe_wts_ptr,
+                    ptrs.moe_ids_ptr,
+                    ptrs.moe_wts_ptr,
                     seq_len,
                     moe.num_experts,
                     moe.top_k,
                 )?;
 
                 sess.rmsnorm(
-                    h_ptr,
+                    ptrs.h_ptr,
                     moe.pre_ff_norm_2.cuda_ptr(),
-                    moe_x2_ptr,
+                    ptrs.moe_x2_ptr,
                     seq_len,
                     hidden,
                     eps,
@@ -1427,7 +1584,7 @@ impl Gemma4TextModel {
                     WeightMatrix::cuda_packed_moe_slices(&moe.down_exps)
                         .ok_or_else(|| Error::Backend("missing CUDA packed down_exps".into()))?;
                 sess.moe_experts_batched(
-                    moe_x2_ptr,
+                    ptrs.moe_x2_ptr,
                     gu_buf,
                     gu_qt,
                     gu_rb,
@@ -1436,39 +1593,49 @@ impl Gemma4TextModel {
                     dn_qt,
                     dn_rb,
                     dn_stride,
-                    moe_ids_ptr,
-                    moe_wts_ptr,
-                    mlp_act_ptr,
-                    tmp_ptr,
+                    ptrs.moe_ids_ptr,
+                    ptrs.moe_wts_ptr,
+                    ptrs.mlp_act_ptr,
+                    ptrs.tmp_ptr,
                     seq_len,
                     moe.top_k,
                     hidden,
                     moe.moe_inter,
                     is_silu,
                 )?;
-                sess.rmsnorm(
-                    tmp_ptr,
+                // Fused post_ff_norm_2 + add into moe_h1_ptr
+                sess.rmsnorm_residual_add(
+                    ptrs.tmp_ptr,
                     moe.post_ff_norm_2.cuda_ptr(),
-                    tmp_ptr,
+                    ptrs.moe_h1_ptr,
                     seq_len,
                     hidden,
                     eps,
+                    1.0,
                 )?;
-                sess.residual_add(ff_out_ptr, moe_h1_ptr, tmp_ptr, seq_len * hidden)?;
-            }
+                ptrs.moe_h1_ptr
+            } else {
+                ptrs.ff_out_ptr
+            };
 
-            sess.rmsnorm(
-                ff_out_ptr,
+            // Fused post-FFN RMSNorm + residual add (+ layer_scalar when no PLE block)
+            let ff_scale = if layer.ple.is_none() {
+                layer.layer_scalar
+            } else {
+                1.0
+            };
+            sess.rmsnorm_residual_add(
+                ff_src_ptr,
                 layer.post_feedforward_layernorm.cuda_ptr(),
-                tmp_ptr,
+                ptrs.h_ptr,
                 seq_len,
                 hidden,
                 eps,
+                ff_scale,
             )?;
-            sess.residual_add(h_ptr, h_ptr, tmp_ptr, seq_len * hidden)?;
 
-            // 4. Per-layer input residual (E2B / E4B)
-            if let (Some(ple_blk), Some(all_p)) = (&layer.ple, ple_all_ptr) {
+            // 4. Per-layer input residual (E2B / E4B) + fused layer_scalar
+            if let (Some(ple_blk), Some(all_p)) = (&layer.ple, ptrs.ple_all_ptr) {
                 let pg_desc = ple_blk
                     .gate
                     .cuda_desc()
@@ -1477,38 +1644,91 @@ impl Gemma4TextModel {
                     .proj
                     .cuda_desc()
                     .ok_or_else(|| Error::Backend("missing CUDA ple.proj".into()))?;
-                sess.linear(h_ptr, pg_desc, mlp_act_ptr, seq_len)?;
+                sess.linear(ptrs.h_ptr, pg_desc, ptrs.mlp_act_ptr, seq_len)?;
                 sess.ple_gate_act_mul(
-                    mlp_act_ptr,
+                    ptrs.mlp_act_ptr,
                     all_p,
-                    mlp_act_ptr,
+                    ptrs.mlp_act_ptr,
                     seq_len,
                     num_layers,
                     layer_idx,
                     ple_dim,
                     is_silu,
                 )?;
-                sess.linear(mlp_act_ptr, pp_desc, tmp_ptr, seq_len)?;
-                sess.rmsnorm(
-                    tmp_ptr,
+                sess.linear(ptrs.mlp_act_ptr, pp_desc, ptrs.tmp_ptr, seq_len)?;
+                sess.rmsnorm_residual_add(
+                    ptrs.tmp_ptr,
                     ple_blk.post_norm.cuda_ptr(),
-                    tmp_ptr,
+                    ptrs.h_ptr,
                     seq_len,
                     hidden,
                     eps,
+                    layer.layer_scalar,
                 )?;
-                sess.residual_add(h_ptr, h_ptr, tmp_ptr, seq_len * hidden)?;
-            }
-
-            // 5. Layer scalar
-            if layer.layer_scalar != 1.0 {
-                sess.scale_inplace(h_ptr, layer.layer_scalar, seq_len * hidden)?;
             }
         }
 
-        cache.seq_len += seq_len;
-        sess.rmsnorm(h_ptr, self.norm.cuda_ptr(), h_ptr, seq_len, hidden, eps)?;
-        Ok(h_ptr)
+        sess.rmsnorm(
+            ptrs.h_ptr,
+            self.norm.cuda_ptr(),
+            ptrs.h_ptr,
+            seq_len,
+            hidden,
+            eps,
+        )?;
+        Ok(ptrs.h_ptr)
+    }
+
+    /// Execute the entire text decoder stack (PLE, all layers, GPU KV cache, MoE, final RMSNorm)
+    /// completely inside a single CUDA session with zero host syncs or PCIe bounces.
+    /// Returns the device pointer (`SCRATCH_H`) holding `[seq_len, hidden]` post-final-norm states.
+    fn forward_cuda_core(
+        &self,
+        sess: &mut CudaSession<'_>,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+    ) -> Result<CUdeviceptr> {
+        let past_len = cache.seq_len;
+        let all_bidir_vec = if self.config.is_bidirectional_encoder {
+            Some(vec![0i32; seq_len])
+        } else {
+            None
+        };
+        let eff_vis_bids = if self.config.is_bidirectional_encoder {
+            all_bidir_vec.as_deref()
+        } else {
+            vision_block_ids
+        };
+
+        let (ptrs, any_kv_realloc) = self.prepare_cuda_core_ptrs(
+            sess,
+            seq_len,
+            past_len,
+            token_ple.is_some(),
+            eff_vis_bids.map(|b| b.len()),
+            cache,
+        )?;
+        if any_kv_realloc {
+            cache.cuda_graph = None;
+        }
+
+        sess.htod_f32(ptrs.h_ptr, inputs_embeds)?;
+        if let (Some(t_ple), Some(tok_p)) = (token_ple, ptrs.ple_tok_ptr) {
+            sess.htod_f32(tok_p, t_ple)?;
+        }
+        if let (Some(bids), Some(vp)) = (eff_vis_bids, ptrs.vis_bids_ptr) {
+            sess.htod_i32(vp, bids)?;
+        }
+
+        let out_ptr = self.forward_cuda_core_launch(sess, &ptrs, seq_len, past_len, None, cache)?;
+        for kv in cache.layers.iter_mut().flatten() {
+            kv.seq_len = past_len + seq_len;
+        }
+        cache.seq_len = past_len + seq_len;
+        Ok(out_ptr)
     }
 
     fn forward_cuda_hidden(
@@ -1580,6 +1800,8 @@ impl Gemma4TextModel {
 
     /// Full GPU-resident greedy forward pass: executes all layers, GPU KV cache, `lm_head`,
     /// `softcap`, and two-stage on-GPU `argmax` — copying only **4 bytes** (`u32`) back to host!
+    /// For steady-state `seq_len == 1` decoding, captures the entire decode step into a reusable
+    /// CUDA Graph (`cuGraphLaunch`) to eliminate CPU kernel-launch latency.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_cuda_greedy(
         &self,
@@ -1592,7 +1814,6 @@ impl Gemma4TextModel {
         softcap: Option<f32>,
         cu: &CudaBackend,
     ) -> Result<u32> {
-        let _ = SCRATCH_ARGMAX_OUT;
         let hidden = self.config.hidden_size;
         let vocab = lm_head.out_features;
         let lm_desc = lm_head
@@ -1600,6 +1821,75 @@ impl Gemma4TextModel {
             .ok_or_else(|| Error::Backend("missing CUDA lm_head".into()))?;
 
         let mut sess = cu.begin_session()?;
+
+        // Steady-state single-token decode: capture & replay the entire step as a CUDA Graph!
+        if seq_len == 1
+            && vision_block_ids.is_none()
+            && !self.config.is_bidirectional_encoder
+            && cu.supports_graphs()
+        {
+            let past_len = cache.seq_len;
+            let (ptrs, any_kv_realloc) = self.prepare_cuda_core_ptrs(
+                &mut sess,
+                1,
+                past_len,
+                token_ple.is_some(),
+                None,
+                cache,
+            )?;
+            let step_pos_ptr = sess.ensure_slot(SCRATCH_STEP_POS, 16)?;
+            let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, vocab * 4)?;
+            let argmax_blocks = vocab.div_ceil(1024).clamp(1, 256);
+            let argmax_tmp_ptr = sess.ensure_slot(SCRATCH_ARGMAX_TMP, argmax_blocks * 8)?;
+            let argmax_out_ptr = sess.ensure_slot(SCRATCH_ARGMAX_OUT, 16)?;
+
+            if any_kv_realloc {
+                cache.cuda_graph = None;
+            }
+
+            // Upload only this token's embedding, optional PLE, and 4-byte position scalar
+            sess.htod_f32(ptrs.h_ptr, inputs_embeds)?;
+            if let (Some(t_ple), Some(tok_p)) = (token_ple, ptrs.ple_tok_ptr) {
+                sess.htod_f32(tok_p, t_ple)?;
+            }
+            sess.htod_u32_scalar(step_pos_ptr, past_len as u32)?;
+
+            if cache.cuda_graph.is_none() {
+                sess.begin_capture()?;
+                let cap_res: Result<()> = (|| {
+                    let h_ptr = self.forward_cuda_core_launch(
+                        &mut sess,
+                        &ptrs,
+                        1,
+                        past_len,
+                        Some(step_pos_ptr),
+                        cache,
+                    )?;
+                    sess.linear(h_ptr, lm_desc, logits_ptr, 1)?;
+                    if let Some(cap) = softcap {
+                        sess.softcap_inplace(logits_ptr, vocab, cap)?;
+                    }
+                    sess.argmax_launch_only(logits_ptr, vocab, argmax_tmp_ptr, argmax_out_ptr)
+                })();
+                match cap_res {
+                    Ok(()) => {
+                        cache.cuda_graph = Some(sess.end_capture_and_instantiate()?);
+                    }
+                    Err(e) => {
+                        let _ = sess.end_capture_and_instantiate();
+                        return Err(e);
+                    }
+                }
+            }
+
+            sess.launch_graph(cache.cuda_graph.as_ref().unwrap())?;
+            for kv in cache.layers.iter_mut().flatten() {
+                kv.seq_len = past_len + 1;
+            }
+            cache.seq_len = past_len + 1;
+            return sess.dtoh_u32_scalar(argmax_out_ptr);
+        }
+
         let h_ptr = self.forward_cuda_core(
             &mut sess,
             inputs_embeds,

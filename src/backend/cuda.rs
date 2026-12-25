@@ -24,6 +24,8 @@ type CUcontext = *mut c_void;
 type CUmodule = *mut c_void;
 type CUfunction = *mut c_void;
 type CUstream = *mut c_void;
+type CUgraph = *mut c_void;
+type CUgraphExec = *mut c_void;
 pub(crate) type CUdeviceptr = u64;
 
 type nvrtcResult = c_int;
@@ -33,6 +35,7 @@ const CUDA_SUCCESS: CUresult = 0;
 const NVRTC_SUCCESS: nvrtcResult = 0;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -54,6 +57,13 @@ struct CudaFns {
     cuMemcpyHtoD_v2: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult,
     cuMemcpyDtoH_v2: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
     cuMemcpyDtoD_v2: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize) -> CUresult,
+    cuMemcpyHtoDAsync_v2:
+        unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
+    cuMemcpyDtoHAsync_v2:
+        unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
+    cuStreamCreate: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult,
+    cuStreamDestroy_v2: unsafe extern "C" fn(CUstream) -> CUresult,
+    cuStreamSynchronize: unsafe extern "C" fn(CUstream) -> CUresult,
     cuModuleLoadData: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
     cuModuleUnload: unsafe extern "C" fn(CUmodule) -> CUresult,
     cuModuleGetFunction: unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
@@ -71,6 +81,21 @@ struct CudaFns {
         *mut *mut c_void,
     ) -> CUresult,
     cuCtxSynchronize: unsafe extern "C" fn() -> CUresult,
+    // Optional CUDA 10+ Graph APIs (gracefully absent on older drivers)
+    cuStreamBeginCapture_v2: Option<unsafe extern "C" fn(CUstream, c_int) -> CUresult>,
+    cuStreamEndCapture: Option<unsafe extern "C" fn(CUstream, *mut CUgraph) -> CUresult>,
+    cuGraphInstantiate_v2: Option<
+        unsafe extern "C" fn(
+            *mut CUgraphExec,
+            CUgraph,
+            *mut *mut c_void,
+            *mut c_char,
+            usize,
+        ) -> CUresult,
+    >,
+    cuGraphLaunch: Option<unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult>,
+    cuGraphDestroy: Option<unsafe extern "C" fn(CUgraph) -> CUresult>,
+    cuGraphExecDestroy: Option<unsafe extern "C" fn(CUgraphExec) -> CUresult>,
 }
 
 struct NvrtcFns {
@@ -98,6 +123,16 @@ unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Result<T> {
         return Err(Error::Backend(format!("missing CUDA/NVRTC symbol {name}")));
     }
     Ok(std::mem::transmute_copy(&ptr))
+}
+
+unsafe fn try_load_sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
+    let cname = CString::new(name).unwrap();
+    let ptr = dlsym(lib, cname.as_ptr());
+    if ptr.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy(&ptr))
+    }
 }
 
 unsafe fn open_first(names: &[&str]) -> Option<*mut c_void> {
@@ -129,11 +164,22 @@ impl CudaFns {
             cuMemcpyHtoD_v2: load_sym(lib, "cuMemcpyHtoD_v2")?,
             cuMemcpyDtoH_v2: load_sym(lib, "cuMemcpyDtoH_v2")?,
             cuMemcpyDtoD_v2: load_sym(lib, "cuMemcpyDtoD_v2")?,
+            cuMemcpyHtoDAsync_v2: load_sym(lib, "cuMemcpyHtoDAsync_v2")?,
+            cuMemcpyDtoHAsync_v2: load_sym(lib, "cuMemcpyDtoHAsync_v2")?,
+            cuStreamCreate: load_sym(lib, "cuStreamCreate")?,
+            cuStreamDestroy_v2: load_sym(lib, "cuStreamDestroy_v2")?,
+            cuStreamSynchronize: load_sym(lib, "cuStreamSynchronize")?,
             cuModuleLoadData: load_sym(lib, "cuModuleLoadData")?,
             cuModuleUnload: load_sym(lib, "cuModuleUnload")?,
             cuModuleGetFunction: load_sym(lib, "cuModuleGetFunction")?,
             cuLaunchKernel: load_sym(lib, "cuLaunchKernel")?,
             cuCtxSynchronize: load_sym(lib, "cuCtxSynchronize")?,
+            cuStreamBeginCapture_v2: try_load_sym(lib, "cuStreamBeginCapture_v2"),
+            cuStreamEndCapture: try_load_sym(lib, "cuStreamEndCapture"),
+            cuGraphInstantiate_v2: try_load_sym(lib, "cuGraphInstantiate_v2"),
+            cuGraphLaunch: try_load_sym(lib, "cuGraphLaunch"),
+            cuGraphDestroy: try_load_sym(lib, "cuGraphDestroy"),
+            cuGraphExecDestroy: try_load_sym(lib, "cuGraphExecDestroy"),
         })
     }
 }
@@ -164,8 +210,10 @@ impl NvrtcFns {
 struct CudaContextHandle {
     ctx: CUcontext,
     module: CUmodule,
+    stream: CUstream,
     set_ctx_fn: unsafe extern "C" fn(CUcontext) -> CUresult,
     free_fn: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
+    destroy_stream_fn: unsafe extern "C" fn(CUstream) -> CUresult,
     unload_module_fn: unsafe extern "C" fn(CUmodule) -> CUresult,
     destroy_ctx_fn: unsafe extern "C" fn(CUcontext) -> CUresult,
 }
@@ -177,8 +225,36 @@ impl Drop for CudaContextHandle {
     fn drop(&mut self) {
         unsafe {
             let _ = (self.set_ctx_fn)(self.ctx);
+            if !self.stream.is_null() {
+                let _ = (self.destroy_stream_fn)(self.stream);
+            }
             let _ = (self.unload_module_fn)(self.module);
             let _ = (self.destroy_ctx_fn)(self.ctx);
+        }
+    }
+}
+
+/// Captured CUDA Graph executable for single-launch steady-state `m == 1` decoding.
+pub struct CudaGraphExec {
+    handle: Arc<CudaContextHandle>,
+    exec: CUgraphExec,
+    destroy_fn: unsafe extern "C" fn(CUgraphExec) -> CUresult,
+}
+
+unsafe impl Send for CudaGraphExec {}
+unsafe impl Sync for CudaGraphExec {}
+
+impl fmt::Debug for CudaGraphExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CudaGraphExec").finish()
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.handle.set_ctx_fn)(self.handle.ctx);
+            let _ = (self.destroy_fn)(self.exec);
         }
     }
 }
@@ -234,7 +310,7 @@ pub struct CudaWeightDesc<'a> {
     pub in_features: usize,
 }
 
-const NUM_SCRATCH_SLOTS: usize = 20;
+const NUM_SCRATCH_SLOTS: usize = 22;
 
 struct CudaScratch {
     slots: [Option<CudaBuffer>; NUM_SCRATCH_SLOTS],
@@ -269,6 +345,8 @@ pub(crate) const SCRATCH_VIS_BIDS: usize = 16;
 pub(crate) const SCRATCH_LOGITS: usize = 17;
 pub(crate) const SCRATCH_ARGMAX_TMP: usize = 18;
 pub(crate) const SCRATCH_ARGMAX_OUT: usize = 19;
+pub(crate) const SCRATCH_XQ8: usize = 20;
+pub(crate) const SCRATCH_STEP_POS: usize = 21;
 
 pub struct CudaBackend {
     fns: CudaFns,
@@ -278,12 +356,20 @@ pub struct CudaBackend {
     fn_matvec: CUfunction,
     fn_matvec_quant: CUfunction,
     fn_matvec_quant_2row: CUfunction,
+    fn_quantize_q8_0: CUfunction,
+    fn_matvec_q4_0_dp4a: CUfunction,
+    fn_matvec_q8_0_dp4a: CUfunction,
     fn_mlp_gate_up_geglu: CUfunction,
+    fn_mlp_gate_up_geglu_dp4a: CUfunction,
     fn_rmsnorm: CUfunction,
+    fn_rmsnorm_residual_add: CUfunction,
+    fn_rmsnorm_rope_kv: CUfunction,
     fn_geglu: CUfunction,
     fn_vision_attn: CUfunction,
     fn_moe_gate_up_geglu: CUfunction,
+    fn_moe_gate_up_geglu_dp4a: CUfunction,
     fn_moe_down_reduce: CUfunction,
+    fn_moe_down_reduce_dp4a: CUfunction,
     fn_rope_inplace: CUfunction,
     fn_gqa_attn: CUfunction,
     fn_residual_add: CUfunction,
@@ -310,6 +396,11 @@ pub(crate) struct CudaSession<'a> {
 }
 
 impl<'a> CudaSession<'a> {
+    #[inline]
+    fn stream(&self) -> CUstream {
+        self.cu.handle.stream
+    }
+
     pub(crate) fn ensure_slot(
         &mut self,
         slot_idx: usize,
@@ -319,18 +410,24 @@ impl<'a> CudaSession<'a> {
             .ensure_scratch(&mut self.scratch.slots[slot_idx], need_bytes)
     }
 
+    pub(crate) fn slot_ptr(&self, slot_idx: usize) -> Option<CUdeviceptr> {
+        self.scratch.slots[slot_idx].as_ref().map(|b| b.ptr)
+    }
+
+    /// Ensures a GPU KV buffer can hold `need_bytes`. Returns `(device_ptr, reallocated)`.
     pub(crate) fn ensure_kv_buf(
         &self,
         slot: &mut Option<CudaBuffer>,
         old_bytes: usize,
         need_bytes: usize,
-    ) -> Result<CUdeviceptr> {
+        min_bytes: usize,
+    ) -> Result<(CUdeviceptr, bool)> {
         let realloc = match slot {
             Some(b) => b.capacity_bytes < need_bytes,
             None => true,
         };
         if realloc {
-            let cap = need_bytes.max(4096).next_power_of_two();
+            let cap = need_bytes.max(min_bytes).max(4096).next_power_of_two();
             unsafe {
                 let mut dptr: CUdeviceptr = 0;
                 check_cu(
@@ -339,6 +436,10 @@ impl<'a> CudaSession<'a> {
                 )?;
                 if let Some(old_buf) = slot.as_ref() {
                     if old_bytes > 0 {
+                        check_cu(
+                            (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                            "cuStreamSynchronize(kv_grow)",
+                        )?;
                         check_cu(
                             (self.cu.fns.cuMemcpyDtoD_v2)(dptr, old_buf.ptr, old_bytes),
                             "cuMemcpyDtoD_v2(kv_grow)",
@@ -352,7 +453,7 @@ impl<'a> CudaSession<'a> {
                 });
             }
         }
-        Ok(slot.as_ref().unwrap().ptr)
+        Ok((slot.as_ref().unwrap().ptr, realloc))
     }
 
     pub(crate) fn htod_f32(&self, dst: CUdeviceptr, src: &[f32]) -> Result<()> {
@@ -361,8 +462,13 @@ impl<'a> CudaSession<'a> {
         }
         unsafe {
             check_cu(
-                (self.cu.fns.cuMemcpyHtoD_v2)(dst, src.as_ptr() as *const c_void, src.len() * 4),
-                "cuMemcpyHtoD_v2(f32)",
+                (self.cu.fns.cuMemcpyHtoDAsync_v2)(
+                    dst,
+                    src.as_ptr() as *const c_void,
+                    src.len() * 4,
+                    self.stream(),
+                ),
+                "cuMemcpyHtoDAsync_v2(f32)",
             )
         }
     }
@@ -373,8 +479,27 @@ impl<'a> CudaSession<'a> {
         }
         unsafe {
             check_cu(
-                (self.cu.fns.cuMemcpyHtoD_v2)(dst, src.as_ptr() as *const c_void, src.len() * 4),
-                "cuMemcpyHtoD_v2(i32)",
+                (self.cu.fns.cuMemcpyHtoDAsync_v2)(
+                    dst,
+                    src.as_ptr() as *const c_void,
+                    src.len() * 4,
+                    self.stream(),
+                ),
+                "cuMemcpyHtoDAsync_v2(i32)",
+            )
+        }
+    }
+
+    pub(crate) fn htod_u32_scalar(&self, dst: CUdeviceptr, val: u32) -> Result<()> {
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuMemcpyHtoDAsync_v2)(
+                    dst,
+                    &val as *const u32 as *const c_void,
+                    4,
+                    self.stream(),
+                ),
+                "cuMemcpyHtoDAsync_v2(u32)",
             )
         }
     }
@@ -390,6 +515,10 @@ impl<'a> CudaSession<'a> {
         }
         unsafe {
             check_cu(
+                (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                "cuStreamSynchronize(dtod)",
+            )?;
+            check_cu(
                 (self.cu.fns.cuMemcpyDtoD_v2)(dst, src, bytes),
                 "cuMemcpyDtoD_v2",
             )
@@ -401,8 +530,17 @@ impl<'a> CudaSession<'a> {
         if len > 0 {
             unsafe {
                 check_cu(
-                    (self.cu.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, src, len * 4),
-                    "cuMemcpyDtoH_v2(f32)",
+                    (self.cu.fns.cuMemcpyDtoHAsync_v2)(
+                        out.as_mut_ptr() as *mut c_void,
+                        src,
+                        len * 4,
+                        self.stream(),
+                    ),
+                    "cuMemcpyDtoHAsync_v2(f32)",
+                )?;
+                check_cu(
+                    (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                    "cuStreamSynchronize(dtoh_f32)",
                 )?;
             }
         }
@@ -413,27 +551,143 @@ impl<'a> CudaSession<'a> {
         let mut val = 0u32;
         unsafe {
             check_cu(
-                (self.cu.fns.cuMemcpyDtoH_v2)(&mut val as *mut u32 as *mut c_void, src, 4),
-                "cuMemcpyDtoH_v2(u32)",
+                (self.cu.fns.cuMemcpyDtoHAsync_v2)(
+                    &mut val as *mut u32 as *mut c_void,
+                    src,
+                    4,
+                    self.stream(),
+                ),
+                "cuMemcpyDtoHAsync_v2(u32)",
+            )?;
+            check_cu(
+                (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                "cuStreamSynchronize(dtoh_u32)",
             )?;
         }
         Ok(val)
     }
 
-    pub(crate) fn linear(
+    /// Quantize `[m, k]` f32 activations into `Q8_0` blocks (36 bytes per 32 floats) on GPU.
+    pub(crate) fn quantize_q8_0(
         &self,
+        x_ptr: CUdeviceptr,
+        qx_ptr: CUdeviceptr,
+        m: usize,
+        k: usize,
+    ) -> Result<()> {
+        let mut xa = x_ptr;
+        let mut qa = qx_ptr;
+        let mut m_u = m as u32;
+        let mut k_u = k as u32;
+        let nb = (k / 32) as u32;
+        let mut params: [*mut c_void; 4] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut qa as *mut _ as *mut c_void,
+            &mut m_u as *mut _ as *mut c_void,
+            &mut k_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_quantize_q8_0,
+                    nb.div_ceil(4),
+                    m_u,
+                    1,
+                    32,
+                    4,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(quantize_q8_0_f32)",
+            )
+        }
+    }
+
+    /// Linear projection reusing an already-quantized `Q8_0` activation buffer (`qx_ptr`) when
+    /// `m == 1` and `w` is `Q4_0` or `Q8_0` with `k % 32 == 0` (hardware `__dp4a` 4-row-per-warp).
+    pub(crate) fn linear_prequant(
+        &self,
+        x_ptr: CUdeviceptr,
+        qx_ptr: Option<CUdeviceptr>,
+        w: CudaWeightDesc<'_>,
+        y_ptr: CUdeviceptr,
+        m: usize,
+    ) -> Result<()> {
+        if m == 1 && w.in_features.is_multiple_of(32) {
+            if let (Some(qxp), Some((qtype_id, row_bytes))) = (qx_ptr, w.quant) {
+                if qtype_id == 2 || qtype_id == 8 {
+                    let mut qa = qxp;
+                    let mut wa = w.buf.ptr + w.byte_offset as u64;
+                    let mut ya = y_ptr;
+                    let mut n_u = w.out_features as u32;
+                    let mut k_u = w.in_features as u32;
+                    let mut rb_u = row_bytes as u32;
+                    let mut params: [*mut c_void; 6] = [
+                        &mut qa as *mut _ as *mut c_void,
+                        &mut wa as *mut _ as *mut c_void,
+                        &mut ya as *mut _ as *mut c_void,
+                        &mut n_u as *mut _ as *mut c_void,
+                        &mut k_u as *mut _ as *mut c_void,
+                        &mut rb_u as *mut _ as *mut c_void,
+                    ];
+                    let func = if qtype_id == 2 {
+                        self.cu.fn_matvec_q4_0_dp4a
+                    } else {
+                        self.cu.fn_matvec_q8_0_dp4a
+                    };
+                    unsafe {
+                        return check_cu(
+                            (self.cu.fns.cuLaunchKernel)(
+                                func,
+                                n_u.div_ceil(16),
+                                1,
+                                1,
+                                32,
+                                4,
+                                1,
+                                0,
+                                self.stream(),
+                                params.as_mut_ptr(),
+                                ptr::null_mut(),
+                            ),
+                            "cuLaunchKernel(matvec_dp4a_4row)",
+                        );
+                    }
+                }
+            }
+        }
+        unsafe { self.cu.launch_linear_dev(x_ptr, w, y_ptr, m) }
+    }
+
+    pub(crate) fn linear(
+        &mut self,
         x_ptr: CUdeviceptr,
         w: CudaWeightDesc<'_>,
         y_ptr: CUdeviceptr,
         m: usize,
     ) -> Result<()> {
+        if m == 1 && w.in_features.is_multiple_of(32) {
+            if let Some((qtype_id, _)) = w.quant {
+                if qtype_id == 2 || qtype_id == 8 {
+                    let qbytes = (w.in_features / 32) * 36;
+                    let qx_ptr = self.ensure_slot(SCRATCH_XQ8, qbytes)?;
+                    self.quantize_q8_0(x_ptr, qx_ptr, 1, w.in_features)?;
+                    return self.linear_prequant(x_ptr, Some(qx_ptr), w, y_ptr, 1);
+                }
+            }
+        }
         unsafe { self.cu.launch_linear_dev(x_ptr, w, y_ptr, m) }
     }
 
-    /// Fused `act(gate(x)) * up(x)` in a single kernel launch (reads `x` once).
-    pub(crate) fn mlp_gate_up_geglu(
+    /// Fused `act(gate(x)) * up(x)` in a single kernel launch (reads `x` once; uses `__dp4a` for Q4_0/Q8_0).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mlp_gate_up_geglu_prequant(
         &self,
         x_ptr: CUdeviceptr,
+        qx_ptr: Option<CUdeviceptr>,
         gate_w: CudaWeightDesc<'_>,
         up_w: CudaWeightDesc<'_>,
         out_ptr: CUdeviceptr,
@@ -444,6 +698,50 @@ impl<'a> CudaSession<'a> {
         debug_assert_eq!(gate_w.in_features, up_w.in_features);
         if gate_w.quant == up_w.quant {
             let (qtype_id, row_bytes) = gate_w.quant.unwrap_or((0u32, gate_w.in_features * 4));
+            if let Some(qxp) = qx_ptr {
+                if (qtype_id == 2 || qtype_id == 8) && gate_w.in_features.is_multiple_of(32) {
+                    let mut qa = qxp;
+                    let mut wg_arg = gate_w.buf.ptr + gate_w.byte_offset as u64;
+                    let mut wu_arg = up_w.buf.ptr + up_w.byte_offset as u64;
+                    let mut o_arg = out_ptr;
+                    let mut m_u = m as u32;
+                    let mut n_u = gate_w.out_features as u32;
+                    let mut k_u = gate_w.in_features as u32;
+                    let mut qt_u = qtype_id;
+                    let mut rb_u = row_bytes as u32;
+                    let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+                    let mut params: [*mut c_void; 10] = [
+                        &mut qa as *mut _ as *mut c_void,
+                        &mut wg_arg as *mut _ as *mut c_void,
+                        &mut wu_arg as *mut _ as *mut c_void,
+                        &mut o_arg as *mut _ as *mut c_void,
+                        &mut m_u as *mut _ as *mut c_void,
+                        &mut n_u as *mut _ as *mut c_void,
+                        &mut k_u as *mut _ as *mut c_void,
+                        &mut qt_u as *mut _ as *mut c_void,
+                        &mut rb_u as *mut _ as *mut c_void,
+                        &mut mode_u as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        return check_cu(
+                            (self.cu.fns.cuLaunchKernel)(
+                                self.cu.fn_mlp_gate_up_geglu_dp4a,
+                                n_u.div_ceil(4),
+                                m_u,
+                                1,
+                                32,
+                                4,
+                                1,
+                                0,
+                                self.stream(),
+                                params.as_mut_ptr(),
+                                ptr::null_mut(),
+                            ),
+                            "cuLaunchKernel(mlp_gate_up_geglu_dp4a)",
+                        );
+                    }
+                }
+            }
             let mut x_arg = x_ptr;
             let mut wg_arg = gate_w.buf.ptr + gate_w.byte_offset as u64;
             let mut wu_arg = up_w.buf.ptr + up_w.byte_offset as u64;
@@ -477,7 +775,7 @@ impl<'a> CudaSession<'a> {
                         4,
                         1,
                         0,
-                        ptr::null_mut(),
+                        self.stream(),
                         params.as_mut_ptr(),
                         ptr::null_mut(),
                     ),
@@ -488,6 +786,201 @@ impl<'a> CudaSession<'a> {
         Err(Error::Backend(
             "mlp_gate_up_geglu requires matching gate/up quant types".into(),
         ))
+    }
+
+    pub(crate) fn mlp_gate_up_geglu(
+        &mut self,
+        x_ptr: CUdeviceptr,
+        gate_w: CudaWeightDesc<'_>,
+        up_w: CudaWeightDesc<'_>,
+        out_ptr: CUdeviceptr,
+        m: usize,
+        is_silu: bool,
+    ) -> Result<()> {
+        let qx_ptr = if let Some((qt, _)) = gate_w.quant {
+            if (qt == 2 || qt == 8) && gate_w.in_features.is_multiple_of(32) {
+                let qbytes = m * (gate_w.in_features / 32) * 36;
+                let p = self.ensure_slot(SCRATCH_XQ8, qbytes)?;
+                self.quantize_q8_0(x_ptr, p, m, gate_w.in_features)?;
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.mlp_gate_up_geglu_prequant(x_ptr, qx_ptr, gate_w, up_w, out_ptr, m, is_silu)
+    }
+
+    /// Fused `H[i] = (H[i] + rmsnorm(X, W)[i]) * out_scale` in a single launch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rmsnorm_residual_add(
+        &self,
+        x_ptr: CUdeviceptr,
+        w_ptr: Option<CUdeviceptr>,
+        h_ptr: CUdeviceptr,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        out_scale: f32,
+    ) -> Result<()> {
+        let mut xa = x_ptr;
+        let mut wa = w_ptr.unwrap_or(0);
+        let mut ha = h_ptr;
+        let mut r_u = rows as u32;
+        let mut d_u = dim as u32;
+        let mut eps_f = eps;
+        let mut ws_u = if w_ptr.is_some() { 1u32 } else { 0u32 };
+        let mut sc_f = out_scale;
+        let mut params: [*mut c_void; 8] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut wa as *mut _ as *mut c_void,
+            &mut ha as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+            &mut eps_f as *mut _ as *mut c_void,
+            &mut ws_u as *mut _ as *mut c_void,
+            &mut sc_f as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_rmsnorm_residual_add,
+                    r_u,
+                    1,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(rmsnorm_residual_add_f32)",
+            )
+        }
+    }
+
+    /// Fused per-head `RMSNorm + optional RoPE + optional KV-cache append at position`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rmsnorm_rope_kv(
+        &self,
+        x_ptr: CUdeviceptr,
+        w_ptr: Option<CUdeviceptr>,
+        inv_freq_ptr: Option<CUdeviceptr>,
+        out_ptr: CUdeviceptr,
+        seq_len: usize,
+        past_len: usize,
+        d_pos_ptr: Option<CUdeviceptr>,
+        num_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        write_at_pos: bool,
+    ) -> Result<()> {
+        let mut xa = x_ptr;
+        let mut wa = w_ptr.unwrap_or(0);
+        let mut fa = inv_freq_ptr.unwrap_or(0);
+        let mut oa = out_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut pl_u = past_len as u32;
+        let mut dpos_a = d_pos_ptr.unwrap_or(0);
+        let mut nh_u = num_heads as u32;
+        let mut hd_u = head_dim as u32;
+        let mut eps_f = eps;
+        let mut ws_u = if w_ptr.is_some() { 1u32 } else { 0u32 };
+        let mut wap_u = if write_at_pos { 1u32 } else { 0u32 };
+        let mut params: [*mut c_void; 12] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut wa as *mut _ as *mut c_void,
+            &mut fa as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut pl_u as *mut _ as *mut c_void,
+            &mut dpos_a as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut hd_u as *mut _ as *mut c_void,
+            &mut eps_f as *mut _ as *mut c_void,
+            &mut ws_u as *mut _ as *mut c_void,
+            &mut wap_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_rmsnorm_rope_kv,
+                    (seq_len * num_heads) as u32,
+                    1,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(rmsnorm_rope_kv_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn begin_capture(&self) -> Result<()> {
+        let f = self
+            .cu
+            .fns
+            .cuStreamBeginCapture_v2
+            .ok_or_else(|| Error::Backend("CUDA graphs unavailable".into()))?;
+        unsafe {
+            check_cu(
+                f(self.stream(), CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+                "cuStreamBeginCapture_v2",
+            )
+        }
+    }
+
+    pub(crate) fn end_capture_and_instantiate(&self) -> Result<CudaGraphExec> {
+        let f_end = self
+            .cu
+            .fns
+            .cuStreamEndCapture
+            .ok_or_else(|| Error::Backend("CUDA graphs unavailable".into()))?;
+        let f_inst = self
+            .cu
+            .fns
+            .cuGraphInstantiate_v2
+            .ok_or_else(|| Error::Backend("CUDA graphs unavailable".into()))?;
+        let f_gdestroy = self
+            .cu
+            .fns
+            .cuGraphDestroy
+            .ok_or_else(|| Error::Backend("CUDA graphs unavailable".into()))?;
+        let f_edestroy = self
+            .cu
+            .fns
+            .cuGraphExecDestroy
+            .ok_or_else(|| Error::Backend("CUDA graphs unavailable".into()))?;
+        unsafe {
+            let mut graph: CUgraph = ptr::null_mut();
+            check_cu(f_end(self.stream(), &mut graph), "cuStreamEndCapture")?;
+            let mut exec: CUgraphExec = ptr::null_mut();
+            let res = f_inst(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0);
+            let _ = f_gdestroy(graph);
+            check_cu(res, "cuGraphInstantiate_v2")?;
+            Ok(CudaGraphExec {
+                handle: Arc::clone(&self.cu.handle),
+                exec,
+                destroy_fn: f_edestroy,
+            })
+        }
+    }
+
+    pub(crate) fn launch_graph(&self, graph: &CudaGraphExec) -> Result<()> {
+        let f = self
+            .cu
+            .fns
+            .cuGraphLaunch
+            .ok_or_else(|| Error::Backend("CUDA graphs unavailable".into()))?;
+        unsafe { check_cu(f(graph.exec, self.stream()), "cuGraphLaunch") }
     }
 
     pub(crate) fn geglu(
@@ -521,7 +1014,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -567,7 +1060,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -612,7 +1105,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -637,6 +1130,40 @@ impl<'a> CudaSession<'a> {
         head_dim: usize,
         sliding_window: Option<usize>,
     ) -> Result<()> {
+        self.gqa_attention_pos(
+            q_ptr,
+            k_cache_ptr,
+            v_cache_ptr,
+            vis_bids_ptr,
+            o_ptr,
+            seq_len,
+            past_len,
+            total_kv,
+            None,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            sliding_window,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gqa_attention_pos(
+        &self,
+        q_ptr: CUdeviceptr,
+        k_cache_ptr: CUdeviceptr,
+        v_cache_ptr: CUdeviceptr,
+        vis_bids_ptr: Option<CUdeviceptr>,
+        o_ptr: CUdeviceptr,
+        seq_len: usize,
+        past_len: usize,
+        total_kv: usize,
+        d_pos_ptr: Option<CUdeviceptr>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        sliding_window: Option<usize>,
+    ) -> Result<()> {
         if head_dim > 512 {
             return Err(Error::Backend(format!(
                 "gqa_attn_f32 requires head_dim <= 512, got {head_dim}"
@@ -650,12 +1177,13 @@ impl<'a> CudaSession<'a> {
         let mut sl_u = seq_len as u32;
         let mut pl_u = past_len as u32;
         let mut tkv_u = total_kv as u32;
+        let mut dpos_a = d_pos_ptr.unwrap_or(0);
         let mut nh_u = num_heads as u32;
         let mut nkvh_u = num_kv_heads as u32;
         let mut hd_u = head_dim as u32;
         let mut sw_u = sliding_window.unwrap_or(0) as u32;
         let mut hvb_u = if vis_bids_ptr.is_some() { 1u32 } else { 0u32 };
-        let mut params: [*mut c_void; 13] = [
+        let mut params: [*mut c_void; 14] = [
             &mut qa as *mut _ as *mut c_void,
             &mut ka as *mut _ as *mut c_void,
             &mut va as *mut _ as *mut c_void,
@@ -664,6 +1192,7 @@ impl<'a> CudaSession<'a> {
             &mut sl_u as *mut _ as *mut c_void,
             &mut pl_u as *mut _ as *mut c_void,
             &mut tkv_u as *mut _ as *mut c_void,
+            &mut dpos_a as *mut _ as *mut c_void,
             &mut nh_u as *mut _ as *mut c_void,
             &mut nkvh_u as *mut _ as *mut c_void,
             &mut hd_u as *mut _ as *mut c_void,
@@ -681,7 +1210,7 @@ impl<'a> CudaSession<'a> {
                     4,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -718,7 +1247,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -747,7 +1276,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -787,7 +1316,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -838,7 +1367,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -882,7 +1411,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -934,7 +1463,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -945,7 +1474,7 @@ impl<'a> CudaSession<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn moe_experts_batched(
-        &self,
+        &mut self,
         x_ptr: CUdeviceptr,
         gu_buf: &CudaBuffer,
         gu_qtype: u32,
@@ -965,7 +1494,15 @@ impl<'a> CudaSession<'a> {
         moe_inter: usize,
         is_silu: bool,
     ) -> Result<()> {
-        let mut x_arg = x_ptr;
+        let use_gu_dp4a = (gu_qtype == 2 || gu_qtype == 8) && hidden.is_multiple_of(32);
+        let mut x_arg = if use_gu_dp4a {
+            let qbytes = seq_len * (hidden / 32) * 36;
+            let qx = self.ensure_slot(SCRATCH_XQ8, qbytes)?;
+            self.quantize_q8_0(x_ptr, qx, seq_len, hidden)?;
+            qx
+        } else {
+            x_ptr
+        };
         let mut wgu_arg = gu_buf.ptr;
         let mut ids_arg = ids_ptr;
         let mut act_arg = act_ptr;
@@ -992,10 +1529,15 @@ impl<'a> CudaSession<'a> {
             &mut gstride_u as *mut _ as *mut c_void,
             &mut mode_u as *mut _ as *mut c_void,
         ];
+        let gu_fn = if use_gu_dp4a {
+            self.cu.fn_moe_gate_up_geglu_dp4a
+        } else {
+            self.cu.fn_moe_gate_up_geglu
+        };
         unsafe {
             check_cu(
                 (self.cu.fns.cuLaunchKernel)(
-                    self.cu.fn_moe_gate_up_geglu,
+                    gu_fn,
                     mi_u.div_ceil(4),
                     tk_u,
                     sl_u,
@@ -1003,37 +1545,53 @@ impl<'a> CudaSession<'a> {
                     4,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     p1.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
-                "cuLaunchKernel(moe_gate_up_geglu_quant)",
+                "cuLaunchKernel(moe_gate_up_geglu)",
             )?;
+        }
 
-            let mut wdn_arg = dn_buf.ptr;
-            let mut wts_arg = wts_ptr;
-            let mut out_arg = out_ptr;
-            let mut dqt_u = dn_qtype;
-            let mut drb_u = dn_row_bytes as u32;
-            let mut dstride_u = dn_expert_stride as u64;
+        let use_dn_dp4a = (dn_qtype == 2 || dn_qtype == 8) && moe_inter.is_multiple_of(32);
+        let mut act_in_arg = if use_dn_dp4a {
+            let qbytes = seq_len * top_k * (moe_inter / 32) * 36;
+            let qact = self.ensure_slot(SCRATCH_XQ8, qbytes)?;
+            self.quantize_q8_0(act_ptr, qact, seq_len * top_k, moe_inter)?;
+            qact
+        } else {
+            act_ptr
+        };
+        let mut wdn_arg = dn_buf.ptr;
+        let mut wts_arg = wts_ptr;
+        let mut out_arg = out_ptr;
+        let mut dqt_u = dn_qtype;
+        let mut drb_u = dn_row_bytes as u32;
+        let mut dstride_u = dn_expert_stride as u64;
 
-            let mut p2: [*mut c_void; 12] = [
-                &mut act_arg as *mut _ as *mut c_void,
-                &mut wdn_arg as *mut _ as *mut c_void,
-                &mut ids_arg as *mut _ as *mut c_void,
-                &mut wts_arg as *mut _ as *mut c_void,
-                &mut out_arg as *mut _ as *mut c_void,
-                &mut sl_u as *mut _ as *mut c_void,
-                &mut tk_u as *mut _ as *mut c_void,
-                &mut hid_u as *mut _ as *mut c_void,
-                &mut mi_u as *mut _ as *mut c_void,
-                &mut dqt_u as *mut _ as *mut c_void,
-                &mut drb_u as *mut _ as *mut c_void,
-                &mut dstride_u as *mut _ as *mut c_void,
-            ];
+        let mut p2: [*mut c_void; 12] = [
+            &mut act_in_arg as *mut _ as *mut c_void,
+            &mut wdn_arg as *mut _ as *mut c_void,
+            &mut ids_arg as *mut _ as *mut c_void,
+            &mut wts_arg as *mut _ as *mut c_void,
+            &mut out_arg as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut tk_u as *mut _ as *mut c_void,
+            &mut hid_u as *mut _ as *mut c_void,
+            &mut mi_u as *mut _ as *mut c_void,
+            &mut dqt_u as *mut _ as *mut c_void,
+            &mut drb_u as *mut _ as *mut c_void,
+            &mut dstride_u as *mut _ as *mut c_void,
+        ];
+        let dn_fn = if use_dn_dp4a {
+            self.cu.fn_moe_down_reduce_dp4a
+        } else {
+            self.cu.fn_moe_down_reduce
+        };
+        unsafe {
             check_cu(
                 (self.cu.fns.cuLaunchKernel)(
-                    self.cu.fn_moe_down_reduce,
+                    dn_fn,
                     hid_u.div_ceil(4),
                     sl_u,
                     1,
@@ -1041,11 +1599,11 @@ impl<'a> CudaSession<'a> {
                     4,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     p2.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
-                "cuLaunchKernel(moe_down_reduce_quant)",
+                "cuLaunchKernel(moe_down_reduce)",
             )
         }
     }
@@ -1075,7 +1633,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -1085,12 +1643,23 @@ impl<'a> CudaSession<'a> {
     }
 
     pub(crate) fn argmax_u32(&mut self, logits_ptr: CUdeviceptr, len: usize) -> Result<u32> {
-        let n_blocks = 128u32.min((len as u32).div_ceil(256)).max(1);
-        let tmp_ptr = self.ensure_slot(SCRATCH_ARGMAX_TMP, (n_blocks as usize) * 8)?;
+        let n_blocks = len.div_ceil(1024).clamp(1, 256);
+        let tmp_ptr = self.ensure_slot(SCRATCH_ARGMAX_TMP, n_blocks * 8)?;
         let out_ptr = self.ensure_slot(SCRATCH_ARGMAX_OUT, 16)?;
+        self.argmax_launch_only(logits_ptr, len, tmp_ptr, out_ptr)?;
+        self.dtoh_u32_scalar(out_ptr)
+    }
+
+    pub(crate) fn argmax_launch_only(
+        &self,
+        logits_ptr: CUdeviceptr,
+        len: usize,
+        tmp_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+    ) -> Result<()> {
+        let n_blocks = (len.div_ceil(1024)).clamp(1, 256) as u32;
         let vals_ptr = tmp_ptr;
         let idxs_ptr = tmp_ptr + (n_blocks as u64) * 4;
-
         let mut la = logits_ptr;
         let mut va = vals_ptr;
         let mut ia = idxs_ptr;
@@ -1112,7 +1681,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     p1.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -1137,14 +1706,13 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     p2.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
                 "cuLaunchKernel(argmax_stage2_f32)",
-            )?;
+            )
         }
-        self.dtoh_u32_scalar(out_ptr)
     }
 
     pub(crate) fn concat_two(
@@ -1179,7 +1747,7 @@ impl<'a> CudaSession<'a> {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.stream(),
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -1230,6 +1798,9 @@ impl CudaBackend {
             let mut ctx: CUcontext = ptr::null_mut();
             check_cu((fns.cuCtxCreate_v2)(&mut ctx, 0, dev), "cuCtxCreate_v2")?;
 
+            let mut stream: CUstream = ptr::null_mut();
+            check_cu((fns.cuStreamCreate)(&mut stream, 0), "cuStreamCreate")?;
+
             let ptx = compile_cuda_ptx(&nvrtc, cc_major, cc_minor)?;
             let mut module: CUmodule = ptr::null_mut();
             check_cu(
@@ -1248,12 +1819,20 @@ impl CudaBackend {
             let fn_matvec = get_fn("matvec_f32")?;
             let fn_matvec_quant = get_fn("matvec_quant")?;
             let fn_matvec_quant_2row = get_fn("matvec_quant_2row")?;
+            let fn_quantize_q8_0 = get_fn("quantize_q8_0_f32")?;
+            let fn_matvec_q4_0_dp4a = get_fn("matvec_q4_0_dp4a_4row")?;
+            let fn_matvec_q8_0_dp4a = get_fn("matvec_q8_0_dp4a_4row")?;
             let fn_mlp_gate_up_geglu = get_fn("mlp_gate_up_geglu")?;
+            let fn_mlp_gate_up_geglu_dp4a = get_fn("mlp_gate_up_geglu_dp4a")?;
             let fn_rmsnorm = get_fn("rmsnorm_f32")?;
+            let fn_rmsnorm_residual_add = get_fn("rmsnorm_residual_add_f32")?;
+            let fn_rmsnorm_rope_kv = get_fn("rmsnorm_rope_kv_f32")?;
             let fn_geglu = get_fn("geglu_f32")?;
             let fn_vision_attn = get_fn("vision_attn_f32")?;
             let fn_moe_gate_up_geglu = get_fn("moe_gate_up_geglu_quant")?;
+            let fn_moe_gate_up_geglu_dp4a = get_fn("moe_gate_up_geglu_dp4a")?;
             let fn_moe_down_reduce = get_fn("moe_down_reduce_quant")?;
+            let fn_moe_down_reduce_dp4a = get_fn("moe_down_reduce_dp4a")?;
             let fn_rope_inplace = get_fn("rope_inplace_f32")?;
             let fn_gqa_attn = get_fn("gqa_attn_f32")?;
             let fn_residual_add = get_fn("residual_add_f32")?;
@@ -1270,8 +1849,10 @@ impl CudaBackend {
             let handle = Arc::new(CudaContextHandle {
                 ctx,
                 module,
+                stream,
                 set_ctx_fn: fns.cuCtxSetCurrent,
                 free_fn: fns.cuMemFree_v2,
+                destroy_stream_fn: fns.cuStreamDestroy_v2,
                 unload_module_fn: fns.cuModuleUnload,
                 destroy_ctx_fn: fns.cuCtxDestroy_v2,
             });
@@ -1284,12 +1865,20 @@ impl CudaBackend {
                 fn_matvec,
                 fn_matvec_quant,
                 fn_matvec_quant_2row,
+                fn_quantize_q8_0,
+                fn_matvec_q4_0_dp4a,
+                fn_matvec_q8_0_dp4a,
                 fn_mlp_gate_up_geglu,
+                fn_mlp_gate_up_geglu_dp4a,
                 fn_rmsnorm,
+                fn_rmsnorm_residual_add,
+                fn_rmsnorm_rope_kv,
                 fn_geglu,
                 fn_vision_attn,
                 fn_moe_gate_up_geglu,
+                fn_moe_gate_up_geglu_dp4a,
                 fn_moe_down_reduce,
+                fn_moe_down_reduce_dp4a,
                 fn_rope_inplace,
                 fn_gqa_attn,
                 fn_residual_add,
@@ -1305,6 +1894,15 @@ impl CudaBackend {
                 lock: Mutex::new(CudaScratch::new()),
             })
         }
+    }
+
+    pub fn supports_graphs(&self) -> bool {
+        self.fns.cuStreamBeginCapture_v2.is_some()
+            && self.fns.cuStreamEndCapture.is_some()
+            && self.fns.cuGraphInstantiate_v2.is_some()
+            && self.fns.cuGraphLaunch.is_some()
+            && self.fns.cuGraphDestroy.is_some()
+            && self.fns.cuGraphExecDestroy.is_some()
     }
 
     pub fn device_name(&self) -> &str {
@@ -1417,7 +2015,7 @@ impl CudaBackend {
                         4,
                         1,
                         0,
-                        ptr::null_mut(),
+                        self.handle.stream,
                         params.as_mut_ptr(),
                         ptr::null_mut(),
                     ),
@@ -1444,7 +2042,7 @@ impl CudaBackend {
                     4,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.handle.stream,
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -1468,7 +2066,7 @@ impl CudaBackend {
                     4,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.handle.stream,
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -1493,7 +2091,7 @@ impl CudaBackend {
                     16,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.handle.stream,
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -1792,8 +2390,13 @@ impl CudaBackend {
         sess.htod_f32(v_ptr, v)?;
         unsafe {
             check_cu(
-                (self.fns.cuMemcpyHtoD_v2)(pad_ptr, pad_u8.as_ptr() as *const c_void, pad_u8.len()),
-                "cuMemcpyHtoD_v2(pad)",
+                (self.fns.cuMemcpyHtoDAsync_v2)(
+                    pad_ptr,
+                    pad_u8.as_ptr() as *const c_void,
+                    pad_u8.len(),
+                    self.handle.stream,
+                ),
+                "cuMemcpyHtoDAsync_v2(pad)",
             )?;
 
             let mut q_arg = q_ptr;
@@ -1828,7 +2431,7 @@ impl CudaBackend {
                     1,
                     1,
                     0,
-                    ptr::null_mut(),
+                    self.handle.stream,
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
@@ -2372,6 +2975,383 @@ __global__ void matvec_quant_2row(
     }
 }
 
+// ============================================================================
+// Hardware __dp4a Q8_0 Activation Quantization + 4-Row-Per-Warp GEMV / MLP / MoE
+// ============================================================================
+
+__device__ __forceinline__ int dp4a_s32(int a, int b, int c) {
+#if __CUDA_ARCH__ >= 610
+    int res;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
+    return res;
+#else
+    const signed char* pa = (const signed char*)&a;
+    const signed char* pb = (const signed char*)&b;
+    return c + (int)pa[0]*(int)pb[0] + (int)pa[1]*(int)pb[1]
+             + (int)pa[2]*(int)pb[2] + (int)pa[3]*(int)pb[3];
+#endif
+}
+
+__device__ __forceinline__ unsigned int read_u32_2b(const unsigned char* p) {
+    unsigned short lo = *(const unsigned short*)p;
+    unsigned short hi = *(const unsigned short*)(p + 2u);
+    return (unsigned int)lo | ((unsigned int)hi << 16);
+}
+
+// Quantize [M, K] f32 activations into Q8_0 blocks (36 bytes = 4-byte float d + 32 int8 qs).
+__global__ void quantize_q8_0_f32(
+    const float* __restrict__ X,
+    unsigned char* __restrict__ Qx,
+    unsigned int M, unsigned int K
+) {
+    unsigned int nb = K >> 5;
+    unsigned int b = blockIdx.x * 4u + threadIdx.y;
+    unsigned int m_idx = blockIdx.y;
+    if (b >= nb || m_idx >= M) return;
+    unsigned int tid = threadIdx.x;
+    float v = X[(size_t)m_idx * K + (size_t)b * 32u + tid];
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    float d = amax / 127.0f;
+    float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * id);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    unsigned char* dst = Qx + ((size_t)m_idx * nb + b) * 36u;
+    if (tid == 0u) *(float*)dst = d;
+    ((signed char*)(dst + 4u))[tid] = (signed char)q;
+}
+
+// 4-row-per-warp Q4_0 x Q8_0 hardware __dp4a GEMV (16 output rows per CTA).
+__global__ void matvec_q4_0_dp4a_4row(
+    const unsigned char* __restrict__ Qx,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int N, unsigned int K, unsigned int row_bytes
+) {
+    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
+    if (row0 >= N) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int nb = K >> 5;
+    unsigned int grp = tid >> 2;
+    unsigned int lane4 = (tid & 3u) * 4u;
+    unsigned int nvalid = (N - row0 < 4u) ? (N - row0) : 4u;
+
+    const unsigned char* w0 = W + (size_t)row0 * row_bytes;
+    const unsigned char* w1 = (nvalid > 1u) ? (w0 + (size_t)row_bytes) : w0;
+    const unsigned char* w2 = (nvalid > 2u) ? (w1 + (size_t)row_bytes) : w0;
+    const unsigned char* w3 = (nvalid > 3u) ? (w2 + (size_t)row_bytes) : w0;
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (unsigned int b = grp; b < nb; b += 8u) {
+        const unsigned char* qxb = Qx + (size_t)b * 36u;
+        float dx = *(const float*)qxb;
+        int x_lo = *(const int*)(qxb + 4u + lane4);
+        int x_hi = *(const int*)(qxb + 20u + lane4);
+        int bias = dp4a_s32(0x08080808, x_lo, dp4a_s32(0x08080808, x_hi, 0));
+
+        size_t boff = (size_t)b * 18u;
+        {
+            const unsigned char* blk = w0 + boff;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            unsigned int q = read_u32_2b(blk + 2u + lane4);
+            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
+                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
+            s0 = fmaf(dw * dx, (float)dot, s0);
+        }
+        if (nvalid > 1u) {
+            const unsigned char* blk = w1 + boff;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            unsigned int q = read_u32_2b(blk + 2u + lane4);
+            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
+                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
+            s1 = fmaf(dw * dx, (float)dot, s1);
+        }
+        if (nvalid > 2u) {
+            const unsigned char* blk = w2 + boff;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            unsigned int q = read_u32_2b(blk + 2u + lane4);
+            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
+                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
+            s2 = fmaf(dw * dx, (float)dot, s2);
+        }
+        if (nvalid > 3u) {
+            const unsigned char* blk = w3 + boff;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            unsigned int q = read_u32_2b(blk + 2u + lane4);
+            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
+                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
+            s3 = fmaf(dw * dx, (float)dot, s3);
+        }
+    }
+    s0 = warp_sum(s0);
+    if (nvalid > 1u) s1 = warp_sum(s1);
+    if (nvalid > 2u) s2 = warp_sum(s2);
+    if (nvalid > 3u) s3 = warp_sum(s3);
+    if (tid == 0u) {
+        Y[row0] = s0;
+        if (nvalid > 1u) Y[row0 + 1u] = s1;
+        if (nvalid > 2u) Y[row0 + 2u] = s2;
+        if (nvalid > 3u) Y[row0 + 3u] = s3;
+    }
+}
+
+// 4-row-per-warp Q8_0 x Q8_0 hardware __dp4a GEMV (16 output rows per CTA; huge win on 262K lm_head).
+__global__ void matvec_q8_0_dp4a_4row(
+    const unsigned char* __restrict__ Qx,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int N, unsigned int K, unsigned int row_bytes
+) {
+    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
+    if (row0 >= N) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int nb = K >> 5;
+    unsigned int grp = tid >> 3;
+    unsigned int lane4 = (tid & 7u) * 4u;
+    unsigned int nvalid = (N - row0 < 4u) ? (N - row0) : 4u;
+
+    const unsigned char* w0 = W + (size_t)row0 * row_bytes;
+    const unsigned char* w1 = (nvalid > 1u) ? (w0 + (size_t)row_bytes) : w0;
+    const unsigned char* w2 = (nvalid > 2u) ? (w1 + (size_t)row_bytes) : w0;
+    const unsigned char* w3 = (nvalid > 3u) ? (w2 + (size_t)row_bytes) : w0;
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (unsigned int b = grp; b < nb; b += 4u) {
+        const unsigned char* qxb = Qx + (size_t)b * 36u;
+        float dx = *(const float*)qxb;
+        int xv = *(const int*)(qxb + 4u + lane4);
+
+        size_t boff = (size_t)b * 34u;
+        {
+            const unsigned char* blk = w0 + boff;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            int wv = (int)read_u32_2b(blk + 2u + lane4);
+            s0 = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s0);
+        }
+        if (nvalid > 1u) {
+            const unsigned char* blk = w1 + boff;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            int wv = (int)read_u32_2b(blk + 2u + lane4);
+            s1 = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s1);
+        }
+        if (nvalid > 2u) {
+            const unsigned char* blk = w2 + boff;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            int wv = (int)read_u32_2b(blk + 2u + lane4);
+            s2 = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s2);
+        }
+        if (nvalid > 3u) {
+            const unsigned char* blk = w3 + boff;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            int wv = (int)read_u32_2b(blk + 2u + lane4);
+            s3 = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s3);
+        }
+    }
+    s0 = warp_sum(s0);
+    if (nvalid > 1u) s1 = warp_sum(s1);
+    if (nvalid > 2u) s2 = warp_sum(s2);
+    if (nvalid > 3u) s3 = warp_sum(s3);
+    if (tid == 0u) {
+        Y[row0] = s0;
+        if (nvalid > 1u) Y[row0 + 1u] = s1;
+        if (nvalid > 2u) Y[row0 + 2u] = s2;
+        if (nvalid > 3u) Y[row0 + 3u] = s3;
+    }
+}
+
+__device__ __forceinline__ void dot_dp4a_warp_pair(
+    const unsigned char* __restrict__ qx_row,
+    const unsigned char* __restrict__ wrow0,
+    const unsigned char* __restrict__ wrow1,
+    unsigned int K,
+    unsigned int qtype,
+    unsigned int tid,
+    float* out0,
+    float* out1
+) {
+    unsigned int nb = K >> 5;
+    float s0 = 0.0f, s1 = 0.0f;
+    if (qtype == 2u) {
+        unsigned int grp = tid >> 2;
+        unsigned int lane4 = (tid & 3u) * 4u;
+        for (unsigned int b = grp; b < nb; b += 8u) {
+            const unsigned char* qxb = qx_row + (size_t)b * 36u;
+            float dx = *(const float*)qxb;
+            int x_lo = *(const int*)(qxb + 4u + lane4);
+            int x_hi = *(const int*)(qxb + 20u + lane4);
+            int bias = dp4a_s32(0x08080808, x_lo, dp4a_s32(0x08080808, x_hi, 0));
+            size_t boff = (size_t)b * 18u;
+            const unsigned char* b0 = wrow0 + boff;
+            float d0 = f16_to_f32(*(const unsigned short*)b0);
+            unsigned int q0 = read_u32_2b(b0 + 2u + lane4);
+            int dot0 = dp4a_s32((int)(q0 & 0x0F0F0F0Fu), x_lo,
+                       dp4a_s32((int)((q0 >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
+            s0 = fmaf(d0 * dx, (float)dot0, s0);
+
+            const unsigned char* b1 = wrow1 + boff;
+            float d1 = f16_to_f32(*(const unsigned short*)b1);
+            unsigned int q1 = read_u32_2b(b1 + 2u + lane4);
+            int dot1 = dp4a_s32((int)(q1 & 0x0F0F0F0Fu), x_lo,
+                       dp4a_s32((int)((q1 >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
+            s1 = fmaf(d1 * dx, (float)dot1, s1);
+        }
+    } else {
+        unsigned int grp = tid >> 3;
+        unsigned int lane4 = (tid & 7u) * 4u;
+        for (unsigned int b = grp; b < nb; b += 4u) {
+            const unsigned char* qxb = qx_row + (size_t)b * 36u;
+            float dx = *(const float*)qxb;
+            int xv = *(const int*)(qxb + 4u + lane4);
+            size_t boff = (size_t)b * 34u;
+            const unsigned char* b0 = wrow0 + boff;
+            float d0 = f16_to_f32(*(const unsigned short*)b0);
+            int w0 = (int)read_u32_2b(b0 + 2u + lane4);
+            s0 = fmaf(d0 * dx, (float)dp4a_s32(w0, xv, 0), s0);
+
+            const unsigned char* b1 = wrow1 + boff;
+            float d1 = f16_to_f32(*(const unsigned short*)b1);
+            int w1 = (int)read_u32_2b(b1 + 2u + lane4);
+            s1 = fmaf(d1 * dx, (float)dp4a_s32(w1, xv, 0), s1);
+        }
+    }
+    *out0 = warp_sum(s0);
+    *out1 = warp_sum(s1);
+}
+
+__device__ __forceinline__ float dot_dp4a_warp(
+    const unsigned char* __restrict__ qx_row,
+    const unsigned char* __restrict__ wrow,
+    unsigned int K,
+    unsigned int qtype,
+    unsigned int tid
+) {
+    unsigned int nb = K >> 5;
+    float s = 0.0f;
+    if (qtype == 2u) {
+        unsigned int grp = tid >> 2;
+        unsigned int lane4 = (tid & 3u) * 4u;
+        for (unsigned int b = grp; b < nb; b += 8u) {
+            const unsigned char* qxb = qx_row + (size_t)b * 36u;
+            float dx = *(const float*)qxb;
+            int x_lo = *(const int*)(qxb + 4u + lane4);
+            int x_hi = *(const int*)(qxb + 20u + lane4);
+            int bias = dp4a_s32(0x08080808, x_lo, dp4a_s32(0x08080808, x_hi, 0));
+            const unsigned char* blk = wrow + (size_t)b * 18u;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            unsigned int q = read_u32_2b(blk + 2u + lane4);
+            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
+                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
+            s = fmaf(dw * dx, (float)dot, s);
+        }
+    } else {
+        unsigned int grp = tid >> 3;
+        unsigned int lane4 = (tid & 7u) * 4u;
+        for (unsigned int b = grp; b < nb; b += 4u) {
+            const unsigned char* qxb = qx_row + (size_t)b * 36u;
+            float dx = *(const float*)qxb;
+            int xv = *(const int*)(qxb + 4u + lane4);
+            const unsigned char* blk = wrow + (size_t)b * 34u;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            int wv = (int)read_u32_2b(blk + 2u + lane4);
+            s = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s);
+        }
+    }
+    return warp_sum(s);
+}
+
+__global__ void mlp_gate_up_geglu_dp4a(
+    const unsigned char* __restrict__ Qx,
+    const unsigned char* __restrict__ W_gate,
+    const unsigned char* __restrict__ W_up,
+    float* __restrict__ Out,
+    unsigned int M, unsigned int N, unsigned int K,
+    unsigned int qtype, unsigned int row_bytes, unsigned int mode
+) {
+    unsigned int row = blockIdx.x * 4u + threadIdx.y;
+    unsigned int m_idx = blockIdx.y;
+    if (row >= N || m_idx >= M) return;
+    unsigned int tid = threadIdx.x;
+    const unsigned char* qx_row = Qx + (size_t)m_idx * (K >> 5) * 36u;
+    const unsigned char* wg = W_gate + (size_t)row * row_bytes;
+    const unsigned char* wu = W_up + (size_t)row * row_bytes;
+    float g, u;
+    dot_dp4a_warp_pair(qx_row, wg, wu, K, qtype, tid, &g, &u);
+    if (tid == 0u) {
+        Out[(size_t)m_idx * N + row] = apply_act(g, mode) * u;
+    }
+}
+
+__global__ void moe_gate_up_geglu_dp4a(
+    const unsigned char* __restrict__ Qx,
+    const unsigned char* __restrict__ W_gu,
+    const unsigned int* __restrict__ exp_ids,
+    float* __restrict__ Out_act,
+    unsigned int seq_len,
+    unsigned int top_k,
+    unsigned int moe_inter,
+    unsigned int hidden,
+    unsigned int qtype,
+    unsigned int row_bytes,
+    unsigned long long expert_stride,
+    unsigned int mode
+) {
+    unsigned int r = blockIdx.x * 4u + threadIdx.y;
+    unsigned int k_idx = blockIdx.y;
+    unsigned int t = blockIdx.z;
+    if (r >= moe_inter || k_idx >= top_k || t >= seq_len) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int exp_id = exp_ids[(size_t)t * top_k + k_idx];
+    const unsigned char* qx_tok = Qx + (size_t)t * (hidden >> 5) * 36u;
+    const unsigned char* w_exp = W_gu + (size_t)exp_id * (size_t)expert_stride;
+    float g, u;
+    dot_dp4a_warp_pair(
+        qx_tok,
+        w_exp + (size_t)r * row_bytes,
+        w_exp + (size_t)(r + moe_inter) * row_bytes,
+        hidden, qtype, tid, &g, &u
+    );
+    if (tid == 0u) {
+        Out_act[((size_t)t * top_k + k_idx) * moe_inter + r] = apply_act(g, mode) * u;
+    }
+}
+
+__global__ void moe_down_reduce_dp4a(
+    const unsigned char* __restrict__ Qact,
+    const unsigned char* __restrict__ W_dn,
+    const unsigned int* __restrict__ exp_ids,
+    const float* __restrict__ exp_weights,
+    float* __restrict__ Out,
+    unsigned int seq_len,
+    unsigned int top_k,
+    unsigned int hidden,
+    unsigned int moe_inter,
+    unsigned int qtype,
+    unsigned int row_bytes,
+    unsigned long long expert_stride
+) {
+    unsigned int row = blockIdx.x * 4u + threadIdx.y;
+    unsigned int t = blockIdx.y;
+    if (row >= hidden || t >= seq_len) return;
+    unsigned int tid = threadIdx.x;
+    size_t act_row_bytes = (size_t)(moe_inter >> 5) * 36u;
+    float total = 0.0f;
+    for (unsigned int k_idx = 0u; k_idx < top_k; ++k_idx) {
+        unsigned int exp_id = exp_ids[(size_t)t * top_k + k_idx];
+        const unsigned char* wrow = W_dn + (size_t)exp_id * (size_t)expert_stride + (size_t)row * row_bytes;
+        const unsigned char* qxrow = Qact + ((size_t)t * top_k + k_idx) * act_row_bytes;
+        float val = dot_dp4a_warp(qxrow, wrow, moe_inter, qtype, tid);
+        if (tid == 0u) {
+            total = fmaf(val, exp_weights[(size_t)t * top_k + k_idx], total);
+        }
+    }
+    if (tid == 0u) {
+        Out[(size_t)t * hidden + row] = total;
+    }
+}
+
 // Fused dense MLP gate + up + GeGLU/SwiGLU in 1 launch (reads X once, zero intermediate VRAM).
 __global__ void mlp_gate_up_geglu(
     const float* __restrict__ X,
@@ -2498,6 +3478,94 @@ __global__ void rmsnorm_f32(
     }
 }
 
+// Fused `H[i] = (H[i] + rmsnorm(X, W)[i]) * out_scale` in 1 launch.
+__global__ void rmsnorm_residual_add_f32(
+    const float* __restrict__ X,
+    const float* __restrict__ W,
+    float* __restrict__ H,
+    unsigned int rows, unsigned int D, float eps, unsigned int with_scale, float out_scale
+) {
+    unsigned int row = blockIdx.x;
+    if (row >= rows) return;
+    unsigned int tid = threadIdx.x;
+    const float* xrow = X + (size_t)row * D;
+    float* hrow = H + (size_t)row * D;
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < D; i += 32u) {
+        float v = xrow[i];
+        ss = fmaf(v, v, ss);
+    }
+    ss = warp_sum(ss);
+    ss = __shfl_sync(0xFFFFFFFFu, ss, 0);
+    float inv = rsqrtf(ss / (float)D + eps);
+    for (unsigned int i = tid; i < D; i += 32u) {
+        float v = xrow[i] * inv;
+        if (with_scale) v *= W[i];
+        hrow[i] = (hrow[i] + v) * out_scale;
+    }
+}
+
+// Fused per-head RMSNorm + optional RoPE + optional direct write to KV cache at position.
+// Safe for in-place (X == Out when write_at_pos == 0).
+__global__ void rmsnorm_rope_kv_f32(
+    const float* X,
+    const float* __restrict__ W,
+    const float* __restrict__ inv_freq,
+    float* Out,
+    unsigned int seq_len,
+    unsigned int past_len,
+    const unsigned int* __restrict__ d_pos,
+    unsigned int num_heads,
+    unsigned int head_dim,
+    float eps,
+    unsigned int with_scale,
+    unsigned int write_at_pos
+) {
+    unsigned int blk = blockIdx.x;
+    if (blk >= seq_len * num_heads) return;
+    unsigned int t = blk / num_heads;
+    unsigned int h = blk % num_heads;
+    unsigned int tid = threadIdx.x;
+    unsigned int base_pos = (d_pos != nullptr) ? *d_pos : past_len;
+    unsigned int pos = base_pos + t;
+
+    const float* xrow = X + ((size_t)t * num_heads + h) * head_dim;
+    unsigned int dst_t = write_at_pos ? pos : t;
+    float* orow = Out + ((size_t)dst_t * num_heads + h) * head_dim;
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < head_dim; i += 32u) {
+        float v = xrow[i];
+        ss = fmaf(v, v, ss);
+    }
+    ss = warp_sum(ss);
+    ss = __shfl_sync(0xFFFFFFFFu, ss, 0);
+    float inv = rsqrtf(ss / (float)head_dim + eps);
+
+    if (inv_freq != nullptr) {
+        unsigned int half = head_dim >> 1;
+        for (unsigned int i = tid; i < half; i += 32u) {
+            float v1 = xrow[i] * inv;
+            float v2 = xrow[half + i] * inv;
+            if (with_scale) {
+                v1 *= W[i];
+                v2 *= W[half + i];
+            }
+            float angle = (float)pos * inv_freq[i];
+            float s, c;
+            sincosf(angle, &s, &c);
+            orow[i]        = fmaf(v1, c, -v2 * s);
+            orow[half + i] = fmaf(v2, c,  v1 * s);
+        }
+    } else {
+        for (unsigned int i = tid; i < head_dim; i += 32u) {
+            float v = xrow[i] * inv;
+            if (with_scale) v *= W[i];
+            orow[i] = v;
+        }
+    }
+}
+
 __global__ void geglu_f32(
     const float* G,
     const float* __restrict__ U,
@@ -2546,6 +3614,7 @@ __global__ void gqa_attn_f32(
     unsigned int seq_len,
     unsigned int past_len,
     unsigned int total_kv,
+    const unsigned int* __restrict__ d_pos,
     unsigned int num_heads,
     unsigned int num_kv_heads,
     unsigned int head_dim,
@@ -2555,6 +3624,11 @@ __global__ void gqa_attn_f32(
     unsigned int qi = blockIdx.x;
     unsigned int h  = blockIdx.y;
     if (qi >= seq_len || h >= num_heads) return;
+
+    if (d_pos != nullptr) {
+        past_len = *d_pos;
+        total_kv = past_len + seq_len;
+    }
 
     unsigned int tid = threadIdx.x;
     unsigned int w   = threadIdx.y; // 0..3
