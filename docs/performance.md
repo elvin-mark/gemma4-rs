@@ -11,20 +11,16 @@ LLM inference has two distinct performance regimes:
 
 ## 1. CPU Backend Optimizations (`src/backend/cpu.rs`)
 
-### Runtime-Dispatched AVX2 + FMA 4-Row Unrolled Kernel
-On `x86_64`, `cpu.rs` uses `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")` to dispatch to `#[target_feature(enable = "avx2,fma")]` kernels without requiring non-portable compile-time `-C target-cpu=native` flags:
-- **4-Row Unrolled GEMV (`matvec_nt_avx2`)**: Loads an 8-float input vector `x[i..i+8]` into a single YMM register once and executes 4 independent `_mm256_fmadd_ps` accumulations against 4 weight rows (`w0..w3`) in parallel.
-  - Cuts input-vector loads by **4×**.
-  - Hides the 4–5 cycle FMA latency by keeping 4 independent dependency chains in flight across dual FMA execution ports.
-- **SIMD Attention Dot Product (`dot_f32_avx2`)**: Accelerates Q·Kᵀ inner products during both prefill and long-context decode.
-- **Portable Scalar Fallback**: Automatically runs clean scalar Rust on architectures without AVX2/FMA.
+### Runtime-Dispatched AVX2 + FMA + F16C Integer Quantized Kernels
+On `x86_64`, `cpu.rs` uses runtime CPUID detection (`avx2`, `fma`, `f16c`) without requiring non-portable `-C target-cpu=native` flags:
+- **Pre-Quantized `Q8_0` Activations + `vpmaddubsw`/`vpmaddwd` (`Q4_0 × Q8_0` and `Q8_0 × Q8_0`)**: Quantizes input activation rows once into `Q8_0` blocks and runs 4-row unrolled integer dot-product kernels (`matvec_q4_0_q8_0_avx2_f16c`, `matmul_q4_0_q8_0_avx2_f16c`, `matvec_q8_0_q8_0_avx2_f16c`, `matmul_q8_0_q8_0_avx2_f16c`) with hardware `F16C` (`_mm_cvtph_ps`) scale conversion. On Ryzen 7 5825U DDR4, this achieves **31.0 GB/s** on `Q4_0` GEMV, **35.2 GB/s** on `Q8_0` GEMV (>90% memory bandwidth), and **273–289 GFLOP/s** on multi-token GEMM.
+- **Inlined `F16C` `Q4_K` & 4-Row Unrolled F32 GEMV (`matvec_nt_avx2`)**: Loads an 8-float input vector once and keeps 4 independent FMA chains in flight across dual FMA ports.
+- **Multi-Threaded SIMD GQA Attention (`causal_gqa_attention`)**: Parallelizes across attention heads using AVX2 `dot_f32_avx2`.
+- **Portable Scalar Fallback**: Automatically runs clean scalar Rust on architectures without AVX2/FMA/F16C.
 
-### Adaptive Multi-Threading (`std::thread::scope`)
-- Uses `std::thread::scope` with zero external thread-pool crates and zero heap-allocated `Arc` clones for slices.
-- **Work-threshold gating**: Matrices with fewer than `32,768` MACs execute single-threaded to avoid thread-synchronization latency on small projections (e.g., routers or small vision/audio layers).
-- **Prefill vs. Decode Partitioning**:
-  - When `M >= num_threads` (prefill), threads split along the **token rows `M`** so each thread writes contiguous output rows with no false sharing.
-  - When `M == 1` (decode), threads split along the **output feature rows `N`** so every core streams a disjoint slice of the weight matrix simultaneously, saturating memory bandwidth.
+### Persistent Worker Pool (`CpuPool`) & Dynamic Work-Stealing
+- Uses a persistent global `CpuPool` (zero per-op thread spawning overhead) with atomic work-stealing chunks (`4 × threads` chunks) and a `32,768` MAC single-thread gate for small projections.
+- For `m > 1` (prefill & MTP verification), each thread streams each quantized weight row once from L1/L2 cache and reuses it across 4 input rows simultaneously.
 
 ### Native Quantized Storage & Direct CPU Quantized GEMV/GEMM
 - `WeightMatrix` stores GGUF quantized tensors (`F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) natively as compact quantized bytes on CPU (`WeightStorage::Quantized`), reducing RAM footprint and decode memory bandwidth by **2×–8×**.
@@ -40,8 +36,17 @@ On `x86_64`, `cpu.rs` uses `is_x86_feature_detected!("avx2") && is_x86_feature_d
 ### NVIDIA CUDA + NVRTC (Google Colab & Discrete NVIDIA GPUs)
 - Dynamically loads `libcuda.so.1` and `libnvrtc.so` at runtime—zero build-time `nvcc` requirement and zero external crates.
 - Detects the GPU's exact compute capability (`sm_75` T4, `sm_80` A100, `sm_89` L4, `sm_90` H100) and JIT-compiles embedded CUDA C kernels via NVRTC at startup.
-- Allocates weights directly in GPU VRAM (`cuMemAlloc_v2`) in compressed GGML quantized formats (`F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`), including all 128 MoE experts in `26B-A4B`, so `E2B` Q4 (~1.5 GB), `E4B` Q4 (~2.8 GB), and `26B-A4B` Q4 (~15 GB) fit on a single Colab T4 (16 GB) or L4 (24 GB).
-- Uses 32-thread warp-shuffle (`__shfl_down_sync`) reductions in `matvec_quant`, `matvec_f32`, and `rmsnorm_f32`, plus `16×16` shared-memory tiled GEMM in `matmul_f32`.
+- **Full GPU-Resident Decoder (`forward_cuda_core`) & GPU KV Cache**: Executes all decoder layers, RoPE, GQA attention, PLE, MoE routing/experts, `lm_head`, and logit softcapping inside a single CUDA session with zero host syncs or PCIe round-trips per layer.
+- **4-Byte On-GPU Greedy Decode (`forward_cuda_greedy`)**: Runs a two-stage on-GPU `argmax` after `lm_head` + softcap, copying only a single `u32` token ID back to host per decode step.
+- **Vectorized & Fused Quantized Kernels**: Allocates compressed GGML weights directly in VRAM (`F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`), using vectorized `float4` loads + 2-row-per-warp `Q4_0`/`Q8_0` GEMV, fused `mlp_gate_up_geglu`, batched MoE expert dispatch, GPU `vision_attn_f32`, and GPU MTP drafting.
+
+#### Measured Throughput (Google Colab NVIDIA L4 `sm_89`, `Q4_0`, 128 tokens)
+| Model | Backend | Decode Throughput |
+|---|---|---|
+| `gemma-4-E2B-it-Q4_0.gguf` | CUDA (L4) | **71.0 tok/s** |
+| `gemma-4-E4B-it-Q4_0.gguf` | CUDA (L4) | **38.9 tok/s** |
+| `gemma-4-26B-A4B-it-Q4_0.gguf` | CUDA (L4) | **41.9 tok/s** |
+| `gemma-4-E2B-it-Q4_0.gguf` | CPU (12t AVX2+FMA) | **10.5 tok/s** |
 
 ### Vulkan 1.1+ Compute (`src/backend/vulkan.rs`, `shaders/`)
 - Loads `libvulkan.so.1` dynamically at runtime and automatically prefers discrete GPUs over integrated GPUs.
@@ -60,14 +65,14 @@ On `x86_64`, `cpu.rs` uses `is_x86_feature_detected!("avx2") && is_x86_feature_d
 - **Last-Token-Only `lm_head`**: During prefill and decode (when `all_logits = false`), only the final token's hidden state is projected against the `262,144`-row vocabulary matrix, avoiding $O(\text{seq\_len} \times V \times d)$ wasted compute on prompt tokens.
 - **`attention_k_eq_v` (`26B-A4B`)**: Eliminates `v_proj` compute and weights on full-attention layers.
 
+- **Vision Padding-Patch Compaction**: Strips `(-1, -1)` padding patches before running the ViT encoder, cutting vision attention work by up to 2–3.5× on non-square images with bit-identical output.
+- **Lossless MTP Speculative Decoding**: Verifies `K + 1` tokens in a single batched pass when `--mtp` is attached.
+
 ---
 
 ## 4. Roadmap for Further Speedups
 
-The current engine runs full `f32` compute to guarantee bit-accurate cross-validation against PyTorch `float32`. For running full-scale `E2B`, `E4B`, and `26B-A4B` weights at maximum tokens/sec, the architecture is cleanly decoupled at `Backend` / `WeightMatrix` to support:
-
-1. **Native BF16 / F16 & Weight-Only Quantization (INT8 / Q4_K)** inside `WeightMatrix`: Cuts memory bandwidth (the primary decode bottleneck) by **2× (BF16/F16)** to **4–8× (INT8/INT4)** on both CPU (AVX2/AVX-512/NEON) and Vulkan (`VK_KHR_shader_float16_int8` / `GL_EXT_shader_16bit_storage`).
-2. **GPU-Resident Activation Graph**: Keep layer-to-layer activations on GPU (`DeviceTensor`) and batch multiple dispatches into a single Vulkan command buffer submission per layer, eliminating per-op fence waits and host transfers.
-3. **Fused FlashAttention / Paged KV-Cache Shader**: Move scaled dot-product attention, RoPE, and KV-cache updates onto Vulkan compute shaders for long-context (128K–256K) workloads.
-4. **Subgroup Reductions (`GL_KHR_shader_subgroup_arithmetic`)**: Replace shared-memory tree reductions in `matvec.comp` and `rmsnorm.comp` with single-instruction warp/wavefront `subgroupAdd` reductions.
-5. **Grouped Batched MoE GEMM**: Batch tokens routed to the same expert during prefill into a single tiled `matmul.comp` dispatch instead of per-token GEMVs.
+1. **CUDA `__dp4a` Integer Dot-Product GEMV + CUDA Graphs**: Quantize decode activations on-GPU to `Q8_0` for `4×` fewer instructions in `Q4_0`/`Q8_0` GEMV, and capture the decode step into a CUDA Graph to eliminate host kernel-launch overhead (~10–20% decode gain on L4/A100).
+2. **Lock-Free CPU Spin Barrier & AVX-512 VNNI**: Replace condvar wakeups in `CpuPool` with short adaptive spinning and add `vpdpbusd` kernels on AVX-512 VNNI CPUs.
+3. **GPU-Resident Vulkan Activation Graph**: Batch multiple Vulkan dispatches into a single command buffer submission with subgroup reductions (`GL_KHR_shader_subgroup_arithmetic`).
+4. **FlashDecoding / Split-KV Long-Context Attention**: Parallelize attention across KV-cache chunks for 32K–256K context lengths.

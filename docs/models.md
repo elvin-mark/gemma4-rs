@@ -1,12 +1,13 @@
-# Gemma 4 Model Architectures
+# Gemma 4 & EmbeddingGemma 2 Architectures
 
-`gemma4-rs` is specialized for the three flagship Google Gemma 4 instruction-tuned models:
+`gemma4-rs` is specialized for Google's Gemma 4 model family and its multimodal embedding sibling:
 
 - [`google/gemma-4-E2B-it`](https://huggingface.co/google/gemma-4-E2B-it) — Edge-optimized 2B effective-parameter dense multimodal model (Text + Vision + Audio)
 - [`google/gemma-4-E4B-it`](https://huggingface.co/google/gemma-4-E4B-it) — Edge-optimized 4B effective-parameter dense multimodal model (Text + Vision + Audio)
 - [`google/gemma-4-26B-A4B-it`](https://huggingface.co/google/gemma-4-26B-A4B-it) — Sparse Mixture-of-Experts model (26B total / ~4B active parameters, Text + Vision)
+- [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) — 740M bidirectional multimodal embedding model (Text + Vision + Audio → 768-d Matryoshka vector space)
 
-All three share the top-level `Gemma4ForConditionalGeneration` architecture while enabling different combinations of Gemma 4's architectural features via `config.json`.
+The three generative models share `Gemma4ForConditionalGeneration`, while `EmbeddingGemma2Model` reuses the exact same Gemma 4 vision/audio towers and transformer block structure with bidirectional attention, projection-only PLE, and a final `embedding_projection` head.
 
 ---
 
@@ -111,3 +112,34 @@ Based on the Universal Speech Model (USM) Conformer:
    - **LightConv1d**: Pre-norm → `linear_start` → GLU → causal depthwise `Conv1d` (left-padded by `kernel_size - 1`) → `conv_norm` → `SiLU` → `linear_end` + residual.
    - **FFW2** with `residual_weight = 0.5` → final `norm_out`.
 4. **Output Projection & `embed_audio`**: Linear projection with bias to `output_proj_dims`, strip padding frames, then `embed_audio` (`RMSNorm(no_scale)` → linear projection into text hidden space).
+
+---
+
+## 5. Multimodal Embedding Model (`google/embeddinggemma-2`)
+
+`EmbeddingGemma2Model` (~740M total: 270M text encoder + 170M Gemma 4 Vision Tower + 300M Gemma 4 Audio Tower) maps text, images, audio, or combined multimodal inputs into a unified **768-dimensional** dense vector space:
+
+| Parameter | `google/embeddinggemma-2` |
+|---|---|
+| `hidden_size` / `intermediate_size` | `512` / `2048` |
+| `num_hidden_layers` | `24` (`5 : 1` sliding : full, 4 full layers) |
+| `num_attention_heads` | `4` |
+| `num_key_value_heads` (sliding / full) | `2` / `1` |
+| `head_dim` (sliding / full) | `256` / `512` |
+| Attention mask | **Bidirectional** (`causal = false`); sliding layers use inclusive symmetric radius `|q - k| <= 512` |
+| RoPE | Standard full RoPE on all layers ($\theta_{\text{swa}} = 10{,}000$, $\theta_{\text{full}} = 1{,}000{,}000$) |
+| PLE (`hidden_size_per_layer_input`) | **Projection-only** (`512`, no `embed_tokens_per_layer` lookup table) |
+| Output projection (`embedding_dim`) | `768` (Matryoshka truncation supported: `768`, `512`, `256`, `128`) |
+| GGUF architecture | `general.architecture = "gemma-embedding2"` (`sliding_window` stored as `2 × radius = 1024`) |
+
+1. **Multimodal Towers**: Reuses `Gemma4VisionModel` + `embed_vision` and `Gemma4AudioModel` + `embed_audio` verbatim.
+2. **Projection-Only PLE**: Computes $\text{PLE} = \text{RMSNorm}\!\big(W_{\text{ple}} h_0 / \sqrt{d_{\text{model}}}\big)$ directly from `inputs_embeds` without a token-ID table or $1/\sqrt{2}$ blend.
+3. **Pooling & Matryoshka Normalization**: Applies `output_norm` → `embedding_projection` (`output.weight`) → mean pooling over non-padding tokens → optional prefix truncation (`--dim` / `dimensions`) → L2 normalization.
+
+---
+
+## 6. Gemma 4 MTP Speculative Drafter (`gemma4-assistant`)
+
+Optional companion GGUF models (`--mtp <PATH>`) provide a lightweight Multi-Token Prediction (MTP) drafter that works across `E2B`, `E4B`, and `26B-A4B`:
+- Takes the target model's post-norm hidden state $h_t$ concatenated with the next token's embedding $e_{t+1}$, projects them through `mtp_proj`, runs the lightweight drafter block(s), and projects via the shared `lm_head` to propose `K` draft tokens (`--mtp-steps`, default `4`).
+- The target model verifies all `K + 1` tokens in a single parallel forward pass (`m = K + 1` GEMM), accepting the exact greedy-matching prefix and rolling back the KV cache on the first mismatch — guaranteeing **100% lossless** output identical to standard autoregressive decoding.

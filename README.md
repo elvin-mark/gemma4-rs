@@ -1,25 +1,26 @@
 # gemma4-rs
 
-A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 4** models:
+A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 4** models and **EmbeddingGemma 2**:
 - `google/gemma-4-E2B-it` (Dense + PLE + KV Sharing + Double-Wide MLP + Vision + Audio)
 - `google/gemma-4-E4B-it` (Dense + PLE + KV Sharing + Vision + Audio)
 - `google/gemma-4-26B-A4B-it` (Sparse MoE + Parallel Dense MLP + `attention_k_eq_v` + Vision Bidirectional Attention + Vision Standardization)
+- `google/embeddinggemma-2` (Bidirectional Multimodal Encoder + Symmetric SWA + Projection-Only PLE + 768-d Matryoshka Embeddings for Text, Image, and Audio)
 
 ## Architecture & Features
 
 - **Zero external Rust crate dependencies** (`Cargo.toml` has an empty `[dependencies]` table). Everything is built from scratch in Rust:
-  - JSON parser/serializer, Base64 decoder, zero-copy `mmap` **Safetensors** (`F32`/`BF16`/`F16`) and **GGUF v2/v3** (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) loaders with embedded GGUF tokenizer support
+  - JSON parser/serializer, Base64 decoder, zero-copy `mmap` **Safetensors** (`F32`/`BF16`/`F16`) and **GGUF v2/v3** (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) loaders with embedded GGUF tokenizer support (`gemma4`, `gemma-embedding2`, `clip` `mmproj`, and `gemma4-assistant` MTP)
   - HuggingFace `tokenizer.json` tokenizer & Gemma 4 chat template formatter
-  - Pure-Rust PNG (with RFC 1951 DEFLATE/zlib), BMP, and PPM image decoder + Gemma 4 aspect-ratio-preserving bicubic resizer & patchifier
+  - Pure-Rust PNG (with RFC 1951 DEFLATE/zlib), BMP, and PPM image decoder + Gemma 4 aspect-ratio-preserving bicubic resizer & patchifier (`--image-tokens 70..1120`)
   - Pure-Rust WAV PCM decoder + radix-2 FFT + HTK Mel filterbank audio feature extractor
-  - **CPU backend**: Multi-threaded (`std::thread::scope`) with runtime-dispatched **x86_64 AVX2 + FMA** 4-row unrolled GEMV/GEMM kernels and scalar fallback
+  - **CPU backend**: Persistent worker pool with runtime-dispatched **x86_64 AVX2 + FMA + F16C** `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` quantized GEMV/GEMM kernels, multi-threaded GQA attention, and scalar fallback
   - **GPU backends**:
-    - **NVIDIA CUDA (NVRTC)** via dynamic `libcuda.so.1` + `libnvrtc.so` loading (works out of the box on **Google Colab T4/L4/A100/H100** with zero `nvcc` build dependency), with warp-shuffle quantized kernels (`F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) directly on compressed GPU VRAM weights
+    - **NVIDIA CUDA (NVRTC)** via dynamic `libcuda.so.1` + `libnvrtc.so` loading (works out of the box on **Google Colab T4/L4/A100/H100** with zero `nvcc` build dependency): full GPU-resident decoder, GPU KV cache, vectorized `float4` 2-row-per-warp `Q4_0`/`Q8_0` GEMV, fused `mlp_gate_up_geglu`, batched MoE, GPU vision attention, GPU MTP drafter, and 4-byte on-GPU greedy `argmax`
     - **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` FFI with custom GLSL → SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`, `geglu`) and `DEVICE_LOCAL` VRAM staging for discrete GPUs
-- **Full Gemma 4 model fidelity**:
-  - Per-Layer Embeddings (PLE), cross-layer KV sharing, interleaved sliding-window & full attention, proportional RoPE, Q/K/V RMSNorm, `attention_k_eq_v`, double-wide MLP, Top-K MoE router & experts, `layer_scalar`, final logit softcapping
-  - Full **Vision Tower** (2D axial RoPE, clippable linears, spatial average pooling, optional standardization, `embed_vision`) and **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`)
-- **CLI, Interactive REPL Chat, and OpenAI-Compatible HTTP Server** with full multimodal support (text, images, and audio).
+- **Full Gemma 4 & EmbeddingGemma 2 fidelity**:
+  - Per-Layer Embeddings (both token+projection PLE for E2B/E4B and projection-only PLE for EmbeddingGemma 2), cross-layer KV sharing, interleaved sliding-window (causal & symmetric bidirectional) & full attention, proportional & default RoPE, Q/K/V RMSNorm, `attention_k_eq_v`, double-wide MLP, Top-K MoE router & experts, `layer_scalar`, final logit softcapping, and **lossless MTP speculative decoding** (`--mtp`)
+  - Full **Vision Tower** (2D axial RoPE, clippable linears, 4D CHW `mmproj` support, padding-patch compaction, spatial average pooling, optional standardization, `embed_vision`) and **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`)
+- **CLI (`generate`, `embed`, `chat`, `serve`, `verify`), Interactive REPL Chat, and OpenAI-Compatible HTTP Server** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`) with full multimodal support (text, images, and audio).
 
 ## Project Layout
 
@@ -33,12 +34,12 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 │   ├── main.rs              # Minimal binary entrypoint
 │   ├── lib.rs               # Library root
 │   ├── error.rs             # Unified Error / Result
-│   ├── cli/                 # CLI subcommands (generate, chat REPL, serve, verify)
-│   ├── formats/             # Zero-dependency JSON, Base64, and mmap Safetensors loaders
+│   ├── cli/                 # CLI subcommands (generate, embed, chat REPL, serve, verify)
+│   ├── formats/             # Zero-dependency JSON, Base64, mmap Safetensors & GGUF loaders
 │   ├── media/               # Pure-Rust PNG/BMP/PPM image & WAV/FFT/Mel audio preprocessors
-│   ├── backend/             # Multi-threaded AVX2+FMA CPU & Vulkan 1.1+ GPU compute backends
-│   ├── model/               # Gemma 4 config, text decoder (PLE/KV-sharing/MoE), vision & audio towers
-│   ├── server/              # OpenAI-compatible HTTP/1.1 + SSE server
+│   ├── backend/             # AVX2+FMA+F16C CPU, NVIDIA CUDA (NVRTC), & Vulkan 1.1+ GPU backends
+│   ├── model/               # Gemma 4 / EmbeddingGemma 2 text, vision, audio, and MTP drafter
+│   ├── server/              # OpenAI-compatible HTTP/1.1 + SSE server (/v1/chat/completions, /v1/completions, /v1/embeddings)
 │   └── tokenizer.rs         # HuggingFace tokenizer.json & Gemma 4 chat template
 ├── tests/                   # Rust integration tests
 ├── docs/                    # Architecture, engine internals, and performance docs
@@ -48,9 +49,9 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 ## Documentation
 
 - [Documentation Index](docs/README.md)
-- [Gemma 4 Model Architectures](docs/models.md) (`E2B`, `E4B`, `26B-A4B` details & formulas)
+- [Gemma 4 & EmbeddingGemma 2 Architectures](docs/models.md) (`E2B`, `E4B`, `26B-A4B`, `EmbeddingGemma 2`, & MTP details)
 - [Inference Engine Internals](docs/engine-internals.md) (end-to-end pipeline & module walkthrough)
-- [Performance Engineering](docs/performance.md) (CPU AVX2+FMA, Vulkan GPU shaders, optimization roadmap)
+- [Performance Engineering](docs/performance.md) (AVX2+FMA+F16C CPU, CUDA GPU-resident pipeline, Vulkan shaders, benchmarks)
 
 ## Build
 
@@ -113,13 +114,39 @@ Open the repository in VS Code / Cursor and select **Reopen in Container**. The 
   --audio clip.wav \
   --device gpu
 # Multimodal with GGUF + mmproj (full precision or quantized F16/BF16/Q8/Q4)
+# Optional: --image-tokens 560 (or 1120) for higher-resolution OCR
 ./target/release/gemma4 generate \
-  --model /path/to/gemma-4-E2B-it-Q4_K_M.gguf \
-  --mmproj /path/to/mmproj-BF16.gguf \
+  --model /path/to/gemma-4-E4B-it-Q4_0.gguf \
+  --mmproj /path/to/mmproj-gemma-4-E4B-it-Q8_0.gguf \
   --prompt "Describe this image and transcribe the audio." \
   --image photo.png \
   --audio clip.wav \
+  --image-tokens 280 \
   --device auto
+
+# Lossless MTP speculative decoding (works with E2B, E4B, and 26B-A4B)
+./target/release/gemma4 generate \
+  --model /path/to/gemma-4-E4B-it-Q4_0.gguf \
+  --mtp /path/to/gemma-4-E4B-it-mtp-Q8_0.gguf \
+  --mtp-steps 4 \
+  --prompt "Explain how Vulkan compute shaders work." \
+  --device auto --max-tokens 128
+```
+
+### Multimodal Embeddings (`google/embeddinggemma-2`)
+```bash
+# Image-only embedding with Matryoshka truncation to 256 dimensions
+./target/release/gemma4 embed \
+  --model /path/to/embeddinggemma-2-Q8_0.gguf \
+  --mmproj /path/to/mmproj-embeddinggemma-2-Q8_0.gguf \
+  --image photo.png \
+  --dim 256 --device auto
+
+# Audio-only or text embedding (--prompt is optional for image/audio)
+./target/release/gemma4 embed \
+  --model /path/to/embeddinggemma-2-Q8_0.gguf \
+  --mmproj /path/to/mmproj-embeddinggemma-2-Q8_0.gguf \
+  --audio clip.wav --dim 256 --device auto
 ```
 
 ### Interactive Chat REPL
@@ -155,6 +182,7 @@ Supported endpoints:
 - `GET /v1/models`
 - `POST /v1/completions` (streaming SSE & non-streaming)
 - `POST /v1/chat/completions` (streaming SSE & non-streaming, including `image_url` base64/file and `input_audio` base64 WAV)
+- `POST /v1/embeddings` (text, batched strings, multimodal content arrays, and `dimensions` for Matryoshka truncation)
 
 Example multimodal request:
 ```bash
@@ -189,6 +217,12 @@ python3 scripts/cross_validate_gguf.py
 
 # Cross-validate quantized multimodal GGUF + mmproj (F32, F16, BF16, Q8_0, Q4_0, Q4_1) on CPU & GPU
 python3 scripts/cross_validate_mmproj.py
+
+# Cross-validate Gemma 4 MTP speculative drafter GGUFs (F32, F16, BF16, Q8_0, Q4_0) & lossless greedy parity
+python3 scripts/cross_validate_mtp.py
+
+# Cross-validate google/embeddinggemma-2 (SafeTensors + GGUF + mmproj + CLI Matryoshka) on CPU & GPU
+python3 scripts/cross_validate_embedding.py
 
 # End-to-end multimodal tests for CLI generate, chat REPL, and OpenAI HTTP server
 python3 scripts/test_e2e_multimodal.py
