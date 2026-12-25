@@ -4,15 +4,18 @@ Welcome to the technical documentation for **`gemma4-rs`**, a zero-dependency pu
 
 ## Contents
 
-1. **[Gemma 4 & EmbeddingGemma 2 Architectures](models.md)**
+1. **[Architecture Deep Dive (with Diagrams)](architecture.md)**
+   - End-to-end Mermaid diagrams showing how the zero-dependency engine supports diverse **model architectures** (`E2B`, `E4B`, `26B-A4B`, `EmbeddingGemma 2`, MTP), **weight formats** (SafeTensors, GGUF, `mmproj`), and **hardware backends** (`CUDA`, `Metal`, `Vulkan`, `AVX2`/`NEON` CPU)
+   - Unified `DecoderLayer`, cross-layer KV sharing, dual-storage `WeightMatrix`, CUDA Graph capture/replay, and OpenAI/`llama-server` request flow
+2. **[Gemma 4 & EmbeddingGemma 2 Architectures](models.md)**
    - Detailed breakdown of `google/gemma-4-E2B-it`, `google/gemma-4-E4B-it`, `google/gemma-4-26B-A4B-it`, `google/embeddinggemma-2`, and Gemma 4 MTP drafters
    - Complete parameter comparison table from the official Hugging Face configs
    - Exact mathematical formulations for PLE (token+projection and projection-only), cross-layer KV sharing, proportional & default RoPE, causal & symmetric bidirectional sliding/full attention, parallel Dense+MoE blocks, Vision Tower (2D axial RoPE + spatial pooling), Audio Tower (Conformer), and Matryoshka embeddings
-2. **[Inference Engine Internals](engine-internals.md)**
+3. **[Inference Engine Internals](engine-internals.md)**
    - End-to-end execution flow from raw text/image/audio inputs to streamed tokens or pooled embeddings
    - Zero-dependency subsystems: `mmap` Safetensors & GGUF (`gemma4`, `gemma-embedding2`, `mmproj`, `gemma4-assistant`), JSON, Base64, Tokenizer, PNG/BMP/PPM & WAV/FFT/Mel preprocessors, OpenAI/`llama-server` HTTP/SSE server with native Gemma 4 tool calling, `reasoning_content`, and multi-turn prefix KV-cache reuse
    - Multimodal token expansion, linear KV-cache growth & chunked prefill, MTP speculative decoding, and cross-validation against Hugging Face `transformers` and `llama.cpp`
-3. **[Performance Engineering](performance.md)**
+4. **[Performance Engineering](performance.md)**
    - CPU SIMD (x86_64 AVX2+FMA+F16C `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` kernels, ARM64 NEON SIMD, persistent worker pool, multi-threaded GQA)
    - NVIDIA CUDA (NVRTC) full GPU-resident decoder, CUDA Graph capture & replay, 128-bit coalesced SMEM kernels, 8-token tiled prefill, fused RoPE/KV/residual kernels, 4-byte greedy argmax, and Colab L4 benchmarks
    - Apple Metal unified-memory GPU backend (`Metal.framework` + embedded MSL), Vulkan 1.1+ compute pipeline (`DEVICE_LOCAL` VRAM staging + MoltenVK), and roadmap for further speedups

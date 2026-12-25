@@ -54,6 +54,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 ## Documentation
 
 - [Documentation Index](docs/README.md)
+- [Architecture Deep Dive (with Diagrams)](docs/architecture.md) (multi-model & multi-hardware Mermaid diagrams, unified `DecoderLayer`, `WeightMatrix`, CUDA Graphs)
 - [Gemma 4 & EmbeddingGemma 2 Architectures](docs/models.md) (`E2B`, `E4B`, `26B-A4B`, `EmbeddingGemma 2`, & MTP details)
 - [Inference Engine Internals](docs/engine-internals.md) (end-to-end pipeline & module walkthrough)
 - [Performance Engineering](docs/performance.md) (AVX2+FMA+F16C & ARM NEON CPU, CUDA Graphs & coalesced SMEM, Apple Metal, Vulkan shaders, benchmarks)
