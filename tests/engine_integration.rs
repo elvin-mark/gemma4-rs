@@ -209,9 +209,9 @@ fn cpu_and_gpu_backends_match_if_gpu_available() {
         );
     }
 
-    // 4. RMSNorm (rows * dim >= 4096) with & without weight
+    // 4. RMSNorm (rows * dim >= 65536) with & without weight
     for with_w in [false, true] {
-        let (rows, dim) = (16, 2816);
+        let (rows, dim) = (32, 2816);
         let x: Vec<f32> = (0..rows * dim)
             .map(|i| ((i as f32) * 0.013).sin())
             .collect();
@@ -227,9 +227,9 @@ fn cpu_and_gpu_backends_match_if_gpu_available() {
         );
     }
 
-    // 5. GeGLU (len >= 4096)
+    // 5. GeGLU (len >= 65536)
     {
-        let len = 8192;
+        let len = 65_536;
         let g: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.01).sin() * 2.0).collect();
         let u: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.02).cos()).collect();
         check(
@@ -275,6 +275,166 @@ fn cpu_and_gpu_backends_match_if_gpu_available() {
                 head_dim,
             ),
             1e-4,
+        );
+    }
+
+    // 7. All quantized matvec formats (F16, BF16, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K)
+    for qtype in [
+        GgmlType::F16,
+        GgmlType::BF16,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+    ] {
+        let (m, n, k) = (3, 37, 256);
+        let rb = qtype.row_bytes(k);
+        let ts = qtype.type_size();
+        let mut raw = vec![0u8; n * rb];
+        for (i, b) in raw.iter_mut().enumerate() {
+            let off = i % ts;
+            *b = match qtype {
+                GgmlType::BF16 => {
+                    if off == 1 {
+                        0x3F
+                    } else {
+                        ((i * 17 + 3) & 0xFF) as u8
+                    }
+                }
+                GgmlType::F16 => {
+                    if off == 1 {
+                        0x38
+                    } else {
+                        ((i * 19 + 5) & 0xFF) as u8
+                    }
+                }
+                GgmlType::Q4K | GgmlType::Q5K => match off {
+                    0 | 2 => 0x00,
+                    1 | 3 => 0x34,
+                    _ => ((i * 29 + 11) & 0xFF) as u8,
+                },
+                GgmlType::Q6K => match off {
+                    208 => 0x00,
+                    209 => 0x34,
+                    _ => ((i * 23 + 9) & 0xFF) as u8,
+                },
+                _ => match off {
+                    0 | 2 => 0x00,
+                    1 | 3 => 0x34,
+                    _ => ((i * 31 + 7) & 0xFF) as u8,
+                },
+            };
+        }
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.25)
+            .collect();
+        let w_cpu = WeightMatrix::from_quantized(n, k, qtype, raw.clone(), &cpu).unwrap();
+        let w_gpu = WeightMatrix::from_quantized(n, k, qtype, raw, &gpu).unwrap();
+        check(
+            &format!("quant_{qtype:?}(3x37x256)"),
+            &cpu.linear(&x, &w_cpu, None, m),
+            &gpu.linear(&x, &w_gpu, None, m),
+            5e-3,
+        );
+    }
+
+    // 8. Fused dense MLP (`mlp_geglu`) & Fused MoE top-K (`moe_top_k`)
+    {
+        let (hidden, inter) = (256, 128);
+        let mk_q4 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; rows * GgmlType::Q4_0.row_bytes(cols)];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = match i % 18 {
+                    0 => 0x00,
+                    1 => 0x34,
+                    _ => ((i * 37 + seed) & 0xFF) as u8,
+                };
+            }
+            raw
+        };
+        let g_raw = mk_q4(inter, hidden, 11);
+        let u_raw = mk_q4(inter, hidden, 23);
+        let d_raw = mk_q4(hidden, inter, 37);
+        let g_cpu =
+            WeightMatrix::from_quantized(inter, hidden, GgmlType::Q4_0, g_raw.clone(), &cpu)
+                .unwrap();
+        let u_cpu =
+            WeightMatrix::from_quantized(inter, hidden, GgmlType::Q4_0, u_raw.clone(), &cpu)
+                .unwrap();
+        let d_cpu =
+            WeightMatrix::from_quantized(hidden, inter, GgmlType::Q4_0, d_raw.clone(), &cpu)
+                .unwrap();
+        let g_gpu =
+            WeightMatrix::from_quantized(inter, hidden, GgmlType::Q4_0, g_raw, &gpu).unwrap();
+        let u_gpu =
+            WeightMatrix::from_quantized(inter, hidden, GgmlType::Q4_0, u_raw, &gpu).unwrap();
+        let d_gpu =
+            WeightMatrix::from_quantized(hidden, inter, GgmlType::Q4_0, d_raw, &gpu).unwrap();
+        let x: Vec<f32> = (0..3 * hidden)
+            .map(|i| ((i as f32) * 0.03).sin() * 0.5)
+            .collect();
+        check(
+            "fused_mlp_geglu(m=3)",
+            &cpu.mlp_geglu(&x, &g_cpu, &u_cpu, &d_cpu, 3, false),
+            &gpu.mlp_geglu(&x, &g_gpu, &u_gpu, &d_gpu, 3, false),
+            2e-3,
+        );
+
+        let (num_exp, moe_inter) = (16, 64);
+        let gu_raw = mk_q4(num_exp * 2 * moe_inter, hidden, 41);
+        let dn_raw = mk_q4(num_exp * hidden, moe_inter, 53);
+        let gu_cpu = WeightMatrix::from_quantized_packed_slices(
+            num_exp,
+            2 * moe_inter,
+            hidden,
+            GgmlType::Q4_0,
+            &gu_raw,
+            &cpu,
+        )
+        .unwrap();
+        let dn_cpu = WeightMatrix::from_quantized_packed_slices(
+            num_exp,
+            hidden,
+            moe_inter,
+            GgmlType::Q4_0,
+            &dn_raw,
+            &cpu,
+        )
+        .unwrap();
+        let gu_gpu = WeightMatrix::from_quantized_packed_slices(
+            num_exp,
+            2 * moe_inter,
+            hidden,
+            GgmlType::Q4_0,
+            &gu_raw,
+            &gpu,
+        )
+        .unwrap();
+        let dn_gpu = WeightMatrix::from_quantized_packed_slices(
+            num_exp,
+            hidden,
+            moe_inter,
+            GgmlType::Q4_0,
+            &dn_raw,
+            &gpu,
+        )
+        .unwrap();
+        let x_tok: Vec<f32> = (0..hidden)
+            .map(|i| ((i as f32) * 0.05).cos() * 0.5)
+            .collect();
+        let exp_ids = [1u32, 4, 9, 15];
+        let exp_wts = [0.4f32, 0.3, 0.2, 0.1];
+        check(
+            "fused_moe_top_k(k=4)",
+            &cpu.moe_top_k(
+                &x_tok, &gu_cpu, &dn_cpu, &exp_ids, &exp_wts, moe_inter, false,
+            ),
+            &gpu.moe_top_k(
+                &x_tok, &gu_gpu, &dn_gpu, &exp_ids, &exp_wts, moe_inter, false,
+            ),
+            2e-3,
         );
     }
 }

@@ -5,8 +5,9 @@
 //! - Compiles embedded CUDA C kernels at startup for the GPU's exact `compute_XX` architecture via NVRTC.
 //! - Stores weights directly in GPU VRAM (`cuMemAlloc_v2`) in compressed GGML quantized formats
 //!   (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
-//! - Uses warp-shuffle (`__shfl_down_sync`) reductions for memory-bandwidth-bound quantized decode
-//!   and 16x16 shared-memory tiled GEMM for F32 prefill.
+//! - Uses hardware PTX `cvt.f32.f16`, 4-warp-per-block coalesced quantized GEMV/GEMM kernels,
+//!   fused on-GPU dense GeGLU MLP, fused on-GPU MoE top-K execution, and FlashAttention-style
+//!   warp-level vision attention.
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
@@ -176,10 +177,23 @@ impl Drop for CudaBuffer {
     }
 }
 
+/// Descriptor for a CUDA-resident linear projection weight (F32 or GGML quantized).
+#[derive(Clone, Copy)]
+pub struct CudaWeightDesc<'a> {
+    pub buf: &'a CudaBuffer,
+    pub byte_offset: usize,
+    /// `None` for F32, `Some((ggml_type_id, row_bytes))` for quantized.
+    pub quant: Option<(u32, usize)>,
+    pub out_features: usize,
+    pub in_features: usize,
+}
+
 struct CudaScratch {
     a: Option<CudaBuffer>,
     b: Option<CudaBuffer>,
     c: Option<CudaBuffer>,
+    d: Option<CudaBuffer>,
+    e: Option<CudaBuffer>,
 }
 
 pub struct CudaBackend {
@@ -193,6 +207,8 @@ pub struct CudaBackend {
     fn_rmsnorm: CUfunction,
     fn_geglu: CUfunction,
     fn_vision_attn: CUfunction,
+    fn_moe_gate_up_geglu: CUfunction,
+    fn_moe_down_reduce: CUfunction,
     lock: Mutex<CudaScratch>,
 }
 
@@ -260,6 +276,8 @@ impl CudaBackend {
             let fn_rmsnorm = get_fn("rmsnorm_f32")?;
             let fn_geglu = get_fn("geglu_f32")?;
             let fn_vision_attn = get_fn("vision_attn_f32")?;
+            let fn_moe_gate_up_geglu = get_fn("moe_gate_up_geglu_quant")?;
+            let fn_moe_down_reduce = get_fn("moe_down_reduce_quant")?;
 
             Ok(Self {
                 fns,
@@ -272,10 +290,14 @@ impl CudaBackend {
                 fn_rmsnorm,
                 fn_geglu,
                 fn_vision_attn,
+                fn_moe_gate_up_geglu,
+                fn_moe_down_reduce,
                 lock: Mutex::new(CudaScratch {
                     a: None,
                     b: None,
                     c: None,
+                    d: None,
+                    e: None,
                 }),
             })
         }
@@ -342,6 +364,102 @@ impl CudaBackend {
         Ok(slot.as_ref().unwrap().ptr)
     }
 
+    /// Internal device-to-device linear launch (no host sync/copy).
+    unsafe fn launch_linear_dev(
+        &self,
+        x_ptr: CUdeviceptr,
+        w: CudaWeightDesc<'_>,
+        y_ptr: CUdeviceptr,
+        m: usize,
+    ) -> Result<()> {
+        let mut a_arg = x_ptr;
+        let mut w_arg = w.buf.ptr + w.byte_offset as u64;
+        let mut c_arg = y_ptr;
+        let mut m_u = m as u32;
+        let mut n_u = w.out_features as u32;
+        let mut k_u = w.in_features as u32;
+
+        if let Some((qtype_id, row_bytes)) = w.quant {
+            let mut qt_u = qtype_id;
+            let mut rb_u = row_bytes as u32;
+            let mut params: [*mut c_void; 8] = [
+                &mut a_arg as *mut _ as *mut c_void,
+                &mut w_arg as *mut _ as *mut c_void,
+                &mut c_arg as *mut _ as *mut c_void,
+                &mut m_u as *mut _ as *mut c_void,
+                &mut n_u as *mut _ as *mut c_void,
+                &mut k_u as *mut _ as *mut c_void,
+                &mut qt_u as *mut _ as *mut c_void,
+                &mut rb_u as *mut _ as *mut c_void,
+            ];
+            check_cu(
+                (self.fns.cuLaunchKernel)(
+                    self.fn_matvec_quant,
+                    n_u.div_ceil(4),
+                    m_u,
+                    1,
+                    32,
+                    4,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(matvec_quant)",
+            )
+        } else if m == 1 {
+            let mut params: [*mut c_void; 5] = [
+                &mut a_arg as *mut _ as *mut c_void,
+                &mut w_arg as *mut _ as *mut c_void,
+                &mut c_arg as *mut _ as *mut c_void,
+                &mut n_u as *mut _ as *mut c_void,
+                &mut k_u as *mut _ as *mut c_void,
+            ];
+            check_cu(
+                (self.fns.cuLaunchKernel)(
+                    self.fn_matvec,
+                    n_u.div_ceil(4),
+                    1,
+                    1,
+                    32,
+                    4,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(matvec_f32)",
+            )
+        } else {
+            let mut params: [*mut c_void; 6] = [
+                &mut a_arg as *mut _ as *mut c_void,
+                &mut w_arg as *mut _ as *mut c_void,
+                &mut c_arg as *mut _ as *mut c_void,
+                &mut m_u as *mut _ as *mut c_void,
+                &mut n_u as *mut _ as *mut c_void,
+                &mut k_u as *mut _ as *mut c_void,
+            ];
+            check_cu(
+                (self.fns.cuLaunchKernel)(
+                    self.fn_matmul,
+                    n_u.div_ceil(16),
+                    m_u.div_ceil(16),
+                    1,
+                    16,
+                    16,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(matmul_f32)",
+            )
+        }
+    }
+
     pub fn matmul_nt_resident(
         &self,
         x: &[f32],
@@ -361,65 +479,19 @@ impl CudaBackend {
                 "cuMemcpyHtoD_v2",
             )?;
 
-            let mut a_arg = a_ptr;
-            let mut w_arg = w_gpu.ptr + w_byte_offset as u64;
-            let mut c_arg = c_ptr;
-            let mut m_u = m as u32;
-            let mut n_u = n as u32;
-            let mut k_u = k as u32;
+            self.launch_linear_dev(
+                a_ptr,
+                CudaWeightDesc {
+                    buf: w_gpu,
+                    byte_offset: w_byte_offset,
+                    quant: None,
+                    out_features: n,
+                    in_features: k,
+                },
+                c_ptr,
+                m,
+            )?;
 
-            if m == 1 {
-                let mut params: [*mut c_void; 5] = [
-                    &mut a_arg as *mut _ as *mut c_void,
-                    &mut w_arg as *mut _ as *mut c_void,
-                    &mut c_arg as *mut _ as *mut c_void,
-                    &mut n_u as *mut _ as *mut c_void,
-                    &mut k_u as *mut _ as *mut c_void,
-                ];
-                check_cu(
-                    (self.fns.cuLaunchKernel)(
-                        self.fn_matvec,
-                        n_u,
-                        1,
-                        1,
-                        32,
-                        1,
-                        1,
-                        0,
-                        ptr::null_mut(),
-                        params.as_mut_ptr(),
-                        ptr::null_mut(),
-                    ),
-                    "cuLaunchKernel(matvec_f32)",
-                )?;
-            } else {
-                let mut params: [*mut c_void; 6] = [
-                    &mut a_arg as *mut _ as *mut c_void,
-                    &mut w_arg as *mut _ as *mut c_void,
-                    &mut c_arg as *mut _ as *mut c_void,
-                    &mut m_u as *mut _ as *mut c_void,
-                    &mut n_u as *mut _ as *mut c_void,
-                    &mut k_u as *mut _ as *mut c_void,
-                ];
-                check_cu(
-                    (self.fns.cuLaunchKernel)(
-                        self.fn_matmul,
-                        n_u.div_ceil(16),
-                        m_u.div_ceil(16),
-                        1,
-                        16,
-                        16,
-                        1,
-                        0,
-                        ptr::null_mut(),
-                        params.as_mut_ptr(),
-                        ptr::null_mut(),
-                    ),
-                    "cuLaunchKernel(matmul_f32)",
-                )?;
-            }
-
-            check_cu((self.fns.cuCtxSynchronize)(), "cuCtxSynchronize")?;
             let mut out = vec![0.0f32; m * n];
             check_cu(
                 (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, c_ptr, m * n * 4),
@@ -451,47 +523,245 @@ impl CudaBackend {
                 "cuMemcpyHtoD_v2",
             )?;
 
-            let mut a_arg = a_ptr;
-            let mut w_arg = w_gpu.ptr + w_byte_offset as u64;
-            let mut c_arg = c_ptr;
-            let mut m_u = m as u32;
-            let mut n_u = n as u32;
-            let mut k_u = k as u32;
-            let mut qt_u = qtype_id;
-            let mut rb_u = row_bytes as u32;
-
-            let mut params: [*mut c_void; 8] = [
-                &mut a_arg as *mut _ as *mut c_void,
-                &mut w_arg as *mut _ as *mut c_void,
-                &mut c_arg as *mut _ as *mut c_void,
-                &mut m_u as *mut _ as *mut c_void,
-                &mut n_u as *mut _ as *mut c_void,
-                &mut k_u as *mut _ as *mut c_void,
-                &mut qt_u as *mut _ as *mut c_void,
-                &mut rb_u as *mut _ as *mut c_void,
-            ];
-            check_cu(
-                (self.fns.cuLaunchKernel)(
-                    self.fn_matvec_quant,
-                    n_u,
-                    m_u,
-                    1,
-                    32,
-                    1,
-                    1,
-                    0,
-                    ptr::null_mut(),
-                    params.as_mut_ptr(),
-                    ptr::null_mut(),
-                ),
-                "cuLaunchKernel(matvec_quant)",
+            self.launch_linear_dev(
+                a_ptr,
+                CudaWeightDesc {
+                    buf: w_gpu,
+                    byte_offset: w_byte_offset,
+                    quant: Some((qtype_id, row_bytes)),
+                    out_features: n,
+                    in_features: k,
+                },
+                c_ptr,
+                m,
             )?;
 
-            check_cu((self.fns.cuCtxSynchronize)(), "cuCtxSynchronize")?;
             let mut out = vec![0.0f32; m * n];
             check_cu(
                 (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, c_ptr, m * n * 4),
                 "cuMemcpyDtoH_v2",
+            )?;
+            Ok(out)
+        }
+    }
+
+    /// Fused on-GPU dense MLP: `down(act(gate(x)) * up(x))` in 1 HtoD + 4 chained launches + 1 DtoH.
+    /// Eliminates 3 PCIe round-trips and intermediate `intermediate_size` host transfers per layer!
+    pub fn mlp_geglu_resident(
+        &self,
+        x: &[f32],
+        gate_w: CudaWeightDesc<'_>,
+        up_w: CudaWeightDesc<'_>,
+        down_w: CudaWeightDesc<'_>,
+        m: usize,
+        is_silu: bool,
+    ) -> Result<Vec<f32>> {
+        let inter = gate_w.out_features;
+        let out_dim = down_w.out_features;
+        let mut scratch = self.lock.lock().unwrap();
+        unsafe {
+            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
+            let x_ptr = self.ensure_scratch(&mut scratch.a, x.len() * 4)?;
+            let g_ptr = self.ensure_scratch(&mut scratch.b, m * inter * 4)?;
+            let u_ptr = self.ensure_scratch(&mut scratch.c, m * inter * 4)?;
+            let act_ptr = self.ensure_scratch(&mut scratch.d, m * inter * 4)?;
+            let out_ptr = self.ensure_scratch(&mut scratch.e, m * out_dim * 4)?;
+
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(x_ptr, x.as_ptr() as *const c_void, x.len() * 4),
+                "cuMemcpyHtoD_v2(mlp_x)",
+            )?;
+
+            self.launch_linear_dev(x_ptr, gate_w, g_ptr, m)?;
+            self.launch_linear_dev(x_ptr, up_w, u_ptr, m)?;
+
+            let mut ga = g_ptr;
+            let mut ua = u_ptr;
+            let mut aa = act_ptr;
+            let mut len_u = (m * inter) as u32;
+            let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+            let mut gparams: [*mut c_void; 5] = [
+                &mut ga as *mut _ as *mut c_void,
+                &mut ua as *mut _ as *mut c_void,
+                &mut aa as *mut _ as *mut c_void,
+                &mut len_u as *mut _ as *mut c_void,
+                &mut mode_u as *mut _ as *mut c_void,
+            ];
+            check_cu(
+                (self.fns.cuLaunchKernel)(
+                    self.fn_geglu,
+                    len_u.div_ceil(128),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    gparams.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(geglu_f32)",
+            )?;
+
+            self.launch_linear_dev(act_ptr, down_w, out_ptr, m)?;
+
+            let mut out = vec![0.0f32; m * out_dim];
+            check_cu(
+                (self.fns.cuMemcpyDtoH_v2)(
+                    out.as_mut_ptr() as *mut c_void,
+                    out_ptr,
+                    m * out_dim * 4,
+                ),
+                "cuMemcpyDtoH_v2(mlp_out)",
+            )?;
+            Ok(out)
+        }
+    }
+
+    /// Fused on-GPU MoE top-K execution for a single token: runs ALL `top_k` selected experts
+    /// in just 2 GPU kernel launches (`moe_gate_up_geglu_quant` + `moe_down_reduce_quant`)
+    /// with 1 HtoD (`x`) and 1 DtoH (`out`), reducing 16 PCIe round-trips per layer to 1!
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_top_k_quantized_resident(
+        &self,
+        x_tok: &[f32],
+        gu_buf: &CudaBuffer,
+        gu_qtype: u32,
+        gu_row_bytes: usize,
+        gu_expert_stride: usize,
+        dn_buf: &CudaBuffer,
+        dn_qtype: u32,
+        dn_row_bytes: usize,
+        dn_expert_stride: usize,
+        expert_ids: &[u32],
+        expert_weights: &[f32],
+        hidden: usize,
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Result<Vec<f32>> {
+        let top_k = expert_ids.len();
+        debug_assert_eq!(expert_weights.len(), top_k);
+        debug_assert_eq!(x_tok.len(), hidden);
+
+        let mut scratch = self.lock.lock().unwrap();
+        unsafe {
+            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
+            let x_ptr = self.ensure_scratch(&mut scratch.a, hidden * 4)?;
+            let meta_bytes = top_k * 4 * 2; // ids[top_k] + weights[top_k]
+            let meta_ptr = self.ensure_scratch(&mut scratch.b, meta_bytes.max(64))?;
+            let act_ptr = self.ensure_scratch(&mut scratch.c, top_k * moe_inter * 4)?;
+            let out_ptr = self.ensure_scratch(&mut scratch.d, hidden * 4)?;
+
+            let ids_ptr = meta_ptr;
+            let wts_ptr = meta_ptr + (top_k * 4) as u64;
+
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(x_ptr, x_tok.as_ptr() as *const c_void, hidden * 4),
+                "cuMemcpyHtoD_v2(moe_x)",
+            )?;
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(
+                    ids_ptr,
+                    expert_ids.as_ptr() as *const c_void,
+                    top_k * 4,
+                ),
+                "cuMemcpyHtoD_v2(moe_ids)",
+            )?;
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(
+                    wts_ptr,
+                    expert_weights.as_ptr() as *const c_void,
+                    top_k * 4,
+                ),
+                "cuMemcpyHtoD_v2(moe_wts)",
+            )?;
+
+            // Kernel 1: fused gate+up+GeGLU for all top_k experts in parallel
+            let mut x_arg = x_ptr;
+            let mut wgu_arg = gu_buf.ptr;
+            let mut ids_arg = ids_ptr;
+            let mut act_arg = act_ptr;
+            let mut tk_u = top_k as u32;
+            let mut mi_u = moe_inter as u32;
+            let mut hid_u = hidden as u32;
+            let mut gqt_u = gu_qtype;
+            let mut grb_u = gu_row_bytes as u32;
+            let mut gstride_u = gu_expert_stride as u64;
+            let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+
+            let mut p1: [*mut c_void; 11] = [
+                &mut x_arg as *mut _ as *mut c_void,
+                &mut wgu_arg as *mut _ as *mut c_void,
+                &mut ids_arg as *mut _ as *mut c_void,
+                &mut act_arg as *mut _ as *mut c_void,
+                &mut tk_u as *mut _ as *mut c_void,
+                &mut mi_u as *mut _ as *mut c_void,
+                &mut hid_u as *mut _ as *mut c_void,
+                &mut gqt_u as *mut _ as *mut c_void,
+                &mut grb_u as *mut _ as *mut c_void,
+                &mut gstride_u as *mut _ as *mut c_void,
+                &mut mode_u as *mut _ as *mut c_void,
+            ];
+            check_cu(
+                (self.fns.cuLaunchKernel)(
+                    self.fn_moe_gate_up_geglu,
+                    mi_u.div_ceil(4),
+                    tk_u,
+                    1,
+                    32,
+                    4,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    p1.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(moe_gate_up_geglu_quant)",
+            )?;
+
+            // Kernel 2: fused down-projection + weighted sum across all top_k experts
+            let mut wdn_arg = dn_buf.ptr;
+            let mut wts_arg = wts_ptr;
+            let mut out_arg = out_ptr;
+            let mut dqt_u = dn_qtype;
+            let mut drb_u = dn_row_bytes as u32;
+            let mut dstride_u = dn_expert_stride as u64;
+
+            let mut p2: [*mut c_void; 11] = [
+                &mut act_arg as *mut _ as *mut c_void,
+                &mut wdn_arg as *mut _ as *mut c_void,
+                &mut ids_arg as *mut _ as *mut c_void,
+                &mut wts_arg as *mut _ as *mut c_void,
+                &mut out_arg as *mut _ as *mut c_void,
+                &mut tk_u as *mut _ as *mut c_void,
+                &mut hid_u as *mut _ as *mut c_void,
+                &mut mi_u as *mut _ as *mut c_void,
+                &mut dqt_u as *mut _ as *mut c_void,
+                &mut drb_u as *mut _ as *mut c_void,
+                &mut dstride_u as *mut _ as *mut c_void,
+            ];
+            check_cu(
+                (self.fns.cuLaunchKernel)(
+                    self.fn_moe_down_reduce,
+                    hid_u.div_ceil(4),
+                    1,
+                    1,
+                    32,
+                    4,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    p2.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(moe_down_reduce_quant)",
+            )?;
+
+            let mut out = vec![0.0f32; hidden];
+            check_cu(
+                (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, out_ptr, hidden * 4),
+                "cuMemcpyDtoH_v2(moe_out)",
             )?;
             Ok(out)
         }
@@ -555,7 +825,6 @@ impl CudaBackend {
                 ),
                 "cuLaunchKernel(rmsnorm_f32)",
             )?;
-            check_cu((self.fns.cuCtxSynchronize)(), "cuCtxSynchronize")?;
             let mut out = vec![0.0f32; x.len()];
             check_cu(
                 (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, c_ptr, x.len() * 4),
@@ -611,7 +880,6 @@ impl CudaBackend {
                 ),
                 "cuLaunchKernel(geglu_f32)",
             )?;
-            check_cu((self.fns.cuCtxSynchronize)(), "cuCtxSynchronize")?;
             let mut out = vec![0.0f32; len];
             check_cu(
                 (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, c_ptr, len * 4),
@@ -712,7 +980,6 @@ impl CudaBackend {
                 ),
                 "cuLaunchKernel(vision_attn_f32)",
             )?;
-            check_cu((self.fns.cuCtxSynchronize)(), "cuCtxSynchronize")?;
             let mut out = vec![0.0f32; q.len()];
             check_cu(
                 (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, o_ptr, q_bytes),
@@ -731,6 +998,8 @@ impl Drop for CudaBackend {
                 s.a = None;
                 s.b = None;
                 s.c = None;
+                s.d = None;
+                s.e = None;
             }
             let _ = (self.fns.cuModuleUnload)(self.module);
             let _ = (self.fns.cuCtxDestroy_v2)(self.ctx);
@@ -804,25 +1073,9 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ float f16_to_f32(unsigned short h) {
-    unsigned int sign = ((unsigned int)(h & 0x8000u)) << 16;
-    unsigned int exp  = (h >> 10) & 0x1Fu;
-    unsigned int mant = h & 0x03FFu;
-    unsigned int bits;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            bits = sign;
-        } else {
-            int e = -14;
-            while ((mant & 0x0400u) == 0u) { mant <<= 1; e -= 1; }
-            mant &= 0x03FFu;
-            bits = sign | ((unsigned int)(e + 127) << 23) | (mant << 13);
-        }
-    } else if (exp == 31u) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    return __uint_as_float(bits);
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
 }
 
 __device__ __forceinline__ float bf16_to_f32(unsigned short h) {
@@ -846,6 +1099,186 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const unsigned char* q, 
         *sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
         *mn = (q[j + 4] >> 4)  | ((q[j]     >> 6) << 4);
     }
+}
+
+// Coalesced warp-level quantized dot product between `xrow[K]` and `wrow[row_bytes]`.
+// All 32 lanes in a warp cooperate on the same row for 100% coalesced global memory reads.
+__device__ __forceinline__ float dot_quant_warp(
+    const float* __restrict__ xrow,
+    const unsigned char* __restrict__ wrow,
+    unsigned int K,
+    unsigned int qtype,
+    unsigned int tid
+) {
+    float sum = 0.0f;
+
+    if (qtype == 2u) {
+        // Q4_0: 16 lanes per 32-weight block -> 2 consecutive blocks per warp iteration (100% coalesced)
+        unsigned int nb = K / 32u;
+        unsigned int half = tid >> 4;
+        unsigned int l16 = tid & 15u;
+        for (unsigned int b = half; b < nb; b += 2u) {
+            const unsigned char* blk = wrow + (size_t)b * 18u;
+            float d = f16_to_f32(read_u16(blk));
+            unsigned char q = blk[2u + l16];
+            const float* xb = xrow + b * 32u;
+            float v0 = (float)((int)(q & 0xFu) - 8);
+            float v1 = (float)((int)(q >> 4) - 8);
+            float bsum = fmaf(xb[l16], v0, xb[l16 + 16u] * v1);
+            sum = fmaf(bsum, d, sum);
+        }
+    } else if (qtype == 8u) {
+        // Q8_0: all 32 lanes cooperate on 1 32-weight block (32 contiguous bytes + 32 contiguous floats)
+        unsigned int nb = K / 32u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 34u;
+            float d = (tid == 0u) ? f16_to_f32(read_u16(blk)) : 0.0f;
+            d = __shfl_sync(0xFFFFFFFFu, d, 0);
+            signed char q = (signed char)blk[2u + tid];
+            sum = fmaf(xrow[b * 32u + tid] * (float)q, d, sum);
+        }
+    } else if (qtype == 1u) {
+        // F16: 32 lanes stride by 32 (64 contiguous bytes per transaction)
+        const unsigned short* wp = (const unsigned short*)wrow;
+        for (unsigned int k = tid; k < K; k += 32u) {
+            sum = fmaf(xrow[k], f16_to_f32(wp[k]), sum);
+        }
+    } else if (qtype == 30u) {
+        // BF16: 32 lanes stride by 32
+        const unsigned short* wp = (const unsigned short*)wrow;
+        for (unsigned int k = tid; k < K; k += 32u) {
+            sum = fmaf(xrow[k], bf16_to_f32(wp[k]), sum);
+        }
+    } else if (qtype == 3u) {
+        // Q4_1: 16 lanes per block
+        unsigned int nb = K / 32u;
+        unsigned int half = tid >> 4;
+        unsigned int l16 = tid & 15u;
+        for (unsigned int b = half; b < nb; b += 2u) {
+            const unsigned char* blk = wrow + (size_t)b * 20u;
+            float d = f16_to_f32(read_u16(blk));
+            float m = f16_to_f32(read_u16(blk + 2u));
+            unsigned char q = blk[4u + l16];
+            const float* xb = xrow + b * 32u;
+            sum = fmaf(xb[l16], (float)(q & 0xFu) * d + m, sum);
+            sum = fmaf(xb[l16 + 16u], (float)(q >> 4) * d + m, sum);
+        }
+    } else if (qtype == 6u) {
+        // Q5_0: 16 lanes per block
+        unsigned int nb = K / 32u;
+        unsigned int half = tid >> 4;
+        unsigned int l16 = tid & 15u;
+        for (unsigned int b = half; b < nb; b += 2u) {
+            const unsigned char* blk = wrow + (size_t)b * 22u;
+            float d = f16_to_f32(read_u16(blk));
+            unsigned int qh = read_u32(blk + 2u);
+            unsigned char q = blk[6u + l16];
+            const float* xb = xrow + b * 32u;
+            unsigned int xh0 = ((qh >> l16) & 1u) << 4;
+            unsigned int xh1 = ((qh >> (l16 + 16u)) & 1u) << 4;
+            float bsum = fmaf(
+                xb[l16],
+                (float)((int)((q & 0xFu) | xh0) - 16),
+                xb[l16 + 16u] * (float)((int)((q >> 4) | xh1) - 16)
+            );
+            sum = fmaf(bsum, d, sum);
+        }
+    } else if (qtype == 7u) {
+        // Q5_1: 16 lanes per block
+        unsigned int nb = K / 32u;
+        unsigned int half = tid >> 4;
+        unsigned int l16 = tid & 15u;
+        for (unsigned int b = half; b < nb; b += 2u) {
+            const unsigned char* blk = wrow + (size_t)b * 24u;
+            float d = f16_to_f32(read_u16(blk));
+            float m = f16_to_f32(read_u16(blk + 2u));
+            unsigned int qh = read_u32(blk + 4u);
+            unsigned char q = blk[8u + l16];
+            const float* xb = xrow + b * 32u;
+            unsigned int xh0 = ((qh >> l16) & 1u) << 4;
+            unsigned int xh1 = ((qh >> (l16 + 16u)) & 1u) << 4;
+            sum = fmaf(xb[l16], (float)((q & 0xFu) | xh0) * d + m, sum);
+            sum = fmaf(xb[l16 + 16u], (float)((q >> 4) | xh1) * d + m, sum);
+        }
+    } else if (qtype == 12u) {
+        // Q4_K: 32 lanes cooperate on each 256-weight super-block (32 contiguous bytes per group)
+        unsigned int nb = K / 256u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 144u;
+            float d = f16_to_f32(read_u16(blk));
+            float dmin = f16_to_f32(read_u16(blk + 2u));
+            const unsigned char* scales = blk + 4u;
+            const unsigned char* qs = blk + 16u;
+            const float* xb = xrow + b * 256u;
+            for (int g = 0; g < 4; ++g) {
+                unsigned char sc1, m1, sc2, m2;
+                get_scale_min_k4(g * 2, scales, &sc1, &m1);
+                get_scale_min_k4(g * 2 + 1, scales, &sc2, &m2);
+                float d1 = d * sc1, min1 = dmin * m1;
+                float d2 = d * sc2, min2 = dmin * m2;
+                unsigned char q = qs[g * 32 + tid];
+                int j = g * 64;
+                sum = fmaf(xb[j + tid], d1 * (q & 0xFu) - min1, sum);
+                sum = fmaf(xb[j + 32 + tid], d2 * (q >> 4) - min2, sum);
+            }
+        }
+    } else if (qtype == 13u) {
+        // Q5_K: 32 lanes cooperate on each 256-weight super-block
+        unsigned int nb = K / 256u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 176u;
+            float d = f16_to_f32(read_u16(blk));
+            float dmin = f16_to_f32(read_u16(blk + 2u));
+            const unsigned char* scales = blk + 4u;
+            const unsigned char* qh = blk + 16u;
+            const unsigned char* qs = blk + 48u;
+            const float* xb = xrow + b * 256u;
+            unsigned char qhb = qh[tid];
+            unsigned char u1 = 1u, u2 = 2u;
+            for (int g = 0; g < 4; ++g) {
+                unsigned char sc1, m1, sc2, m2;
+                get_scale_min_k4(g * 2, scales, &sc1, &m1);
+                get_scale_min_k4(g * 2 + 1, scales, &sc2, &m2);
+                float d1 = d * sc1, min1 = dmin * m1;
+                float d2 = d * sc2, min2 = dmin * m2;
+                unsigned char q = qs[g * 32 + tid];
+                unsigned char h1 = (qhb & u1) ? 16u : 0u;
+                unsigned char h2 = (qhb & u2) ? 16u : 0u;
+                int j = g * 64;
+                sum = fmaf(xb[j + tid], d1 * ((q & 0xFu) + h1) - min1, sum);
+                sum = fmaf(xb[j + 32 + tid], d2 * ((q >> 4) + h2) - min2, sum);
+                u1 <<= 2; u2 <<= 2;
+            }
+        }
+    } else if (qtype == 14u) {
+        // Q6_K: 32 lanes cooperate on each 256-weight super-block
+        unsigned int nb = K / 256u;
+        int is = (int)(tid >> 4);
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 210u;
+            const unsigned char* ql = blk;
+            const unsigned char* qh = blk + 128u;
+            const signed char* sc = (const signed char*)(blk + 192u);
+            float d = f16_to_f32(read_u16(blk + 208u));
+            const float* xb = xrow + b * 256u;
+            for (int n = 0; n < 256; n += 128) {
+                unsigned char qhb = qh[tid];
+                unsigned char ql0 = ql[tid];
+                unsigned char ql1 = ql[tid + 32u];
+                int q1 = (int)((ql0 & 0xFu) | ((qhb & 3u) << 4)) - 32;
+                int q2 = (int)((ql1 & 0xFu) | (((qhb >> 2) & 3u) << 4)) - 32;
+                int q3 = (int)((ql0 >> 4) | (((qhb >> 4) & 3u) << 4)) - 32;
+                int q4 = (int)((ql1 >> 4) | (((qhb >> 6) & 3u) << 4)) - 32;
+                sum = fmaf(xb[n + tid],       d * sc[is]     * q1, sum);
+                sum = fmaf(xb[n + tid + 32u], d * sc[is + 2] * q2, sum);
+                sum = fmaf(xb[n + tid + 64u], d * sc[is + 4] * q3, sum);
+                sum = fmaf(xb[n + tid + 96u], d * sc[is + 6] * q4, sum);
+                ql += 64; qh += 32; sc += 8;
+            }
+        }
+    }
+
+    return warp_sum(sum);
 }
 
 __global__ void matmul_f32(
@@ -882,7 +1315,7 @@ __global__ void matvec_f32(
     float* __restrict__ Y,
     unsigned int N, unsigned int K
 ) {
-    unsigned int row = blockIdx.x;
+    unsigned int row = blockIdx.x * 4u + threadIdx.y;
     if (row >= N) return;
     unsigned int tid = threadIdx.x;
     const float* wrow = W + (size_t)row * K;
@@ -901,182 +1334,83 @@ __global__ void matvec_quant(
     unsigned int M, unsigned int N, unsigned int K,
     unsigned int qtype, unsigned int row_bytes
 ) {
-    unsigned int row = blockIdx.x;
+    unsigned int row = blockIdx.x * 4u + threadIdx.y;
     unsigned int m_idx = blockIdx.y;
     if (row >= N || m_idx >= M) return;
 
     unsigned int tid = threadIdx.x;
     const float* xrow = X + (size_t)m_idx * K;
     const unsigned char* wrow = W + (size_t)row * row_bytes;
-    float sum = 0.0f;
+    float sum = dot_quant_warp(xrow, wrow, K, qtype, tid);
+    if (tid == 0u) Y[(size_t)m_idx * N + row] = sum;
+}
 
-    if (qtype == 1u) {
-        for (unsigned int k = tid; k < K; k += 32u) {
-            sum = fmaf(xrow[k], f16_to_f32(read_u16(wrow + k * 2u)), sum);
+// Fused MoE gate+up+GeGLU for all top_k selected experts in a single launch.
+__global__ void moe_gate_up_geglu_quant(
+    const float* __restrict__ X,
+    const unsigned char* __restrict__ W_gu,
+    const unsigned int* __restrict__ exp_ids,
+    float* __restrict__ Out_act,
+    unsigned int top_k,
+    unsigned int moe_inter,
+    unsigned int hidden,
+    unsigned int qtype,
+    unsigned int row_bytes,
+    unsigned long long expert_stride,
+    unsigned int mode
+) {
+    unsigned int r = blockIdx.x * 4u + threadIdx.y;
+    unsigned int k_idx = blockIdx.y;
+    if (r >= moe_inter || k_idx >= top_k) return;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int exp_id = exp_ids[k_idx];
+    const unsigned char* w_exp = W_gu + (size_t)exp_id * (size_t)expert_stride;
+    float g = dot_quant_warp(X, w_exp + (size_t)r * row_bytes, hidden, qtype, tid);
+    float u = dot_quant_warp(X, w_exp + (size_t)(r + moe_inter) * row_bytes, hidden, qtype, tid);
+    if (tid == 0u) {
+        float act;
+        if (mode == 0u) {
+            const float c = 0.7978845608028654f;
+            act = 0.5f * g * (1.0f + tanhf(c * (g + 0.044715f * g * g * g)));
+        } else {
+            act = g / (1.0f + expf(-g));
         }
-    } else if (qtype == 30u) {
-        for (unsigned int k = tid; k < K; k += 32u) {
-            sum = fmaf(xrow[k], bf16_to_f32(read_u16(wrow + k * 2u)), sum);
-        }
-    } else if (qtype == 8u) {
-        unsigned int nb = K / 32u;
-        for (unsigned int b = tid; b < nb; b += 32u) {
-            const unsigned char* blk = wrow + b * 34u;
-            float d = f16_to_f32(read_u16(blk));
-            const signed char* qs = (const signed char*)(blk + 2u);
-            const float* xb = xrow + b * 32u;
-            float bsum = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) bsum = fmaf(xb[i], (float)qs[i], bsum);
-            sum = fmaf(bsum, d, sum);
-        }
-    } else if (qtype == 2u) {
-        unsigned int nb = K / 32u;
-        for (unsigned int b = tid; b < nb; b += 32u) {
-            const unsigned char* blk = wrow + b * 18u;
-            float d = f16_to_f32(read_u16(blk));
-            const unsigned char* qs = blk + 2u;
-            const float* xb = xrow + b * 32u;
-            float bsum = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                unsigned char q = qs[i];
-                bsum = fmaf(xb[i], (float)((int)(q & 0xFu) - 8), bsum);
-                bsum = fmaf(xb[i + 16], (float)((int)(q >> 4) - 8), bsum);
-            }
-            sum = fmaf(bsum, d, sum);
-        }
-    } else if (qtype == 3u) {
-        unsigned int nb = K / 32u;
-        for (unsigned int b = tid; b < nb; b += 32u) {
-            const unsigned char* blk = wrow + b * 20u;
-            float d = f16_to_f32(read_u16(blk));
-            float m = f16_to_f32(read_u16(blk + 2u));
-            const unsigned char* qs = blk + 4u;
-            const float* xb = xrow + b * 32u;
-            for (int i = 0; i < 16; ++i) {
-                unsigned char q = qs[i];
-                sum = fmaf(xb[i], (float)(q & 0xFu) * d + m, sum);
-                sum = fmaf(xb[i + 16], (float)(q >> 4) * d + m, sum);
-            }
-        }
-    } else if (qtype == 6u) {
-        unsigned int nb = K / 32u;
-        for (unsigned int b = tid; b < nb; b += 32u) {
-            const unsigned char* blk = wrow + b * 22u;
-            float d = f16_to_f32(read_u16(blk));
-            unsigned int qh = read_u32(blk + 2u);
-            const unsigned char* qs = blk + 6u;
-            const float* xb = xrow + b * 32u;
-            float bsum = 0.0f;
-            for (int i = 0; i < 16; ++i) {
-                unsigned char q = qs[i];
-                unsigned int xh0 = ((qh >> i) & 1u) << 4;
-                unsigned int xh1 = ((qh >> (i + 16)) & 1u) << 4;
-                bsum = fmaf(xb[i], (float)((int)((q & 0xFu) | xh0) - 16), bsum);
-                bsum = fmaf(xb[i + 16], (float)((int)((q >> 4) | xh1) - 16), bsum);
-            }
-            sum = fmaf(bsum, d, sum);
-        }
-    } else if (qtype == 7u) {
-        unsigned int nb = K / 32u;
-        for (unsigned int b = tid; b < nb; b += 32u) {
-            const unsigned char* blk = wrow + b * 24u;
-            float d = f16_to_f32(read_u16(blk));
-            float m = f16_to_f32(read_u16(blk + 2u));
-            unsigned int qh = read_u32(blk + 4u);
-            const unsigned char* qs = blk + 8u;
-            const float* xb = xrow + b * 32u;
-            for (int i = 0; i < 16; ++i) {
-                unsigned char q = qs[i];
-                unsigned int xh0 = ((qh >> i) & 1u) << 4;
-                unsigned int xh1 = ((qh >> (i + 16)) & 1u) << 4;
-                sum = fmaf(xb[i], (float)((q & 0xFu) | xh0) * d + m, sum);
-                sum = fmaf(xb[i + 16], (float)((q >> 4) | xh1) * d + m, sum);
-            }
-        }
-    } else if (qtype == 12u) {
-        unsigned int nb = K / 256u;
-        for (unsigned int b = tid; b < nb; b += 32u) {
-            const unsigned char* blk = wrow + b * 144u;
-            float d = f16_to_f32(read_u16(blk));
-            float dmin = f16_to_f32(read_u16(blk + 2u));
-            const unsigned char* scales = blk + 4u;
-            const unsigned char* qs = blk + 16u;
-            const float* xb = xrow + b * 256u;
-            int is = 0;
-            for (int j = 0; j < 256; j += 64) {
-                unsigned char sc1, m1, sc2, m2;
-                get_scale_min_k4(is, scales, &sc1, &m1);
-                get_scale_min_k4(is + 1, scales, &sc2, &m2);
-                float d1 = d * sc1, min1 = dmin * m1;
-                float d2 = d * sc2, min2 = dmin * m2;
-                for (int l = 0; l < 32; ++l) {
-                    unsigned char q = qs[l];
-                    sum = fmaf(xb[j + l], d1 * (q & 0xFu) - min1, sum);
-                    sum = fmaf(xb[j + 32 + l], d2 * (q >> 4) - min2, sum);
-                }
-                qs += 32;
-                is += 2;
-            }
-        }
-    } else if (qtype == 13u) {
-        unsigned int nb = K / 256u;
-        for (unsigned int b = tid; b < nb; b += 32u) {
-            const unsigned char* blk = wrow + b * 176u;
-            float d = f16_to_f32(read_u16(blk));
-            float dmin = f16_to_f32(read_u16(blk + 2u));
-            const unsigned char* scales = blk + 4u;
-            const unsigned char* qh = blk + 16u;
-            const unsigned char* qs = blk + 48u;
-            const float* xb = xrow + b * 256u;
-            int is = 0;
-            unsigned char u1 = 1, u2 = 2;
-            for (int j = 0; j < 256; j += 64) {
-                unsigned char sc1, m1, sc2, m2;
-                get_scale_min_k4(is, scales, &sc1, &m1);
-                get_scale_min_k4(is + 1, scales, &sc2, &m2);
-                float d1 = d * sc1, min1 = dmin * m1;
-                float d2 = d * sc2, min2 = dmin * m2;
-                for (int l = 0; l < 32; ++l) {
-                    unsigned char q = qs[l];
-                    unsigned char h1 = (qh[l] & u1) ? 16 : 0;
-                    unsigned char h2 = (qh[l] & u2) ? 16 : 0;
-                    sum = fmaf(xb[j + l], d1 * ((q & 0xFu) + h1) - min1, sum);
-                    sum = fmaf(xb[j + 32 + l], d2 * ((q >> 4) + h2) - min2, sum);
-                }
-                qs += 32; is += 2; u1 <<= 2; u2 <<= 2;
-            }
-        }
-    } else if (qtype == 14u) {
-        unsigned int nb = K / 256u;
-        for (unsigned int b = tid; b < nb; b += 32u) {
-            const unsigned char* blk = wrow + b * 210u;
-            const unsigned char* ql = blk;
-            const unsigned char* qh = blk + 128u;
-            const signed char* sc = (const signed char*)(blk + 192u);
-            float d = f16_to_f32(read_u16(blk + 208u));
-            const float* xb = xrow + b * 256u;
-            for (int n = 0; n < 256; n += 128) {
-                for (int l = 0; l < 32; ++l) {
-                    int is = l / 16;
-                    unsigned char qhb = qh[l];
-                    int q1 = (int)((ql[l] & 0xFu) | ((qhb & 3u) << 4)) - 32;
-                    int q2 = (int)((ql[l + 32] & 0xFu) | (((qhb >> 2) & 3u) << 4)) - 32;
-                    int q3 = (int)((ql[l] >> 4) | (((qhb >> 4) & 3u) << 4)) - 32;
-                    int q4 = (int)((ql[l + 32] >> 4) | (((qhb >> 6) & 3u) << 4)) - 32;
-                    sum = fmaf(xb[n + l],      d * sc[is]     * q1, sum);
-                    sum = fmaf(xb[n + l + 32], d * sc[is + 2] * q2, sum);
-                    sum = fmaf(xb[n + l + 64], d * sc[is + 4] * q3, sum);
-                    sum = fmaf(xb[n + l + 96], d * sc[is + 6] * q4, sum);
-                }
-                ql += 64; qh += 32; sc += 8;
-            }
+        Out_act[(size_t)k_idx * moe_inter + r] = act * u;
+    }
+}
+
+// Fused MoE down-projection + weighted sum across all top_k selected experts.
+__global__ void moe_down_reduce_quant(
+    const float* __restrict__ Act,
+    const unsigned char* __restrict__ W_dn,
+    const unsigned int* __restrict__ exp_ids,
+    const float* __restrict__ exp_weights,
+    float* __restrict__ Out,
+    unsigned int top_k,
+    unsigned int hidden,
+    unsigned int moe_inter,
+    unsigned int qtype,
+    unsigned int row_bytes,
+    unsigned long long expert_stride
+) {
+    unsigned int row = blockIdx.x * 4u + threadIdx.y;
+    if (row >= hidden) return;
+
+    unsigned int tid = threadIdx.x;
+    float total = 0.0f;
+    for (unsigned int k_idx = 0u; k_idx < top_k; ++k_idx) {
+        unsigned int exp_id = exp_ids[k_idx];
+        const unsigned char* wrow = W_dn + (size_t)exp_id * (size_t)expert_stride + (size_t)row * row_bytes;
+        const float* xrow = Act + (size_t)k_idx * moe_inter;
+        float val = dot_quant_warp(xrow, wrow, moe_inter, qtype, tid);
+        if (tid == 0u) {
+            total = fmaf(val, exp_weights[k_idx], total);
         }
     }
-
-    sum = warp_sum(sum);
-    if (tid == 0u) Y[m_idx * N + row] = sum;
+    if (tid == 0u) {
+        Out[row] = total;
+    }
 }
 
 __global__ void rmsnorm_f32(

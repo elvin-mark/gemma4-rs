@@ -4,7 +4,7 @@ pub mod vulkan;
 
 use std::sync::Arc;
 
-use crate::backend::cuda::{CudaBackend, CudaBuffer};
+use crate::backend::cuda::{CudaBackend, CudaBuffer, CudaWeightDesc};
 use crate::backend::vulkan::{GpuBuffer, VulkanBackend};
 use crate::error::Result;
 use crate::formats::gguf::GgmlType;
@@ -50,6 +50,25 @@ pub struct WeightMatrix {
 }
 
 impl WeightMatrix {
+    fn cuda_desc(&self) -> Option<CudaWeightDesc<'_>> {
+        let GpuWeightBuf::Cuda { buf, byte_offset } = self.gpu_buf.as_ref()? else {
+            return None;
+        };
+        let quant = match &self.storage {
+            WeightStorage::F32(_) => None,
+            WeightStorage::Quantized { ggml_type, .. } => {
+                Some((*ggml_type as u32, ggml_type.row_bytes(self.in_features)))
+            }
+        };
+        Some(CudaWeightDesc {
+            buf,
+            byte_offset: *byte_offset,
+            quant,
+            out_features: self.out_features,
+            in_features: self.in_features,
+        })
+    }
+
     pub fn new(
         out_features: usize,
         in_features: usize,
@@ -308,7 +327,7 @@ impl Backend {
         match self {
             Backend::Cpu { .. } => cpu::rmsnorm(x, weight, rows, dim, eps),
             Backend::Cuda(cu) => {
-                if rows * dim >= 4096 {
+                if rows * dim >= 65_536 {
                     cu.rmsnorm(x, weight, rows, dim, eps).unwrap_or_else(|e| {
                         eprintln!("[CUDA fallback rmsnorm {rows}x{dim}]: {e}");
                         cpu::rmsnorm(x, weight, rows, dim, eps)
@@ -334,7 +353,7 @@ impl Backend {
         match self {
             Backend::Cpu { .. } => cpu::geglu(gate, up, is_silu),
             Backend::Cuda(cu) => {
-                if gate.len() >= 4096 {
+                if gate.len() >= 65_536 {
                     cu.geglu(gate, up, is_silu).unwrap_or_else(|e| {
                         eprintln!("[CUDA fallback geglu len={}]: {e}", gate.len());
                         cpu::geglu(gate, up, is_silu)
@@ -352,6 +371,125 @@ impl Backend {
                 }
             }
         }
+    }
+
+    /// Fused dense GeGLU MLP: `down(act(gate(x)) * up(x))`.
+    /// On CUDA, runs all 4 ops completely in VRAM with a single HtoD and DtoH transfer.
+    pub fn mlp_geglu(
+        &self,
+        x: &[f32],
+        gate_w: &WeightMatrix,
+        up_w: &WeightMatrix,
+        down_w: &WeightMatrix,
+        m: usize,
+        is_silu: bool,
+    ) -> Vec<f32> {
+        if let Backend::Cuda(cu) = self {
+            if let (Some(gd), Some(ud), Some(dd)) =
+                (gate_w.cuda_desc(), up_w.cuda_desc(), down_w.cuda_desc())
+            {
+                match cu.mlp_geglu_resident(x, gd, ud, dd, m, is_silu) {
+                    Ok(out) => return out,
+                    Err(e) => eprintln!("[CUDA fallback mlp_geglu m={m}]: {e}"),
+                }
+            }
+        }
+        let gate = self.linear(x, gate_w, None, m);
+        let up = self.linear(x, up_w, None, m);
+        let gated = self.geglu(&gate, &up, is_silu);
+        self.linear(&gated, down_w, None, m)
+    }
+
+    /// Fused MoE top-K expert block for a single token (`x_tok: [hidden]`).
+    /// On CUDA with contiguous quantized expert buffers, runs ALL `top_k` experts in just
+    /// 2 GPU launches (`moe_gate_up_geglu_quant` + `moe_down_reduce_quant`) with 1 round-trip!
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_top_k(
+        &self,
+        x_tok: &[f32],
+        gate_up_exps: &[WeightMatrix],
+        down_exps: &[WeightMatrix],
+        expert_ids: &[u32],
+        expert_weights: &[f32],
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Vec<f32> {
+        let hidden = x_tok.len();
+        if let Backend::Cuda(cu) = self {
+            if gate_up_exps.len() >= 2 && down_exps.len() >= 2 {
+                if let (
+                    Some(GpuWeightBuf::Cuda {
+                        buf: gu_buf0,
+                        byte_offset: gu_off0,
+                    }),
+                    Some(GpuWeightBuf::Cuda {
+                        buf: gu_buf1,
+                        byte_offset: gu_off1,
+                    }),
+                    Some(GpuWeightBuf::Cuda {
+                        buf: dn_buf0,
+                        byte_offset: dn_off0,
+                    }),
+                    Some(GpuWeightBuf::Cuda {
+                        buf: dn_buf1,
+                        byte_offset: dn_off1,
+                    }),
+                    WeightStorage::Quantized {
+                        ggml_type: gu_qt, ..
+                    },
+                    WeightStorage::Quantized {
+                        ggml_type: dn_qt, ..
+                    },
+                ) = (
+                    &gate_up_exps[0].gpu_buf,
+                    &gate_up_exps[1].gpu_buf,
+                    &down_exps[0].gpu_buf,
+                    &down_exps[1].gpu_buf,
+                    &gate_up_exps[0].storage,
+                    &down_exps[0].storage,
+                ) {
+                    if Arc::ptr_eq(gu_buf0, gu_buf1)
+                        && Arc::ptr_eq(dn_buf0, dn_buf1)
+                        && *gu_off0 == 0
+                        && *dn_off0 == 0
+                        && *gu_off1 > 0
+                        && *dn_off1 > 0
+                    {
+                        match cu.moe_top_k_quantized_resident(
+                            x_tok,
+                            gu_buf0,
+                            *gu_qt as u32,
+                            gu_qt.row_bytes(hidden),
+                            *gu_off1,
+                            dn_buf0,
+                            *dn_qt as u32,
+                            dn_qt.row_bytes(moe_inter),
+                            *dn_off1,
+                            expert_ids,
+                            expert_weights,
+                            hidden,
+                            moe_inter,
+                            is_silu,
+                        ) {
+                            Ok(out) => return out,
+                            Err(e) => eprintln!("[CUDA fallback moe_top_k]: {e}"),
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut dst = vec![0.0f32; hidden];
+        for (&exp_id, &w) in expert_ids.iter().zip(expert_weights.iter()) {
+            let e = exp_id as usize;
+            let gu = self.linear(x_tok, &gate_up_exps[e], None, 1);
+            let gate = &gu[..moe_inter];
+            let up = &gu[moe_inter..];
+            let act = self.geglu(gate, up, is_silu);
+            let exp_out = self.linear(&act, &down_exps[e], None, 1);
+            cpu::axpy_f32(&mut dst, &exp_out, w);
+        }
+        dst
     }
 
     /// Bidirectional vision self-attention (`scaling = 1.0`) with padding mask.

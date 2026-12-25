@@ -355,10 +355,14 @@ impl Gemma4MtpDrafter {
             // GeGLU MLP
             let residual = hidden_states.clone();
             let mlp_in = backend.rmsnorm(&hidden_states, Some(&layer.ffn_norm), seq_len, d, eps);
-            let gate = backend.linear(&mlp_in, &layer.gate_proj, None, seq_len);
-            let up = backend.linear(&mlp_in, &layer.up_proj, None, seq_len);
-            let gated = backend.geglu(&gate, &up, false);
-            let ff_out = backend.linear(&gated, &layer.down_proj, None, seq_len);
+            let ff_out = backend.mlp_geglu(
+                &mlp_in,
+                &layer.gate_proj,
+                &layer.up_proj,
+                &layer.down_proj,
+                seq_len,
+                false,
+            );
             let ff_normed = backend.rmsnorm(&ff_out, Some(&layer.post_ffw_norm), seq_len, d, eps);
             for i in 0..hidden_states.len() {
                 hidden_states[i] = residual[i] + ff_normed[i];

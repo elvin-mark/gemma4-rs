@@ -1,6 +1,6 @@
 //! Gemma 4 Text Decoder (`Gemma4TextModel`) with PLE, KV Sharing, Sliding Window, Proportional RoPE, and MoE.
 
-use crate::backend::cpu::{dot_f32, gelu_pytorch_tanh, silu, softmax_inplace};
+use crate::backend::cpu::{axpy_f32, dot_f32, gelu_pytorch_tanh, silu, softmax_inplace};
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::Result;
 use crate::formats::gguf::{dequantize_row, GgmlType, GgufFile};
@@ -820,10 +820,14 @@ impl Gemma4TextModel {
                 hidden,
                 eps,
             );
-            let gate = backend.linear(&mlp_in, &layer.mlp.gate_proj, None, seq_len);
-            let up = backend.linear(&mlp_in, &layer.mlp.up_proj, None, seq_len);
-            let gated = backend.geglu(&gate, &up, is_silu);
-            let mut ff_out = backend.linear(&gated, &layer.mlp.down_proj, None, seq_len);
+            let mut ff_out = backend.mlp_geglu(
+                &mlp_in,
+                &layer.mlp.gate_proj,
+                &layer.mlp.up_proj,
+                &layer.mlp.down_proj,
+                seq_len,
+                is_silu,
+            );
 
             if let Some(moe) = &layer.moe {
                 let h1 = backend.rmsnorm(&ff_out, Some(&moe.post_ff_norm_1), seq_len, hidden, eps);
@@ -996,9 +1000,7 @@ impl Gemma4TextModel {
                     }
                     let v_vec = &kv.v[(ki * num_kv_heads + kvh) * head_dim
                         ..(ki * num_kv_heads + kvh + 1) * head_dim];
-                    for d in 0..head_dim {
-                        o_vec[d] += w * v_vec[d];
-                    }
+                    axpy_f32(o_vec, v_vec, w);
                 }
             }
         }
@@ -1044,19 +1046,21 @@ impl Gemma4TextModel {
 
             let weight_sum: f32 = indexed.iter().map(|(_, p)| *p).sum();
             let x_tok = &x2[t * hidden..(t + 1) * hidden];
-            let dst = &mut out[t * hidden..(t + 1) * hidden];
-
-            for (expert_idx, prob) in indexed {
-                let w = (prob / weight_sum) * moe.per_expert_scale[expert_idx];
-                let gu = backend.linear(x_tok, &moe.gate_up_exps[expert_idx], None, 1);
-                let gate = &gu[..moe.moe_inter];
-                let up = &gu[moe.moe_inter..];
-                let act = backend.geglu(gate, up, is_silu);
-                let exp_out = backend.linear(&act, &moe.down_exps[expert_idx], None, 1);
-                for d in 0..hidden {
-                    dst[d] += w * exp_out[d];
-                }
-            }
+            let exp_ids: Vec<u32> = indexed.iter().map(|&(idx, _)| idx as u32).collect();
+            let exp_wts: Vec<f32> = indexed
+                .iter()
+                .map(|&(idx, p)| (p / weight_sum) * moe.per_expert_scale[idx])
+                .collect();
+            let tok_out = backend.moe_top_k(
+                x_tok,
+                &moe.gate_up_exps,
+                &moe.down_exps,
+                &exp_ids,
+                &exp_wts,
+                moe.moe_inter,
+                is_silu,
+            );
+            out[t * hidden..(t + 1) * hidden].copy_from_slice(&tok_out);
         }
 
         out
