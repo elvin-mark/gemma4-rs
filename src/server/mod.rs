@@ -32,6 +32,14 @@ use crate::server::gemma4_tools::{
 };
 use crate::tokenizer::Tokenizer;
 
+/// Summary of prefix KV-cache selection for a single request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefixCacheStats {
+    pub reused_tokens: usize,
+    pub prefill_tokens: usize,
+    pub from_lru: bool,
+}
+
 pub struct ServerEngine {
     pub model: Gemma4Model,
     pub kv_cache: KvCache,
@@ -44,9 +52,13 @@ impl ServerEngine {
     /// Select the best KV cache (live GPU cache vs host-RAM prefix LRU) for `prompt_ids`.
     /// Saves the outgoing live cache into the LRU before switching conversations so returning
     /// turns restore in milliseconds instead of re-prefilling.
-    pub fn prepare_prefix_for(&mut self, prompt_ids: &[u32], has_media: bool) {
-        if has_media || prompt_ids.len() <= 1 || self.prefix_lru.max_slots() == 0 {
-            return;
+    pub fn prepare_prefix_for(&mut self, prompt_ids: &[u32], has_media: bool) -> PrefixCacheStats {
+        if has_media || prompt_ids.len() <= 1 {
+            return PrefixCacheStats {
+                reused_tokens: 0,
+                prefill_tokens: prompt_ids.len(),
+                from_lru: false,
+            };
         }
         let max_common = prompt_ids.len().saturating_sub(1);
         let live_common = if self.kv_cache.seq_len == self.cached_tokens.len() {
@@ -65,41 +77,57 @@ impl ServerEngine {
             0
         };
 
-        if let Some((_, lru_common)) = self.prefix_lru.find_best_match(prompt_ids) {
-            if lru_common > live_common {
-                // Save outgoing live cache before overwriting it
-                if self.kv_cache.seq_len >= 16 && self.kv_cache.seq_len == self.cached_tokens.len()
-                {
-                    if let Ok(snap) = self
-                        .model
-                        .capture_kv_snapshot(&self.kv_cache, &self.cached_tokens)
+        if self.prefix_lru.max_slots() > 0 {
+            if let Some((_, lru_common)) = self.prefix_lru.find_best_match(prompt_ids) {
+                if lru_common > live_common {
+                    // Save outgoing live cache before overwriting it
+                    if self.kv_cache.seq_len >= 16
+                        && self.kv_cache.seq_len == self.cached_tokens.len()
                     {
-                        self.prefix_lru.insert(snap);
+                        if let Ok(snap) = self
+                            .model
+                            .capture_kv_snapshot(&self.kv_cache, &self.cached_tokens)
+                        {
+                            self.prefix_lru.insert(snap);
+                        }
+                    }
+                    // Re-lookup after possible insert/evict and restore best matching entry
+                    if let Some((idx, restored_common)) =
+                        self.prefix_lru.find_best_match(prompt_ids)
+                    {
+                        let snap = self.prefix_lru.touch(idx).clone();
+                        if let Ok(toks) = self.model.restore_kv_snapshot(&snap, &mut self.kv_cache)
+                        {
+                            self.cached_tokens = toks;
+                            return PrefixCacheStats {
+                                reused_tokens: restored_common,
+                                prefill_tokens: prompt_ids.len() - restored_common,
+                                from_lru: true,
+                            };
+                        }
                     }
                 }
-                // Re-lookup after possible insert/evict and restore best matching entry
-                if let Some((idx, _)) = self.prefix_lru.find_best_match(prompt_ids) {
-                    let snap = self.prefix_lru.touch(idx).clone();
-                    if let Ok(toks) = self.model.restore_kv_snapshot(&snap, &mut self.kv_cache) {
-                        self.cached_tokens = toks;
-                    }
+            }
+
+            // If the incoming prompt diverges sharply from a substantial live cache, preserve the
+            // outgoing live cache in the host-RAM LRU before `generate_with_cache` truncates it.
+            if self.kv_cache.seq_len >= 16
+                && self.kv_cache.seq_len == self.cached_tokens.len()
+                && live_common < self.cached_tokens.len() / 2
+            {
+                if let Ok(snap) = self
+                    .model
+                    .capture_kv_snapshot(&self.kv_cache, &self.cached_tokens)
+                {
+                    self.prefix_lru.insert(snap);
                 }
-                return;
             }
         }
 
-        // If the incoming prompt diverges sharply from a substantial live cache, preserve the
-        // outgoing live cache in the host-RAM LRU before `generate_with_cache` truncates it.
-        if self.kv_cache.seq_len >= 64
-            && self.kv_cache.seq_len == self.cached_tokens.len()
-            && live_common < self.cached_tokens.len() / 2
-        {
-            if let Ok(snap) = self
-                .model
-                .capture_kv_snapshot(&self.kv_cache, &self.cached_tokens)
-            {
-                self.prefix_lru.insert(snap);
-            }
+        PrefixCacheStats {
+            reused_tokens: live_common,
+            prefill_tokens: prompt_ids.len() - live_common,
+            from_lru: false,
         }
     }
 
@@ -634,7 +662,16 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
     );
     let created = unix_timestamp();
 
-    engine.prepare_prefix_for(&input_ids, !images.is_empty() || !audios.is_empty());
+    let pstats = engine.prepare_prefix_for(&input_ids, !images.is_empty() || !audios.is_empty());
+    if pstats.reused_tokens > 0 {
+        eprintln!(
+            "[prefix-cache] reused {}/{} prompt tokens{} (prefill {} tok)",
+            pstats.reused_tokens,
+            input_ids.len(),
+            if pstats.from_lru { " [LRU]" } else { " [live]" },
+            pstats.prefill_tokens
+        );
+    }
     let ServerEngine {
         model,
         kv_cache,
@@ -960,7 +997,16 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
     let req_id = format!("cmpl-{}", state.req_counter.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
     let mut engine = state.engine.lock().unwrap();
-    engine.prepare_prefix_for(&input_ids, false);
+    let pstats = engine.prepare_prefix_for(&input_ids, false);
+    if pstats.reused_tokens > 0 {
+        eprintln!(
+            "[prefix-cache] reused {}/{} prompt tokens{} (prefill {} tok)",
+            pstats.reused_tokens,
+            input_ids.len(),
+            if pstats.from_lru { " [LRU]" } else { " [live]" },
+            pstats.prefill_tokens
+        );
+    }
     let ServerEngine {
         model,
         kv_cache,

@@ -1449,3 +1449,154 @@ fn kv_snapshot_disk_roundtrip_and_prefix_lru_match_exact_logits() {
     let (_, common_b) = lru.find_best_match(&query_b).unwrap();
     assert_eq!(common_b, 5);
 }
+
+#[test]
+fn prefix_cache_reuse_and_lru_interleaving_match_cold_generation() {
+    use gemma4_rs::model::text::PrefixCacheLru;
+    use gemma4_rs::model::{Gemma4Model, SamplingParams};
+    use gemma4_rs::server::ServerEngine;
+    use std::path::Path;
+
+    let model_dir = Path::new("dummy_models/dummy_gemma4_e2b");
+    if !model_dir.exists() {
+        return;
+    }
+    let backend = Backend::new(DevicePreference::Cpu).unwrap();
+    let model = Gemma4Model::load(model_dir, backend).unwrap();
+    let kv_cache = model.new_cache();
+    let mut engine = ServerEngine {
+        model,
+        kv_cache,
+        cached_tokens: Vec::new(),
+        prefix_lru: PrefixCacheLru::new(4),
+        kv_cache_path: None,
+    };
+
+    let params = SamplingParams {
+        max_new_tokens: 6,
+        temperature: 0.0,
+        ..SamplingParams::default()
+    };
+
+    // 1. Conversation A, Turn 1 (20 tokens)
+    let conv_a_t1: Vec<u32> = (10..30).collect();
+    let st1 = engine.prepare_prefix_for(&conv_a_t1, false);
+    assert_eq!(st1.reused_tokens, 0);
+    assert_eq!(st1.prefill_tokens, 20);
+    let gen_a1 = engine
+        .model
+        .generate_with_cache(
+            &conv_a_t1,
+            &[],
+            &[],
+            &params,
+            &mut engine.kv_cache,
+            &mut engine.cached_tokens,
+            |_| true,
+        )
+        .unwrap();
+    let cold_a1 = engine
+        .model
+        .generate(&conv_a_t1, &[], &[], &params, |_| {})
+        .unwrap();
+    assert_eq!(gen_a1, cold_a1);
+
+    // 2. Exact same prompt sent twice -> reuses 19/20 tokens from live cache, matches cold output
+    let st_repeat = engine.prepare_prefix_for(&conv_a_t1, false);
+    assert_eq!(st_repeat.reused_tokens, 19);
+    assert_eq!(st_repeat.prefill_tokens, 1);
+    assert!(!st_repeat.from_lru);
+    let gen_a1_repeat = engine
+        .model
+        .generate_with_cache(
+            &conv_a_t1,
+            &[],
+            &[],
+            &params,
+            &mut engine.kv_cache,
+            &mut engine.cached_tokens,
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(gen_a1_repeat, cold_a1);
+
+    // 3. Conversation A, Turn 2 (appends Turn 1's reply + new user tokens) -> reuses live prefix
+    let mut conv_a_t2 = conv_a_t1.clone();
+    conv_a_t2.extend_from_slice(&gen_a1);
+    conv_a_t2.extend_from_slice(&[101, 102, 103, 104]);
+    let st_a2 = engine.prepare_prefix_for(&conv_a_t2, false);
+    assert!(
+        st_a2.reused_tokens >= conv_a_t1.len(),
+        "expected Turn 2 to reuse at least Turn 1 prefix, got {st_a2:?}"
+    );
+    assert!(!st_a2.from_lru);
+    let gen_a2 = engine
+        .model
+        .generate_with_cache(
+            &conv_a_t2,
+            &[],
+            &[],
+            &params,
+            &mut engine.kv_cache,
+            &mut engine.cached_tokens,
+            |_| true,
+        )
+        .unwrap();
+    let cold_a2 = engine
+        .model
+        .generate(&conv_a_t2, &[], &[], &params, |_| {})
+        .unwrap();
+    assert_eq!(gen_a2, cold_a2);
+
+    // 4. Interleave unrelated Conversation B -> preserves A in host-RAM LRU
+    let conv_b: Vec<u32> = (200..220).collect();
+    let st_b = engine.prepare_prefix_for(&conv_b, false);
+    assert_eq!(st_b.reused_tokens, 0);
+    assert_eq!(engine.prefix_lru.len(), 1, "A should be saved into LRU");
+    let gen_b = engine
+        .model
+        .generate_with_cache(
+            &conv_b,
+            &[],
+            &[],
+            &params,
+            &mut engine.kv_cache,
+            &mut engine.cached_tokens,
+            |_| true,
+        )
+        .unwrap();
+    let cold_b = engine
+        .model
+        .generate(&conv_b, &[], &[], &params, |_| {})
+        .unwrap();
+    assert_eq!(gen_b, cold_b);
+
+    // 5. Return to Conversation A (Turn 3) -> restores A from LRU, saves B to LRU, matches cold!
+    let mut conv_a_t3 = conv_a_t2.clone();
+    conv_a_t3.extend_from_slice(&gen_a2);
+    conv_a_t3.extend_from_slice(&[150, 151, 152]);
+    let st_a3 = engine.prepare_prefix_for(&conv_a_t3, false);
+    assert!(st_a3.from_lru, "expected A to be restored from LRU");
+    assert!(
+        st_a3.reused_tokens >= conv_a_t2.len(),
+        "expected Turn 3 to reuse Turn 2 prefix from LRU, got {st_a3:?}"
+    );
+    assert_eq!(engine.prefix_lru.len(), 2, "both A and B should be in LRU");
+    let gen_a3 = engine
+        .model
+        .generate_with_cache(
+            &conv_a_t3,
+            &[],
+            &[],
+            &params,
+            &mut engine.kv_cache,
+            &mut engine.cached_tokens,
+            |_| true,
+        )
+        .unwrap();
+    let cold_a3 = engine
+        .model
+        .generate(&conv_a_t3, &[], &[], &params, |_| {})
+        .unwrap();
+    assert_eq!(gen_a3, cold_a3);
+}
