@@ -3009,116 +3009,111 @@ __device__ __forceinline__ void load_tile_coalesced(
 
 __device__ __forceinline__ float dot_q4_0_smem_block(
     const unsigned char* blk,
-    const float* xb
+    const float* __restrict__ xb
 ) {
     float d = f16_to_f32(*(const unsigned short*)blk);
-    const unsigned char* qs = blk + 2u;
+    const unsigned short* qs16 = (const unsigned short*)(blk + 2u);
+    const float4* x4 = (const float4*)xb;
     float bsum = 0.0f;
     #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        unsigned char q = qs[j];
-        bsum = fmaf(xb[j],      (float)((int)(q & 0xFu) - 8), bsum);
-        bsum = fmaf(xb[j + 16], (float)((int)(q >> 4)   - 8), bsum);
+    for (int j = 0; j < 4; ++j) {
+        unsigned short p0 = qs16[2 * j];
+        unsigned short p1 = qs16[2 * j + 1];
+        float4 xlo = __ldg(x4 + j);
+        float4 xhi = __ldg(x4 + j + 4);
+        bsum = fmaf(xlo.x, (float)((int)(p0 & 0xFu) - 8), bsum);
+        bsum = fmaf(xhi.x, (float)((int)((p0 >> 4) & 0xFu) - 8), bsum);
+        bsum = fmaf(xlo.y, (float)((int)((p0 >> 8) & 0xFu) - 8), bsum);
+        bsum = fmaf(xhi.y, (float)((int)(p0 >> 12) - 8), bsum);
+        bsum = fmaf(xlo.z, (float)((int)(p1 & 0xFu) - 8), bsum);
+        bsum = fmaf(xhi.z, (float)((int)((p1 >> 4) & 0xFu) - 8), bsum);
+        bsum = fmaf(xlo.w, (float)((int)((p1 >> 8) & 0xFu) - 8), bsum);
+        bsum = fmaf(xhi.w, (float)((int)(p1 >> 12) - 8), bsum);
     }
     return bsum * d;
 }
 
 __device__ __forceinline__ float dot_q8_0_smem_block(
     const unsigned char* blk,
-    const float* xb
+    const float* __restrict__ xb
 ) {
     float d = f16_to_f32(*(const unsigned short*)blk);
-    const signed char* qs = (const signed char*)(blk + 2u);
+    const unsigned short* qs16 = (const unsigned short*)(blk + 2u);
+    const float4* x4 = (const float4*)xb;
     float bsum = 0.0f;
     #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        bsum = fmaf(xb[j], (float)qs[j], bsum);
+    for (int j = 0; j < 8; ++j) {
+        unsigned short p0 = qs16[2 * j];
+        unsigned short p1 = qs16[2 * j + 1];
+        float4 xv = __ldg(x4 + j);
+        bsum = fmaf(xv.x, (float)(signed char)(p0 & 0xFFu), bsum);
+        bsum = fmaf(xv.y, (float)(signed char)(p0 >> 8), bsum);
+        bsum = fmaf(xv.z, (float)(signed char)(p1 & 0xFFu), bsum);
+        bsum = fmaf(xv.w, (float)(signed char)(p1 >> 8), bsum);
     }
     return bsum * d;
 }
 
-// Coalesced 128-bit SMEM-staged exact-f32 Q4_0 GEMV (4 warps = 4 rows/CTA, 0 bank conflicts on sm_x).
+// Coalesced 128-bit SMEM-staged exact-f32 Q4_0 GEMV (4 independent warps/CTA, zero __syncthreads).
 __global__ void matvec_q4_0_smem(
     const float* __restrict__ X,
     const unsigned char* __restrict__ W,
     float* __restrict__ Y,
     unsigned int N, unsigned int K, unsigned int row_bytes
 ) {
-    __shared__ float sm_x[32][33];
     __shared__ uint4 sm_w[4][36]; // 4 warps * 576 bytes = 2304 bytes
 
     unsigned int tid = threadIdx.x;
     unsigned int wid = threadIdx.y;
-    unsigned int lin_tid = wid * 32u + tid;
     unsigned int row = blockIdx.x * 4u + wid;
+    if (row >= N) return;
     unsigned int nb = K >> 5;
-    const unsigned char* wrow = (row < N) ? (W + (size_t)row * row_bytes) : nullptr;
+    const unsigned char* wrow = W + (size_t)row * row_bytes;
     float sum = 0.0f;
 
     for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
         unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
-        unsigned int nfloats = nblk * 32u;
-        for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
-            sm_x[i >> 5][i & 31u] = __ldg(X + (size_t)b0 * 32u + i);
+        load_tile_coalesced(wrow + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+        if (tid < nblk) {
+            const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+            sum += dot_q4_0_smem_block(blk, X + (size_t)(b0 + tid) * 32u);
         }
-        __syncthreads();
-
-        if (wrow != nullptr) {
-            load_tile_coalesced(wrow + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
-            if (tid < nblk) {
-                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
-                sum += dot_q4_0_smem_block(blk, sm_x[tid]);
-            }
-        }
-        __syncthreads();
+        __syncwarp();
     }
 
-    if (wrow != nullptr) {
-        sum = warp_sum(sum);
-        if (tid == 0u) Y[row] = sum;
-    }
+    sum = warp_sum(sum);
+    if (tid == 0u) Y[row] = sum;
 }
 
-// Coalesced 128-bit SMEM-staged exact-f32 Q8_0 GEMV (huge win on 262K Q8_0 lm_head!).
+// Coalesced 128-bit SMEM-staged exact-f32 Q8_0 GEMV (4 independent warps/CTA, zero __syncthreads).
 __global__ void matvec_q8_0_smem(
     const float* __restrict__ X,
     const unsigned char* __restrict__ W,
     float* __restrict__ Y,
     unsigned int N, unsigned int K, unsigned int row_bytes
 ) {
-    __shared__ float sm_x[32][33];
     __shared__ uint4 sm_w[4][68]; // 4 warps * 1088 bytes = 4352 bytes
 
     unsigned int tid = threadIdx.x;
     unsigned int wid = threadIdx.y;
-    unsigned int lin_tid = wid * 32u + tid;
     unsigned int row = blockIdx.x * 4u + wid;
+    if (row >= N) return;
     unsigned int nb = K >> 5;
-    const unsigned char* wrow = (row < N) ? (W + (size_t)row * row_bytes) : nullptr;
+    const unsigned char* wrow = W + (size_t)row * row_bytes;
     float sum = 0.0f;
 
     for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
         unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
-        unsigned int nfloats = nblk * 32u;
-        for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
-            sm_x[i >> 5][i & 31u] = __ldg(X + (size_t)b0 * 32u + i);
+        load_tile_coalesced(wrow + (size_t)b0 * 34u, sm_w[wid], nblk * 34u, tid);
+        if (tid < nblk) {
+            const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 34u;
+            sum += dot_q8_0_smem_block(blk, X + (size_t)(b0 + tid) * 32u);
         }
-        __syncthreads();
-
-        if (wrow != nullptr) {
-            load_tile_coalesced(wrow + (size_t)b0 * 34u, sm_w[wid], nblk * 34u, tid);
-            if (tid < nblk) {
-                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 34u;
-                sum += dot_q8_0_smem_block(blk, sm_x[tid]);
-            }
-        }
-        __syncthreads();
+        __syncwarp();
     }
 
-    if (wrow != nullptr) {
-        sum = warp_sum(sum);
-        if (tid == 0u) Y[row] = sum;
-    }
+    sum = warp_sum(sum);
+    if (tid == 0u) Y[row] = sum;
 }
 
 // Tiled weight-reusing Q4_0 GEMM for any M >= 2: processes 8 tokens per blockIdx.y tile (8x less VRAM traffic!).
@@ -3277,7 +3272,7 @@ __global__ void matvec_bf16_vec(
     if (tid == 0u) Y[row] = sum;
 }
 
-// Coalesced 128-bit SMEM-staged exact-f32 fused MLP gate+up+GeGLU for Q4_0 (m == 1).
+// Coalesced 128-bit SMEM-staged exact-f32 fused MLP gate+up+GeGLU for Q4_0 (m == 1, zero __syncthreads).
 __global__ void mlp_gate_up_geglu_q4_0_smem(
     const float* __restrict__ X,
     const unsigned char* __restrict__ W_gate,
@@ -3285,50 +3280,40 @@ __global__ void mlp_gate_up_geglu_q4_0_smem(
     float* __restrict__ Out,
     unsigned int N, unsigned int K, unsigned int row_bytes, unsigned int mode
 ) {
-    __shared__ float sm_x[32][33];
     __shared__ uint4 sm_w[4][36];
 
     unsigned int tid = threadIdx.x;
     unsigned int wid = threadIdx.y;
-    unsigned int lin_tid = wid * 32u + tid;
     unsigned int row = blockIdx.x * 4u + wid;
+    if (row >= N) return;
     unsigned int nb = K >> 5;
-    const unsigned char* wg = (row < N) ? (W_gate + (size_t)row * row_bytes) : nullptr;
-    const unsigned char* wu = (row < N) ? (W_up   + (size_t)row * row_bytes) : nullptr;
+    const unsigned char* wg = W_gate + (size_t)row * row_bytes;
+    const unsigned char* wu = W_up   + (size_t)row * row_bytes;
     float g_sum = 0.0f, u_sum = 0.0f;
 
     for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
         unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
-        unsigned int nfloats = nblk * 32u;
-        for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
-            sm_x[i >> 5][i & 31u] = __ldg(X + (size_t)b0 * 32u + i);
+        const float* xb = X + (size_t)(b0 + tid) * 32u;
+        load_tile_coalesced(wg + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+        if (tid < nblk) {
+            const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+            g_sum += dot_q4_0_smem_block(blk, xb);
         }
-        __syncthreads();
-
-        if (wg != nullptr) {
-            load_tile_coalesced(wg + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
-            if (tid < nblk) {
-                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
-                g_sum += dot_q4_0_smem_block(blk, sm_x[tid]);
-            }
-            __syncwarp();
-            load_tile_coalesced(wu + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
-            if (tid < nblk) {
-                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
-                u_sum += dot_q4_0_smem_block(blk, sm_x[tid]);
-            }
+        __syncwarp();
+        load_tile_coalesced(wu + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+        if (tid < nblk) {
+            const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+            u_sum += dot_q4_0_smem_block(blk, xb);
         }
-        __syncthreads();
+        __syncwarp();
     }
 
-    if (wg != nullptr) {
-        g_sum = warp_sum(g_sum);
-        u_sum = warp_sum(u_sum);
-        if (tid == 0u) Out[row] = apply_act(g_sum, mode) * u_sum;
-    }
+    g_sum = warp_sum(g_sum);
+    u_sum = warp_sum(u_sum);
+    if (tid == 0u) Out[row] = apply_act(g_sum, mode) * u_sum;
 }
 
-// Coalesced 128-bit SMEM-staged exact-f32 MoE gate+up+GeGLU for Q4_0.
+// Coalesced 128-bit SMEM-staged exact-f32 MoE gate+up+GeGLU for Q4_0 (zero __syncthreads).
 __global__ void moe_gate_up_geglu_q4_0_smem(
     const float* __restrict__ X,
     const unsigned char* __restrict__ W_gu,
@@ -3344,59 +3329,48 @@ __global__ void moe_gate_up_geglu_q4_0_smem(
     unsigned int mode
 ) {
     (void)qtype;
-    __shared__ float sm_x[32][33];
     __shared__ uint4 sm_w[4][36];
 
     unsigned int tid = threadIdx.x;
     unsigned int wid = threadIdx.y;
-    unsigned int lin_tid = wid * 32u + tid;
     unsigned int r = blockIdx.x * 4u + wid;
     unsigned int k_idx = blockIdx.y;
     unsigned int t = blockIdx.z;
-    if (k_idx >= top_k || t >= seq_len) return;
+    if (r >= moe_inter || k_idx >= top_k || t >= seq_len) return;
 
     unsigned int exp_id = exp_ids[(size_t)t * top_k + k_idx];
     const float* x_tok = X + (size_t)t * hidden;
     const unsigned char* w_exp = W_gu + (size_t)exp_id * (size_t)expert_stride;
-    const unsigned char* wg = (r < moe_inter) ? (w_exp + (size_t)r * row_bytes) : nullptr;
-    const unsigned char* wu = (r < moe_inter) ? (w_exp + (size_t)(r + moe_inter) * row_bytes) : nullptr;
+    const unsigned char* wg = w_exp + (size_t)r * row_bytes;
+    const unsigned char* wu = w_exp + (size_t)(r + moe_inter) * row_bytes;
     unsigned int nb = hidden >> 5;
     float g_sum = 0.0f, u_sum = 0.0f;
 
     for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
         unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
-        unsigned int nfloats = nblk * 32u;
-        for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
-            sm_x[i >> 5][i & 31u] = __ldg(x_tok + (size_t)b0 * 32u + i);
+        const float* xb = x_tok + (size_t)(b0 + tid) * 32u;
+        load_tile_coalesced(wg + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+        if (tid < nblk) {
+            const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+            g_sum += dot_q4_0_smem_block(blk, xb);
         }
-        __syncthreads();
-
-        if (wg != nullptr) {
-            load_tile_coalesced(wg + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
-            if (tid < nblk) {
-                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
-                g_sum += dot_q4_0_smem_block(blk, sm_x[tid]);
-            }
-            __syncwarp();
-            load_tile_coalesced(wu + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
-            if (tid < nblk) {
-                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
-                u_sum += dot_q4_0_smem_block(blk, sm_x[tid]);
-            }
+        __syncwarp();
+        load_tile_coalesced(wu + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+        if (tid < nblk) {
+            const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+            u_sum += dot_q4_0_smem_block(blk, xb);
         }
-        __syncthreads();
+        __syncwarp();
     }
 
-    if (wg != nullptr) {
-        g_sum = warp_sum(g_sum);
-        u_sum = warp_sum(u_sum);
-        if (tid == 0u) {
-            Out_act[((size_t)t * top_k + k_idx) * moe_inter + r] = apply_act(g_sum, mode) * u_sum;
-        }
+    g_sum = warp_sum(g_sum);
+    u_sum = warp_sum(u_sum);
+    if (tid == 0u) {
+        Out_act[((size_t)t * top_k + k_idx) * moe_inter + r] = apply_act(g_sum, mode) * u_sum;
     }
 }
 
-// Coalesced 128-bit SMEM-staged exact-f32 MoE down-projection + weighted reduction for Q4_0.
+// Coalesced 128-bit SMEM-staged exact-f32 MoE down-projection + weighted reduction for Q4_0 (zero __syncthreads).
 __global__ void moe_down_reduce_q4_0_smem(
     const float* __restrict__ Act,
     const unsigned char* __restrict__ W_dn,
@@ -3412,15 +3386,13 @@ __global__ void moe_down_reduce_q4_0_smem(
     unsigned long long expert_stride
 ) {
     (void)qtype;
-    __shared__ float sm_x[32][33];
     __shared__ uint4 sm_w[4][36];
 
     unsigned int tid = threadIdx.x;
     unsigned int wid = threadIdx.y;
-    unsigned int lin_tid = wid * 32u + tid;
     unsigned int row = blockIdx.x * 4u + wid;
     unsigned int t = blockIdx.y;
-    if (t >= seq_len) return;
+    if (row >= hidden || t >= seq_len) return;
 
     unsigned int nb = moe_inter >> 5;
     float total = 0.0f;
@@ -3428,38 +3400,26 @@ __global__ void moe_down_reduce_q4_0_smem(
     for (unsigned int k_idx = 0u; k_idx < top_k; ++k_idx) {
         unsigned int exp_id = exp_ids[(size_t)t * top_k + k_idx];
         const float* act_row = Act + ((size_t)t * top_k + k_idx) * moe_inter;
-        const unsigned char* wrow = (row < hidden)
-            ? (W_dn + (size_t)exp_id * (size_t)expert_stride + (size_t)row * row_bytes)
-            : nullptr;
+        const unsigned char* wrow = W_dn + (size_t)exp_id * (size_t)expert_stride + (size_t)row * row_bytes;
         float sum = 0.0f;
 
         for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
             unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
-            unsigned int nfloats = nblk * 32u;
-            for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
-                sm_x[i >> 5][i & 31u] = __ldg(act_row + (size_t)b0 * 32u + i);
+            load_tile_coalesced(wrow + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+            if (tid < nblk) {
+                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+                sum += dot_q4_0_smem_block(blk, act_row + (size_t)(b0 + tid) * 32u);
             }
-            __syncthreads();
-
-            if (wrow != nullptr) {
-                load_tile_coalesced(wrow + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
-                if (tid < nblk) {
-                    const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
-                    sum += dot_q4_0_smem_block(blk, sm_x[tid]);
-                }
-            }
-            __syncthreads();
+            __syncwarp();
         }
 
-        if (wrow != nullptr) {
-            sum = warp_sum(sum);
-            if (tid == 0u) {
-                total = fmaf(sum, exp_weights[(size_t)t * top_k + k_idx], total);
-            }
+        sum = warp_sum(sum);
+        if (tid == 0u) {
+            total = fmaf(sum, exp_weights[(size_t)t * top_k + k_idx], total);
         }
     }
 
-    if (row < hidden && tid == 0u) {
+    if (tid == 0u) {
         Out[(size_t)t * hidden + row] = total;
     }
 }
