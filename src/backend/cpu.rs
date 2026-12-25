@@ -477,6 +477,76 @@ pub fn softmax_inplace(logits: &mut [f32]) {
     }
 }
 
+/// Multi-threaded bidirectional vision self-attention (`scaling = 1.0`), skipping padding patches.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    padding_positions: &[bool],
+    num_patches: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    num_threads: usize,
+) -> Vec<f32> {
+    let kv_groups = num_heads / num_kv_heads;
+    let valid_keys: Vec<usize> = (0..num_patches)
+        .filter(|&ki| !padding_positions[ki])
+        .collect();
+    let row_stride = num_heads * head_dim;
+    let mut attn_out = vec![0.0f32; num_patches * row_stride];
+    if valid_keys.is_empty() {
+        return attn_out;
+    }
+
+    let threads = num_threads.max(1).min(num_patches.max(1));
+    let chunk_patches = num_patches.div_ceil(threads);
+
+    std::thread::scope(|s| {
+        for (chunk_idx, out_chunk) in attn_out.chunks_mut(chunk_patches * row_stride).enumerate() {
+            let qi_start = chunk_idx * chunk_patches;
+            let chunk_len = out_chunk.len() / row_stride;
+            let valid_keys = &valid_keys;
+            s.spawn(move || {
+                let mut scores = vec![0.0f32; valid_keys.len()];
+                for local_qi in 0..chunk_len {
+                    let qi = qi_start + local_qi;
+                    if padding_positions[qi] {
+                        continue;
+                    }
+                    for h in 0..num_heads {
+                        let kvh = h / kv_groups;
+                        let q_vec = &q
+                            [(qi * num_heads + h) * head_dim..(qi * num_heads + h + 1) * head_dim];
+                        for (idx, &ki) in valid_keys.iter().enumerate() {
+                            let k_vec = &k[(ki * num_kv_heads + kvh) * head_dim
+                                ..(ki * num_kv_heads + kvh + 1) * head_dim];
+                            scores[idx] = dot_f32(q_vec, k_vec);
+                        }
+                        softmax_inplace(&mut scores);
+                        let o_vec = &mut out_chunk[local_qi * row_stride + h * head_dim
+                            ..local_qi * row_stride + (h + 1) * head_dim];
+                        for (idx, &ki) in valid_keys.iter().enumerate() {
+                            let w = scores[idx];
+                            if w == 0.0 {
+                                continue;
+                            }
+                            let v_vec = &v[(ki * num_kv_heads + kvh) * head_dim
+                                ..(ki * num_kv_heads + kvh + 1) * head_dim];
+                            for d in 0..head_dim {
+                                o_vec[d] += w * v_vec[d];
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    attn_out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

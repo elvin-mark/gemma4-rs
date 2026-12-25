@@ -239,4 +239,42 @@ fn cpu_and_gpu_backends_match_if_gpu_available() {
             1e-4,
         );
     }
+
+    // 6. Bidirectional vision attention with padding mask (head_dim=64 and head_dim=72)
+    for (num_patches, num_heads, num_kv_heads, head_dim) in [(48, 12, 12, 64), (36, 16, 16, 72)] {
+        let q: Vec<f32> = (0..num_patches * num_heads * head_dim)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.3)
+            .collect();
+        let k: Vec<f32> = (0..num_patches * num_kv_heads * head_dim)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.3)
+            .collect();
+        let v: Vec<f32> = (0..num_patches * num_kv_heads * head_dim)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+            .collect();
+        let pad: Vec<bool> = (0..num_patches).map(|i| i >= num_patches - 8).collect();
+        check(
+            &format!("vision_attn({num_patches}p,{num_heads}h,{head_dim}d)"),
+            &cpu.vision_attention(
+                &q,
+                &k,
+                &v,
+                &pad,
+                num_patches,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            ),
+            &gpu.vision_attention(
+                &q,
+                &k,
+                &v,
+                &pad,
+                num_patches,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            ),
+            1e-4,
+        );
+    }
 }

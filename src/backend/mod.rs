@@ -353,4 +353,72 @@ impl Backend {
             }
         }
     }
+
+    /// Bidirectional vision self-attention (`scaling = 1.0`) with padding mask.
+    /// Runs as a FlashAttention-style warp kernel on CUDA and multi-threaded on CPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_attention(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        padding_positions: &[bool],
+        num_patches: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Vec<f32> {
+        let cpu_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        match self {
+            Backend::Cpu { num_threads } => cpu::vision_attention(
+                q,
+                k,
+                v,
+                padding_positions,
+                num_patches,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                *num_threads,
+            ),
+            Backend::Cuda(cu) => cu
+                .vision_attention(
+                    q,
+                    k,
+                    v,
+                    padding_positions,
+                    num_patches,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("[CUDA fallback vision_attn]: {e}");
+                    cpu::vision_attention(
+                        q,
+                        k,
+                        v,
+                        padding_positions,
+                        num_patches,
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        cpu_threads,
+                    )
+                }),
+            Backend::Vulkan(_) => cpu::vision_attention(
+                q,
+                k,
+                v,
+                padding_positions,
+                num_patches,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                cpu_threads,
+            ),
+        }
+    }
 }

@@ -192,6 +192,7 @@ pub struct CudaBackend {
     fn_matvec_quant: CUfunction,
     fn_rmsnorm: CUfunction,
     fn_geglu: CUfunction,
+    fn_vision_attn: CUfunction,
     lock: Mutex<CudaScratch>,
 }
 
@@ -258,6 +259,7 @@ impl CudaBackend {
             let fn_matvec_quant = get_fn("matvec_quant")?;
             let fn_rmsnorm = get_fn("rmsnorm_f32")?;
             let fn_geglu = get_fn("geglu_f32")?;
+            let fn_vision_attn = get_fn("vision_attn_f32")?;
 
             Ok(Self {
                 fns,
@@ -269,6 +271,7 @@ impl CudaBackend {
                 fn_matvec_quant,
                 fn_rmsnorm,
                 fn_geglu,
+                fn_vision_attn,
                 lock: Mutex::new(CudaScratch {
                     a: None,
                     b: None,
@@ -613,6 +616,107 @@ impl CudaBackend {
             check_cu(
                 (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, c_ptr, len * 4),
                 "cuMemcpyDtoH_v2",
+            )?;
+            Ok(out)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_attention(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        padding_positions: &[bool],
+        num_patches: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<Vec<f32>> {
+        if head_dim > 256 {
+            return Err(Error::Backend(format!(
+                "vision_attn_f32 requires head_dim <= 256, got {head_dim}"
+            )));
+        }
+        let q_bytes = q.len() * 4;
+        let k_bytes = k.len() * 4;
+        let v_bytes = v.len() * 4;
+        let pad_u8: Vec<u8> = padding_positions
+            .iter()
+            .map(|&p| if p { 1u8 } else { 0u8 })
+            .collect();
+
+        let mut scratch = self.lock.lock().unwrap();
+        unsafe {
+            check_cu((self.fns.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
+            let qkv_ptr = self.ensure_scratch(&mut scratch.a, q_bytes + k_bytes + v_bytes)?;
+            let pad_ptr = self.ensure_scratch(&mut scratch.b, pad_u8.len().max(4))?;
+            let o_ptr = self.ensure_scratch(&mut scratch.c, q_bytes)?;
+
+            let q_ptr = qkv_ptr;
+            let k_ptr = qkv_ptr + q_bytes as u64;
+            let v_ptr = k_ptr + k_bytes as u64;
+
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(q_ptr, q.as_ptr() as *const c_void, q_bytes),
+                "cuMemcpyHtoD_v2(q)",
+            )?;
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(k_ptr, k.as_ptr() as *const c_void, k_bytes),
+                "cuMemcpyHtoD_v2(k)",
+            )?;
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(v_ptr, v.as_ptr() as *const c_void, v_bytes),
+                "cuMemcpyHtoD_v2(v)",
+            )?;
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(pad_ptr, pad_u8.as_ptr() as *const c_void, pad_u8.len()),
+                "cuMemcpyHtoD_v2(pad)",
+            )?;
+
+            let mut q_arg = q_ptr;
+            let mut k_arg = k_ptr;
+            let mut v_arg = v_ptr;
+            let mut p_arg = pad_ptr;
+            let mut o_arg = o_ptr;
+            let mut np_u = num_patches as u32;
+            let mut nh_u = num_heads as u32;
+            let mut nkvh_u = num_kv_heads as u32;
+            let mut hd_u = head_dim as u32;
+
+            let mut params: [*mut c_void; 9] = [
+                &mut q_arg as *mut _ as *mut c_void,
+                &mut k_arg as *mut _ as *mut c_void,
+                &mut v_arg as *mut _ as *mut c_void,
+                &mut p_arg as *mut _ as *mut c_void,
+                &mut o_arg as *mut _ as *mut c_void,
+                &mut np_u as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut nkvh_u as *mut _ as *mut c_void,
+                &mut hd_u as *mut _ as *mut c_void,
+            ];
+
+            check_cu(
+                (self.fns.cuLaunchKernel)(
+                    self.fn_vision_attn,
+                    np_u,
+                    nh_u,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(vision_attn_f32)",
+            )?;
+            check_cu((self.fns.cuCtxSynchronize)(), "cuCtxSynchronize")?;
+            let mut out = vec![0.0f32; q.len()];
+            check_cu(
+                (self.fns.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, o_ptr, q_bytes),
+                "cuMemcpyDtoH_v2(o)",
             )?;
             Ok(out)
         }
@@ -1018,6 +1122,75 @@ __global__ void geglu_f32(
         act = g / (1.0f + expf(-g));
     }
     O[idx] = act * U[idx];
+}
+
+__global__ void vision_attn_f32(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    const unsigned char* __restrict__ pad_mask,
+    float* __restrict__ O,
+    unsigned int num_patches,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim
+) {
+    unsigned int qi = blockIdx.x;
+    unsigned int h  = blockIdx.y;
+    if (qi >= num_patches || h >= num_heads) return;
+
+    unsigned int tid = threadIdx.x;
+    float* o_vec = O + ((size_t)qi * num_heads + h) * head_dim;
+    if (pad_mask[qi]) {
+        for (unsigned int d = tid; d < head_dim; d += 32u) o_vec[d] = 0.0f;
+        return;
+    }
+
+    unsigned int kv_groups = num_heads / num_kv_heads;
+    unsigned int kvh = h / kv_groups;
+    const float* q_vec = Q + ((size_t)qi * num_heads + h) * head_dim;
+
+    float q_reg[8];
+    float o_reg[8];
+    unsigned int n_elems = (head_dim + 31u) / 32u;
+    for (unsigned int i = 0u; i < n_elems; ++i) {
+        unsigned int d = tid + i * 32u;
+        q_reg[i] = (d < head_dim) ? q_vec[d] : 0.0f;
+        o_reg[i] = 0.0f;
+    }
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    for (unsigned int ki = 0u; ki < num_patches; ++ki) {
+        if (pad_mask[ki]) continue;
+        const float* k_vec = K + ((size_t)ki * num_kv_heads + kvh) * head_dim;
+        float dot = 0.0f;
+        for (unsigned int i = 0u; i < n_elems; ++i) {
+            unsigned int d = tid + i * 32u;
+            if (d < head_dim) dot = fmaf(q_reg[i], k_vec[d], dot);
+        }
+        dot = warp_sum(dot);
+        float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+        float new_m = fmaxf(m_max, s);
+        float exp_old = expf(m_max - new_m);
+        float exp_s   = expf(s - new_m);
+        l_sum = l_sum * exp_old + exp_s;
+        m_max = new_m;
+
+        const float* v_vec = V + ((size_t)ki * num_kv_heads + kvh) * head_dim;
+        for (unsigned int i = 0u; i < n_elems; ++i) {
+            unsigned int d = tid + i * 32u;
+            if (d < head_dim) o_reg[i] = fmaf(exp_s, v_vec[d], o_reg[i] * exp_old);
+        }
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (unsigned int i = 0u; i < n_elems; ++i) {
+        unsigned int d = tid + i * 32u;
+        if (d < head_dim) o_vec[d] = o_reg[i] * inv_l;
+    }
 }
 
 }

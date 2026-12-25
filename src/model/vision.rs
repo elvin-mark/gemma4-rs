@@ -1,6 +1,5 @@
 //! Gemma 4 Vision Encoder (`Gemma4VisionModel`) and Multimodal Embedder (`Gemma4MultimodalEmbedder`).
 
-use crate::backend::cpu::{dot_f32, softmax_inplace};
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::Result;
 use crate::formats::gguf::GgufFile;
@@ -413,7 +412,6 @@ impl Gemma4VisionModel {
         let eps = cfg.rms_norm_eps;
         let num_heads = cfg.num_attention_heads;
         let num_kv_heads = cfg.num_key_value_heads;
-        let kv_groups = num_heads / num_kv_heads;
         let head_dim = cfg.head_dim;
 
         let padding_positions: Vec<bool> = (0..num_patches)
@@ -502,38 +500,16 @@ impl Gemma4VisionModel {
             apply_2d_rope_inplace(&mut k, &cos, &sin, num_patches, num_kv_heads, head_dim);
 
             // Bidirectional attention (scaling = 1.0, mask out padding patches)
-            let mut attn_out = vec![0.0f32; num_patches * num_heads * head_dim];
-            let mut scores = vec![0.0f32; num_patches];
-            for h in 0..num_heads {
-                let kvh = h / kv_groups;
-                for qi in 0..num_patches {
-                    let q_vec =
-                        &q[(qi * num_heads + h) * head_dim..(qi * num_heads + h + 1) * head_dim];
-                    for ki in 0..num_patches {
-                        if padding_positions[ki] {
-                            scores[ki] = f32::NEG_INFINITY;
-                        } else {
-                            let k_vec = &k[(ki * num_kv_heads + kvh) * head_dim
-                                ..(ki * num_kv_heads + kvh + 1) * head_dim];
-                            scores[ki] = dot_f32(q_vec, k_vec);
-                        }
-                    }
-                    softmax_inplace(&mut scores);
-                    let o_vec = &mut attn_out
-                        [(qi * num_heads + h) * head_dim..(qi * num_heads + h + 1) * head_dim];
-                    for ki in 0..num_patches {
-                        let w = scores[ki];
-                        if w == 0.0 {
-                            continue;
-                        }
-                        let v_vec = &v[(ki * num_kv_heads + kvh) * head_dim
-                            ..(ki * num_kv_heads + kvh + 1) * head_dim];
-                        for d in 0..head_dim {
-                            o_vec[d] += w * v_vec[d];
-                        }
-                    }
-                }
-            }
+            let attn_out = backend.vision_attention(
+                &q,
+                &k,
+                &v,
+                &padding_positions,
+                num_patches,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            );
 
             let attn_proj = layer.o_proj.forward(&attn_out, num_patches, backend);
             let attn_normed = backend.rmsnorm(
