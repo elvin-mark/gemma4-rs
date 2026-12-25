@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.jpg" alt="gemma4-rs — Zero-Dependency Pure-Rust Multimodal Inference Engine" width="100%">
+</p>
+
 # gemma4-rs
 
 A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 4** models and **EmbeddingGemma 2**:
