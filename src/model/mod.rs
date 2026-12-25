@@ -777,6 +777,10 @@ impl Gemma4Model {
         generated.push(cur_tok);
         on_token(cur_tok);
 
+        let mut total_drafted = 0usize;
+        let mut total_accepted = 0usize;
+        let mut verify_steps = 0usize;
+
         while generated.len() < params.max_new_tokens {
             let remaining = params.max_new_tokens - generated.len();
             let k_steps = params.mtp_steps.min(remaining);
@@ -790,20 +794,22 @@ impl Gemma4Model {
 
             for step in 0..k_steps {
                 let emb = self.language_model.embed_ids(&[d_tok]);
-                let (mut d_logits, h_next) =
-                    drafter.forward(&emb, &d_h, base_pos + step, 1, &cache, &self.backend);
-                let next_d = if params.temperature <= 0.0 {
-                    argmax(&d_logits)
+                let (next_d, h_next) = if params.temperature <= 0.0 {
+                    drafter.forward_greedy(&emb, &d_h, base_pos + step, &cache, &self.backend)
                 } else {
+                    let (mut d_logits, h_next) =
+                        drafter.forward(&emb, &d_h, base_pos + step, 1, &cache, &self.backend);
                     let probs = logits_to_probs(&mut d_logits, params);
                     let tok = sample_from_probs(&probs, &mut rng_state);
                     draft_probs.push(probs);
-                    tok
+                    (tok, h_next)
                 };
                 draft_tokens.push(next_d);
                 d_tok = next_d;
                 d_h = h_next;
             }
+            total_drafted += k_steps;
+            verify_steps += 1;
 
             // 3. Single batched target verification forward over [cur_tok, d_1, ..., d_K]
             let mut verify_ids = Vec::with_capacity(1 + k_steps);
@@ -888,6 +894,7 @@ impl Gemma4Model {
                 }
             }
 
+            total_accepted += accepted;
             if hit_eos || self.config.eos_token_ids.contains(&next_tok) {
                 break;
             }
@@ -899,6 +906,14 @@ impl Gemma4Model {
             cache.truncate(base_pos + accepted + 1);
             h_state = all_hidden[accepted * hidden..(accepted + 1) * hidden].to_vec();
             cur_tok = next_tok;
+        }
+
+        if total_drafted > 0 && verify_steps > 0 {
+            let rate = 100.0 * (total_accepted as f64) / (total_drafted as f64);
+            let avg_tok = (generated.len().saturating_sub(1) as f64) / (verify_steps as f64);
+            eprintln!(
+                "MTP: accepted {total_accepted}/{total_drafted} draft tokens ({rate:.1}%, {avg_tok:.2} tok/verify)"
+            );
         }
 
         Ok(generated)

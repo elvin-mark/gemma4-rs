@@ -430,6 +430,50 @@ impl Gemma4MtpDrafter {
         (logits, h_next)
     }
 
+    /// Greedy single-token draft pass: on CUDA runs on-GPU `argmax` (copying 4 bytes instead of
+    /// `vocab * 4` bytes over PCIe), returning `(draft_token_id, h_next)`.
+    pub fn forward_greedy(
+        &self,
+        target_embd_scaled: &[f32],
+        h_in: &[f32],
+        pos_start: usize,
+        target_cache: &KvCache,
+        backend: &Backend,
+    ) -> (u32, Vec<f32>) {
+        if let Backend::Cuda(cu) = backend {
+            match self.forward_cuda_core(target_embd_scaled, h_in, pos_start, 1, target_cache, cu) {
+                Ok((mut sess, logits_ptr, hnext_ptr)) => {
+                    let vocab = self.lm_head.out_features;
+                    let d_t = self.target_hidden_size;
+                    if let (Ok(tok), Ok(h_next)) = (
+                        sess.argmax_u32(logits_ptr, vocab),
+                        sess.dtoh_f32(hnext_ptr, d_t),
+                    ) {
+                        return (tok, h_next);
+                    }
+                }
+                Err(e) => eprintln!("[CUDA fallback mtp_greedy]: {e}"),
+            }
+        }
+        let (logits, h_next) = self.forward(
+            target_embd_scaled,
+            h_in,
+            pos_start,
+            1,
+            target_cache,
+            backend,
+        );
+        let mut best_i = 0u32;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i as u32;
+            }
+        }
+        (best_i, h_next)
+    }
+
     /// Full GPU-resident MTP drafter pass reading directly from the target model's CUDA KV cache.
     fn forward_cuda(
         &self,
@@ -440,6 +484,30 @@ impl Gemma4MtpDrafter {
         target_cache: &KvCache,
         cu: &CudaBackend,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let d_t = self.target_hidden_size;
+        let vocab = self.lm_head.out_features;
+        let (sess, logits_ptr, hnext_ptr) = self.forward_cuda_core(
+            target_embd_scaled,
+            h_in,
+            pos_start,
+            seq_len,
+            target_cache,
+            cu,
+        )?;
+        let logits = sess.dtoh_f32(logits_ptr, seq_len * vocab)?;
+        let h_next = sess.dtoh_f32(hnext_ptr, seq_len * d_t)?;
+        Ok((logits, h_next))
+    }
+
+    fn forward_cuda_core<'a>(
+        &self,
+        target_embd_scaled: &[f32],
+        h_in: &[f32],
+        pos_start: usize,
+        seq_len: usize,
+        target_cache: &KvCache,
+        cu: &'a CudaBackend,
+    ) -> Result<(crate::backend::cuda::CudaSession<'a>, u64, u64)> {
         let d_t = self.target_hidden_size;
         let d = self.hidden_size;
         let eps = self.rms_norm_eps;
@@ -643,8 +711,6 @@ impl Gemma4MtpDrafter {
         sess.linear(normed_ptr, lm_desc, logits_ptr, seq_len)?;
         sess.linear(normed_ptr, post_desc, hnext_ptr, seq_len)?;
 
-        let logits = sess.dtoh_f32(logits_ptr, seq_len * vocab)?;
-        let h_next = sess.dtoh_f32(hnext_ptr, seq_len * d_t)?;
-        Ok((logits, h_next))
+        Ok((sess, logits_ptr, hnext_ptr))
     }
 }
