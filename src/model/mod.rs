@@ -515,10 +515,10 @@ impl Gemma4Model {
         audios: &[ProcessedAudio],
         cache: &mut KvCache,
     ) -> Result<u32> {
+        let seq_len = input_ids.len();
+        let (inputs_embeds, token_ple, vis_opt) =
+            self.prepare_embeddings(input_ids, images, audios)?;
         if let Backend::Cuda(cu) = &self.backend {
-            let seq_len = input_ids.len();
-            let (inputs_embeds, token_ple, vis_opt) =
-                self.prepare_embeddings(input_ids, images, audios)?;
             match self.language_model.forward_cuda_greedy(
                 &inputs_embeds,
                 token_ple.as_deref(),
@@ -533,7 +533,22 @@ impl Gemma4Model {
                 Err(e) => eprintln!("[CUDA fallback forward_greedy]: {e}"),
             }
         }
-        let logits = self.forward(input_ids, images, audios, cache, false)?;
+        let hidden = self.config.text_config.hidden_size;
+        let hidden_out = self.language_model.forward(
+            &inputs_embeds,
+            token_ple.as_deref(),
+            vis_opt.as_deref(),
+            seq_len,
+            cache,
+            &self.backend,
+        );
+        let last = &hidden_out[(seq_len - 1) * hidden..seq_len * hidden];
+        let mut logits = self.backend.linear(last, &self.lm_head, None, 1);
+        if let Some(cap) = self.config.text_config.final_logit_softcapping {
+            for v in &mut logits {
+                *v = (*v / cap).tanh() * cap;
+            }
+        }
         Ok(argmax(&logits))
     }
 

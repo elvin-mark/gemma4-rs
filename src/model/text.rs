@@ -1055,13 +1055,32 @@ impl Gemma4TextModel {
         let ple_dim = cfg.hidden_size_per_layer_input;
 
         let max_hd = cfg.head_dim.max(cfg.global_head_dim);
-        let max_q_dim = cfg.num_attention_heads * max_hd;
-        let max_kv_dim = cfg.num_key_value_heads.max(
-            cfg.num_global_key_value_heads
-                .unwrap_or(cfg.num_key_value_heads),
-        ) * max_hd;
-        let max_act = cfg
-            .intermediate_size
+        let max_q_dim = self
+            .layers
+            .iter()
+            .map(|l| l.self_attn.q_proj.out_features)
+            .max()
+            .unwrap_or(cfg.num_attention_heads * max_hd);
+        let max_kv_dim = self
+            .layers
+            .iter()
+            .filter_map(|l| l.self_attn.k_proj.as_ref().map(|k| k.out_features))
+            .max()
+            .unwrap_or(
+                cfg.num_key_value_heads.max(
+                    cfg.num_global_key_value_heads
+                        .unwrap_or(cfg.num_key_value_heads),
+                ) * max_hd,
+            );
+        // E2B uses double-wide MLPs (2 * intermediate_size) on KV-shared layers,
+        // so always size MLP scratch buffers from the actual maximum layer width.
+        let max_inter = self
+            .layers
+            .iter()
+            .map(|l| l.mlp.gate_proj.out_features.max(l.mlp.up_proj.out_features))
+            .max()
+            .unwrap_or(cfg.intermediate_size);
+        let max_act = max_inter
             .max(if cfg.enable_moe_block {
                 cfg.top_k_experts * cfg.moe_intermediate_size
             } else {
@@ -1072,15 +1091,13 @@ impl Gemma4TextModel {
         // Pre-allocate/reuse all scratch slots once before entering the layer loop
         let h_ptr = sess.ensure_slot(SCRATCH_H, seq_len * hidden * 4)?;
         let normed_ptr = sess.ensure_slot(SCRATCH_NORMED, seq_len * hidden * 4)?;
-        let tmp_ptr =
-            sess.ensure_slot(SCRATCH_TMP, seq_len * hidden.max(cfg.intermediate_size) * 4)?;
+        let tmp_ptr = sess.ensure_slot(SCRATCH_TMP, seq_len * hidden.max(max_inter) * 4)?;
         let q_ptr = sess.ensure_slot(SCRATCH_Q, seq_len * max_q_dim * 4)?;
         let k_ptr = sess.ensure_slot(SCRATCH_K, seq_len * max_kv_dim * 4)?;
         let v_ptr = sess.ensure_slot(SCRATCH_V, seq_len * max_kv_dim * 4)?;
         let attn_out_ptr = sess.ensure_slot(SCRATCH_ATTN_OUT, seq_len * max_q_dim * 4)?;
         let mlp_act_ptr = sess.ensure_slot(SCRATCH_MLP_ACT, seq_len * max_act * 4)?;
-        let mlp_up_ptr =
-            sess.ensure_slot(SCRATCH_MLP_UP, seq_len * cfg.intermediate_size.max(1) * 4)?;
+        let mlp_up_ptr = sess.ensure_slot(SCRATCH_MLP_UP, seq_len * max_inter.max(1) * 4)?;
         let ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * hidden * 4)?;
 
         let (moe_h1_ptr, moe_x2_ptr, moe_scores_ptr, moe_ids_ptr, moe_wts_ptr) =

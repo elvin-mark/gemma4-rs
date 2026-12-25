@@ -649,6 +649,7 @@ fn end_to_end_decoder_cpu_vs_gpu_parity() {
                 "num_experts": {num_exp},
                 "top_k_experts": {top_k},
                 "moe_intermediate_size": {moe_inter},
+                "use_double_wide_mlp": true,
                 "final_logit_softcapping": 30.0
             }}
         }}"#
@@ -762,21 +763,26 @@ fn end_to_end_decoder_cpu_vs_gpu_parity() {
                     );
                 }
             }
+            let layer_inter = if !is_moe && is_shared {
+                inter * 2
+            } else {
+                inter
+            };
             push(
                 format!("{lp}.mlp.gate_proj.weight"),
-                vec![inter, hidden],
+                vec![layer_inter, hidden],
                 0.08,
                 0.0,
             );
             push(
                 format!("{lp}.mlp.up_proj.weight"),
-                vec![inter, hidden],
+                vec![layer_inter, hidden],
                 0.08,
                 0.0,
             );
             push(
                 format!("{lp}.mlp.down_proj.weight"),
-                vec![hidden, inter],
+                vec![hidden, layer_inter],
                 0.08,
                 0.0,
             );
@@ -851,8 +857,9 @@ fn end_to_end_decoder_cpu_vs_gpu_parity() {
         let m_cpu = Gemma4Model::load(&dir, Backend::new(DevicePreference::Cpu).unwrap()).unwrap();
         let m_gpu = Gemma4Model::load(&dir, Backend::new(DevicePreference::Gpu).unwrap()).unwrap();
 
-        // Prefill (5 tokens) + 3 autoregressive KV-cache decode steps + greedy fast path
-        let prompt = [2u32, 11, 27, 45, 89];
+        // Prefill (65 tokens — guarantees double-wide MLP scratch exceeds single-wide power-of-2)
+        // + 3 autoregressive KV-cache decode steps + greedy fast path
+        let prompt: Vec<u32> = (0..65).map(|i| ((i * 7 + 2) % vocab) as u32).collect();
         let mut c_cpu = m_cpu.new_cache();
         let mut c_gpu = m_gpu.new_cache();
         let (l_cpu, h_cpu) = m_cpu
