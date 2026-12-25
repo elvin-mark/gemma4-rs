@@ -356,20 +356,20 @@ pub struct CudaBackend {
     fn_matvec: CUfunction,
     fn_matvec_quant: CUfunction,
     fn_matvec_quant_2row: CUfunction,
-    fn_quantize_q8_0: CUfunction,
-    fn_matvec_q4_0_dp4a: CUfunction,
-    fn_matvec_q8_0_dp4a: CUfunction,
+    fn_matvec_q4_0_smem: CUfunction,
+    fn_matvec_q8_0_smem: CUfunction,
+    fn_matvec_bf16_vec: CUfunction,
     fn_mlp_gate_up_geglu: CUfunction,
-    fn_mlp_gate_up_geglu_dp4a: CUfunction,
+    fn_mlp_gate_up_geglu_q4_0_smem: CUfunction,
     fn_rmsnorm: CUfunction,
     fn_rmsnorm_residual_add: CUfunction,
     fn_rmsnorm_rope_kv: CUfunction,
     fn_geglu: CUfunction,
     fn_vision_attn: CUfunction,
     fn_moe_gate_up_geglu: CUfunction,
-    fn_moe_gate_up_geglu_dp4a: CUfunction,
+    fn_moe_gate_up_geglu_q4_0_smem: CUfunction,
     fn_moe_down_reduce: CUfunction,
-    fn_moe_down_reduce_dp4a: CUfunction,
+    fn_moe_down_reduce_q4_0_smem: CUfunction,
     fn_rope_inplace: CUfunction,
     fn_gqa_attn: CUfunction,
     fn_residual_add: CUfunction,
@@ -567,101 +567,6 @@ impl<'a> CudaSession<'a> {
         Ok(val)
     }
 
-    /// Quantize `[m, k]` f32 activations into `Q8_0` blocks (36 bytes per 32 floats) on GPU.
-    pub(crate) fn quantize_q8_0(
-        &self,
-        x_ptr: CUdeviceptr,
-        qx_ptr: CUdeviceptr,
-        m: usize,
-        k: usize,
-    ) -> Result<()> {
-        let mut xa = x_ptr;
-        let mut qa = qx_ptr;
-        let mut m_u = m as u32;
-        let mut k_u = k as u32;
-        let nb = (k / 32) as u32;
-        let mut params: [*mut c_void; 4] = [
-            &mut xa as *mut _ as *mut c_void,
-            &mut qa as *mut _ as *mut c_void,
-            &mut m_u as *mut _ as *mut c_void,
-            &mut k_u as *mut _ as *mut c_void,
-        ];
-        unsafe {
-            check_cu(
-                (self.cu.fns.cuLaunchKernel)(
-                    self.cu.fn_quantize_q8_0,
-                    nb.div_ceil(4),
-                    m_u,
-                    1,
-                    32,
-                    4,
-                    1,
-                    0,
-                    self.stream(),
-                    params.as_mut_ptr(),
-                    ptr::null_mut(),
-                ),
-                "cuLaunchKernel(quantize_q8_0_f32)",
-            )
-        }
-    }
-
-    /// Linear projection reusing an already-quantized `Q8_0` activation buffer (`qx_ptr`) when
-    /// `m == 1` and `w` is `Q4_0` or `Q8_0` with `k % 32 == 0` (hardware `__dp4a` 4-row-per-warp).
-    pub(crate) fn linear_prequant(
-        &self,
-        x_ptr: CUdeviceptr,
-        qx_ptr: Option<CUdeviceptr>,
-        w: CudaWeightDesc<'_>,
-        y_ptr: CUdeviceptr,
-        m: usize,
-    ) -> Result<()> {
-        if m == 1 && w.in_features.is_multiple_of(32) {
-            if let (Some(qxp), Some((qtype_id, row_bytes))) = (qx_ptr, w.quant) {
-                if qtype_id == 2 || qtype_id == 8 {
-                    let mut qa = qxp;
-                    let mut wa = w.buf.ptr + w.byte_offset as u64;
-                    let mut ya = y_ptr;
-                    let mut n_u = w.out_features as u32;
-                    let mut k_u = w.in_features as u32;
-                    let mut rb_u = row_bytes as u32;
-                    let mut params: [*mut c_void; 6] = [
-                        &mut qa as *mut _ as *mut c_void,
-                        &mut wa as *mut _ as *mut c_void,
-                        &mut ya as *mut _ as *mut c_void,
-                        &mut n_u as *mut _ as *mut c_void,
-                        &mut k_u as *mut _ as *mut c_void,
-                        &mut rb_u as *mut _ as *mut c_void,
-                    ];
-                    let func = if qtype_id == 2 {
-                        self.cu.fn_matvec_q4_0_dp4a
-                    } else {
-                        self.cu.fn_matvec_q8_0_dp4a
-                    };
-                    unsafe {
-                        return check_cu(
-                            (self.cu.fns.cuLaunchKernel)(
-                                func,
-                                n_u.div_ceil(16),
-                                1,
-                                1,
-                                32,
-                                4,
-                                1,
-                                0,
-                                self.stream(),
-                                params.as_mut_ptr(),
-                                ptr::null_mut(),
-                            ),
-                            "cuLaunchKernel(matvec_dp4a_4row)",
-                        );
-                    }
-                }
-            }
-        }
-        unsafe { self.cu.launch_linear_dev(x_ptr, w, y_ptr, m) }
-    }
-
     pub(crate) fn linear(
         &mut self,
         x_ptr: CUdeviceptr,
@@ -669,25 +574,15 @@ impl<'a> CudaSession<'a> {
         y_ptr: CUdeviceptr,
         m: usize,
     ) -> Result<()> {
-        if m == 1 && w.in_features.is_multiple_of(32) {
-            if let Some((qtype_id, _)) = w.quant {
-                if qtype_id == 2 || qtype_id == 8 {
-                    let qbytes = (w.in_features / 32) * 36;
-                    let qx_ptr = self.ensure_slot(SCRATCH_XQ8, qbytes)?;
-                    self.quantize_q8_0(x_ptr, qx_ptr, 1, w.in_features)?;
-                    return self.linear_prequant(x_ptr, Some(qx_ptr), w, y_ptr, 1);
-                }
-            }
-        }
         unsafe { self.cu.launch_linear_dev(x_ptr, w, y_ptr, m) }
     }
 
-    /// Fused `act(gate(x)) * up(x)` in a single kernel launch (reads `x` once; uses `__dp4a` for Q4_0/Q8_0).
+    /// Fused `act(gate(x)) * up(x)` in a single kernel launch (reads `x` once; exact `f32`
+    /// with 128-bit coalesced SMEM weight staging for `m == 1` `Q4_0`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mlp_gate_up_geglu_prequant(
-        &self,
+    pub(crate) fn mlp_gate_up_geglu(
+        &mut self,
         x_ptr: CUdeviceptr,
-        qx_ptr: Option<CUdeviceptr>,
         gate_w: CudaWeightDesc<'_>,
         up_w: CudaWeightDesc<'_>,
         out_ptr: CUdeviceptr,
@@ -698,48 +593,42 @@ impl<'a> CudaSession<'a> {
         debug_assert_eq!(gate_w.in_features, up_w.in_features);
         if gate_w.quant == up_w.quant {
             let (qtype_id, row_bytes) = gate_w.quant.unwrap_or((0u32, gate_w.in_features * 4));
-            if let Some(qxp) = qx_ptr {
-                if (qtype_id == 2 || qtype_id == 8) && gate_w.in_features.is_multiple_of(32) {
-                    let mut qa = qxp;
-                    let mut wg_arg = gate_w.buf.ptr + gate_w.byte_offset as u64;
-                    let mut wu_arg = up_w.buf.ptr + up_w.byte_offset as u64;
-                    let mut o_arg = out_ptr;
-                    let mut m_u = m as u32;
-                    let mut n_u = gate_w.out_features as u32;
-                    let mut k_u = gate_w.in_features as u32;
-                    let mut qt_u = qtype_id;
-                    let mut rb_u = row_bytes as u32;
-                    let mut mode_u = if is_silu { 1u32 } else { 0u32 };
-                    let mut params: [*mut c_void; 10] = [
-                        &mut qa as *mut _ as *mut c_void,
-                        &mut wg_arg as *mut _ as *mut c_void,
-                        &mut wu_arg as *mut _ as *mut c_void,
-                        &mut o_arg as *mut _ as *mut c_void,
-                        &mut m_u as *mut _ as *mut c_void,
-                        &mut n_u as *mut _ as *mut c_void,
-                        &mut k_u as *mut _ as *mut c_void,
-                        &mut qt_u as *mut _ as *mut c_void,
-                        &mut rb_u as *mut _ as *mut c_void,
-                        &mut mode_u as *mut _ as *mut c_void,
-                    ];
-                    unsafe {
-                        return check_cu(
-                            (self.cu.fns.cuLaunchKernel)(
-                                self.cu.fn_mlp_gate_up_geglu_dp4a,
-                                n_u.div_ceil(4),
-                                m_u,
-                                1,
-                                32,
-                                4,
-                                1,
-                                0,
-                                self.stream(),
-                                params.as_mut_ptr(),
-                                ptr::null_mut(),
-                            ),
-                            "cuLaunchKernel(mlp_gate_up_geglu_dp4a)",
-                        );
-                    }
+            if m == 1 && qtype_id == 2 && gate_w.in_features.is_multiple_of(32) {
+                let mut x_arg = x_ptr;
+                let mut wg_arg = gate_w.buf.ptr + gate_w.byte_offset as u64;
+                let mut wu_arg = up_w.buf.ptr + up_w.byte_offset as u64;
+                let mut o_arg = out_ptr;
+                let mut n_u = gate_w.out_features as u32;
+                let mut k_u = gate_w.in_features as u32;
+                let mut rb_u = row_bytes as u32;
+                let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+                let mut params: [*mut c_void; 8] = [
+                    &mut x_arg as *mut _ as *mut c_void,
+                    &mut wg_arg as *mut _ as *mut c_void,
+                    &mut wu_arg as *mut _ as *mut c_void,
+                    &mut o_arg as *mut _ as *mut c_void,
+                    &mut n_u as *mut _ as *mut c_void,
+                    &mut k_u as *mut _ as *mut c_void,
+                    &mut rb_u as *mut _ as *mut c_void,
+                    &mut mode_u as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    return check_cu(
+                        (self.cu.fns.cuLaunchKernel)(
+                            self.cu.fn_mlp_gate_up_geglu_q4_0_smem,
+                            n_u.div_ceil(4),
+                            1,
+                            1,
+                            32,
+                            4,
+                            1,
+                            0,
+                            self.stream(),
+                            params.as_mut_ptr(),
+                            ptr::null_mut(),
+                        ),
+                        "cuLaunchKernel(mlp_gate_up_geglu_q4_0_smem)",
+                    );
                 }
             }
             let mut x_arg = x_ptr;
@@ -786,30 +675,6 @@ impl<'a> CudaSession<'a> {
         Err(Error::Backend(
             "mlp_gate_up_geglu requires matching gate/up quant types".into(),
         ))
-    }
-
-    pub(crate) fn mlp_gate_up_geglu(
-        &mut self,
-        x_ptr: CUdeviceptr,
-        gate_w: CudaWeightDesc<'_>,
-        up_w: CudaWeightDesc<'_>,
-        out_ptr: CUdeviceptr,
-        m: usize,
-        is_silu: bool,
-    ) -> Result<()> {
-        let qx_ptr = if let Some((qt, _)) = gate_w.quant {
-            if (qt == 2 || qt == 8) && gate_w.in_features.is_multiple_of(32) {
-                let qbytes = m * (gate_w.in_features / 32) * 36;
-                let p = self.ensure_slot(SCRATCH_XQ8, qbytes)?;
-                self.quantize_q8_0(x_ptr, p, m, gate_w.in_features)?;
-                Some(p)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        self.mlp_gate_up_geglu_prequant(x_ptr, qx_ptr, gate_w, up_w, out_ptr, m, is_silu)
     }
 
     /// Fused `H[i] = (H[i] + rmsnorm(X, W)[i]) * out_scale` in a single launch.
@@ -1494,15 +1359,7 @@ impl<'a> CudaSession<'a> {
         moe_inter: usize,
         is_silu: bool,
     ) -> Result<()> {
-        let use_gu_dp4a = (gu_qtype == 2 || gu_qtype == 8) && hidden.is_multiple_of(32);
-        let mut x_arg = if use_gu_dp4a {
-            let qbytes = seq_len * (hidden / 32) * 36;
-            let qx = self.ensure_slot(SCRATCH_XQ8, qbytes)?;
-            self.quantize_q8_0(x_ptr, qx, seq_len, hidden)?;
-            qx
-        } else {
-            x_ptr
-        };
+        let mut x_arg = x_ptr;
         let mut wgu_arg = gu_buf.ptr;
         let mut ids_arg = ids_ptr;
         let mut act_arg = act_ptr;
@@ -1529,8 +1386,8 @@ impl<'a> CudaSession<'a> {
             &mut gstride_u as *mut _ as *mut c_void,
             &mut mode_u as *mut _ as *mut c_void,
         ];
-        let gu_fn = if use_gu_dp4a {
-            self.cu.fn_moe_gate_up_geglu_dp4a
+        let gu_fn = if gu_qtype == 2 && hidden.is_multiple_of(32) {
+            self.cu.fn_moe_gate_up_geglu_q4_0_smem
         } else {
             self.cu.fn_moe_gate_up_geglu
         };
@@ -1553,15 +1410,7 @@ impl<'a> CudaSession<'a> {
             )?;
         }
 
-        let use_dn_dp4a = (dn_qtype == 2 || dn_qtype == 8) && moe_inter.is_multiple_of(32);
-        let mut act_in_arg = if use_dn_dp4a {
-            let qbytes = seq_len * top_k * (moe_inter / 32) * 36;
-            let qact = self.ensure_slot(SCRATCH_XQ8, qbytes)?;
-            self.quantize_q8_0(act_ptr, qact, seq_len * top_k, moe_inter)?;
-            qact
-        } else {
-            act_ptr
-        };
+        let mut act_in_arg = act_ptr;
         let mut wdn_arg = dn_buf.ptr;
         let mut wts_arg = wts_ptr;
         let mut out_arg = out_ptr;
@@ -1583,8 +1432,8 @@ impl<'a> CudaSession<'a> {
             &mut drb_u as *mut _ as *mut c_void,
             &mut dstride_u as *mut _ as *mut c_void,
         ];
-        let dn_fn = if use_dn_dp4a {
-            self.cu.fn_moe_down_reduce_dp4a
+        let dn_fn = if dn_qtype == 2 && moe_inter.is_multiple_of(32) {
+            self.cu.fn_moe_down_reduce_q4_0_smem
         } else {
             self.cu.fn_moe_down_reduce
         };
@@ -1819,20 +1668,20 @@ impl CudaBackend {
             let fn_matvec = get_fn("matvec_f32")?;
             let fn_matvec_quant = get_fn("matvec_quant")?;
             let fn_matvec_quant_2row = get_fn("matvec_quant_2row")?;
-            let fn_quantize_q8_0 = get_fn("quantize_q8_0_f32")?;
-            let fn_matvec_q4_0_dp4a = get_fn("matvec_q4_0_dp4a_4row")?;
-            let fn_matvec_q8_0_dp4a = get_fn("matvec_q8_0_dp4a_4row")?;
+            let fn_matvec_q4_0_smem = get_fn("matvec_q4_0_smem")?;
+            let fn_matvec_q8_0_smem = get_fn("matvec_q8_0_smem")?;
+            let fn_matvec_bf16_vec = get_fn("matvec_bf16_vec")?;
             let fn_mlp_gate_up_geglu = get_fn("mlp_gate_up_geglu")?;
-            let fn_mlp_gate_up_geglu_dp4a = get_fn("mlp_gate_up_geglu_dp4a")?;
+            let fn_mlp_gate_up_geglu_q4_0_smem = get_fn("mlp_gate_up_geglu_q4_0_smem")?;
             let fn_rmsnorm = get_fn("rmsnorm_f32")?;
             let fn_rmsnorm_residual_add = get_fn("rmsnorm_residual_add_f32")?;
             let fn_rmsnorm_rope_kv = get_fn("rmsnorm_rope_kv_f32")?;
             let fn_geglu = get_fn("geglu_f32")?;
             let fn_vision_attn = get_fn("vision_attn_f32")?;
             let fn_moe_gate_up_geglu = get_fn("moe_gate_up_geglu_quant")?;
-            let fn_moe_gate_up_geglu_dp4a = get_fn("moe_gate_up_geglu_dp4a")?;
+            let fn_moe_gate_up_geglu_q4_0_smem = get_fn("moe_gate_up_geglu_q4_0_smem")?;
             let fn_moe_down_reduce = get_fn("moe_down_reduce_quant")?;
-            let fn_moe_down_reduce_dp4a = get_fn("moe_down_reduce_dp4a")?;
+            let fn_moe_down_reduce_q4_0_smem = get_fn("moe_down_reduce_q4_0_smem")?;
             let fn_rope_inplace = get_fn("rope_inplace_f32")?;
             let fn_gqa_attn = get_fn("gqa_attn_f32")?;
             let fn_residual_add = get_fn("residual_add_f32")?;
@@ -1865,20 +1714,20 @@ impl CudaBackend {
                 fn_matvec,
                 fn_matvec_quant,
                 fn_matvec_quant_2row,
-                fn_quantize_q8_0,
-                fn_matvec_q4_0_dp4a,
-                fn_matvec_q8_0_dp4a,
+                fn_matvec_q4_0_smem,
+                fn_matvec_q8_0_smem,
+                fn_matvec_bf16_vec,
                 fn_mlp_gate_up_geglu,
-                fn_mlp_gate_up_geglu_dp4a,
+                fn_mlp_gate_up_geglu_q4_0_smem,
                 fn_rmsnorm,
                 fn_rmsnorm_residual_add,
                 fn_rmsnorm_rope_kv,
                 fn_geglu,
                 fn_vision_attn,
                 fn_moe_gate_up_geglu,
-                fn_moe_gate_up_geglu_dp4a,
+                fn_moe_gate_up_geglu_q4_0_smem,
                 fn_moe_down_reduce,
-                fn_moe_down_reduce_dp4a,
+                fn_moe_down_reduce_q4_0_smem,
                 fn_rope_inplace,
                 fn_gqa_attn,
                 fn_residual_add,
@@ -1994,7 +1843,70 @@ impl CudaBackend {
         if let Some((qtype_id, row_bytes)) = w.quant {
             let mut qt_u = qtype_id;
             let mut rb_u = row_bytes as u32;
-            // 2-row-per-warp fast path for single-token Q4_0 / Q8_0 GEMV with large N (halves X traffic!)
+            // 128-bit coalesced SMEM-staged exact-f32 GEMV for single-token Q4_0 / Q8_0
+            if m == 1 && (qtype_id == 2 || qtype_id == 8) && w.in_features.is_multiple_of(32) {
+                let mut params: [*mut c_void; 6] = [
+                    &mut a_arg as *mut _ as *mut c_void,
+                    &mut w_arg as *mut _ as *mut c_void,
+                    &mut c_arg as *mut _ as *mut c_void,
+                    &mut n_u as *mut _ as *mut c_void,
+                    &mut k_u as *mut _ as *mut c_void,
+                    &mut rb_u as *mut _ as *mut c_void,
+                ];
+                let func = if qtype_id == 2 {
+                    self.fn_matvec_q4_0_smem
+                } else {
+                    self.fn_matvec_q8_0_smem
+                };
+                return check_cu(
+                    (self.fns.cuLaunchKernel)(
+                        func,
+                        n_u.div_ceil(4),
+                        1,
+                        1,
+                        32,
+                        4,
+                        1,
+                        0,
+                        self.handle.stream,
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(matvec_smem)",
+                );
+            }
+            // 128-bit coalesced uint4 BF16 GEMV (e.g. 55 MB per_layer_model_proj on E4B)
+            if m == 1
+                && qtype_id == 30
+                && w.in_features.is_multiple_of(8)
+                && (w_arg & 15) == 0
+                && (a_arg & 15) == 0
+            {
+                let mut params: [*mut c_void; 5] = [
+                    &mut a_arg as *mut _ as *mut c_void,
+                    &mut w_arg as *mut _ as *mut c_void,
+                    &mut c_arg as *mut _ as *mut c_void,
+                    &mut n_u as *mut _ as *mut c_void,
+                    &mut k_u as *mut _ as *mut c_void,
+                ];
+                return check_cu(
+                    (self.fns.cuLaunchKernel)(
+                        self.fn_matvec_bf16_vec,
+                        n_u.div_ceil(4),
+                        1,
+                        1,
+                        32,
+                        4,
+                        1,
+                        0,
+                        self.handle.stream,
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(matvec_bf16_vec)",
+                );
+            }
+            // 2-row-per-warp fallback for unaligned Q4_0 / Q8_0
             if m == 1 && n_u >= 1024 && (qtype_id == 2 || qtype_id == 8) {
                 let mut params: [*mut c_void; 7] = [
                     &mut a_arg as *mut _ as *mut c_void,
@@ -2976,316 +2888,238 @@ __global__ void matvec_quant_2row(
 }
 
 // ============================================================================
-// Hardware __dp4a Q8_0 Activation Quantization + 4-Row-Per-Warp GEMV / MLP / MoE
+// 128-bit Coalesced SMEM-Staged Exact-F32 GEMV / MLP / MoE Kernels
 // ============================================================================
 
-__device__ __forceinline__ int dp4a_s32(int a, int b, int c) {
-#if __CUDA_ARCH__ >= 610
-    int res;
-    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
-    return res;
-#else
-    const signed char* pa = (const signed char*)&a;
-    const signed char* pb = (const signed char*)&b;
-    return c + (int)pa[0]*(int)pb[0] + (int)pa[1]*(int)pb[1]
-             + (int)pa[2]*(int)pb[2] + (int)pa[3]*(int)pb[3];
-#endif
-}
-
-__device__ __forceinline__ unsigned int read_u32_2b(const unsigned char* p) {
-    unsigned short lo = *(const unsigned short*)p;
-    unsigned short hi = *(const unsigned short*)(p + 2u);
-    return (unsigned int)lo | ((unsigned int)hi << 16);
-}
-
-// Quantize [M, K] f32 activations into Q8_0 blocks (36 bytes = 4-byte float d + 32 int8 qs).
-__global__ void quantize_q8_0_f32(
-    const float* __restrict__ X,
-    unsigned char* __restrict__ Qx,
-    unsigned int M, unsigned int K
-) {
-    unsigned int nb = K >> 5;
-    unsigned int b = blockIdx.x * 4u + threadIdx.y;
-    unsigned int m_idx = blockIdx.y;
-    if (b >= nb || m_idx >= M) return;
-    unsigned int tid = threadIdx.x;
-    float v = X[(size_t)m_idx * K + (size_t)b * 32u + tid];
-    float amax = fabsf(v);
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-    }
-    float d = amax / 127.0f;
-    float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    int q = __float2int_rn(v * id);
-    if (q > 127) q = 127;
-    if (q < -127) q = -127;
-    unsigned char* dst = Qx + ((size_t)m_idx * nb + b) * 36u;
-    if (tid == 0u) *(float*)dst = d;
-    ((signed char*)(dst + 4u))[tid] = (signed char)q;
-}
-
-// 4-row-per-warp Q4_0 x Q8_0 hardware __dp4a GEMV (16 output rows per CTA).
-__global__ void matvec_q4_0_dp4a_4row(
-    const unsigned char* __restrict__ Qx,
-    const unsigned char* __restrict__ W,
-    float* __restrict__ Y,
-    unsigned int N, unsigned int K, unsigned int row_bytes
-) {
-    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
-    if (row0 >= N) return;
-    unsigned int tid = threadIdx.x;
-    unsigned int nb = K >> 5;
-    unsigned int grp = tid >> 2;
-    unsigned int lane4 = (tid & 3u) * 4u;
-    unsigned int nvalid = (N - row0 < 4u) ? (N - row0) : 4u;
-
-    const unsigned char* w0 = W + (size_t)row0 * row_bytes;
-    const unsigned char* w1 = (nvalid > 1u) ? (w0 + (size_t)row_bytes) : w0;
-    const unsigned char* w2 = (nvalid > 2u) ? (w1 + (size_t)row_bytes) : w0;
-    const unsigned char* w3 = (nvalid > 3u) ? (w2 + (size_t)row_bytes) : w0;
-
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    for (unsigned int b = grp; b < nb; b += 8u) {
-        const unsigned char* qxb = Qx + (size_t)b * 36u;
-        float dx = *(const float*)qxb;
-        int x_lo = *(const int*)(qxb + 4u + lane4);
-        int x_hi = *(const int*)(qxb + 20u + lane4);
-        int bias = dp4a_s32(0x08080808, x_lo, dp4a_s32(0x08080808, x_hi, 0));
-
-        size_t boff = (size_t)b * 18u;
-        {
-            const unsigned char* blk = w0 + boff;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            unsigned int q = read_u32_2b(blk + 2u + lane4);
-            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
-                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
-            s0 = fmaf(dw * dx, (float)dot, s0);
-        }
-        if (nvalid > 1u) {
-            const unsigned char* blk = w1 + boff;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            unsigned int q = read_u32_2b(blk + 2u + lane4);
-            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
-                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
-            s1 = fmaf(dw * dx, (float)dot, s1);
-        }
-        if (nvalid > 2u) {
-            const unsigned char* blk = w2 + boff;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            unsigned int q = read_u32_2b(blk + 2u + lane4);
-            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
-                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
-            s2 = fmaf(dw * dx, (float)dot, s2);
-        }
-        if (nvalid > 3u) {
-            const unsigned char* blk = w3 + boff;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            unsigned int q = read_u32_2b(blk + 2u + lane4);
-            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
-                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
-            s3 = fmaf(dw * dx, (float)dot, s3);
-        }
-    }
-    s0 = warp_sum(s0);
-    if (nvalid > 1u) s1 = warp_sum(s1);
-    if (nvalid > 2u) s2 = warp_sum(s2);
-    if (nvalid > 3u) s3 = warp_sum(s3);
-    if (tid == 0u) {
-        Y[row0] = s0;
-        if (nvalid > 1u) Y[row0 + 1u] = s1;
-        if (nvalid > 2u) Y[row0 + 2u] = s2;
-        if (nvalid > 3u) Y[row0 + 3u] = s3;
-    }
-}
-
-// 4-row-per-warp Q8_0 x Q8_0 hardware __dp4a GEMV (16 output rows per CTA; huge win on 262K lm_head).
-__global__ void matvec_q8_0_dp4a_4row(
-    const unsigned char* __restrict__ Qx,
-    const unsigned char* __restrict__ W,
-    float* __restrict__ Y,
-    unsigned int N, unsigned int K, unsigned int row_bytes
-) {
-    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
-    if (row0 >= N) return;
-    unsigned int tid = threadIdx.x;
-    unsigned int nb = K >> 5;
-    unsigned int grp = tid >> 3;
-    unsigned int lane4 = (tid & 7u) * 4u;
-    unsigned int nvalid = (N - row0 < 4u) ? (N - row0) : 4u;
-
-    const unsigned char* w0 = W + (size_t)row0 * row_bytes;
-    const unsigned char* w1 = (nvalid > 1u) ? (w0 + (size_t)row_bytes) : w0;
-    const unsigned char* w2 = (nvalid > 2u) ? (w1 + (size_t)row_bytes) : w0;
-    const unsigned char* w3 = (nvalid > 3u) ? (w2 + (size_t)row_bytes) : w0;
-
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    for (unsigned int b = grp; b < nb; b += 4u) {
-        const unsigned char* qxb = Qx + (size_t)b * 36u;
-        float dx = *(const float*)qxb;
-        int xv = *(const int*)(qxb + 4u + lane4);
-
-        size_t boff = (size_t)b * 34u;
-        {
-            const unsigned char* blk = w0 + boff;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            int wv = (int)read_u32_2b(blk + 2u + lane4);
-            s0 = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s0);
-        }
-        if (nvalid > 1u) {
-            const unsigned char* blk = w1 + boff;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            int wv = (int)read_u32_2b(blk + 2u + lane4);
-            s1 = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s1);
-        }
-        if (nvalid > 2u) {
-            const unsigned char* blk = w2 + boff;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            int wv = (int)read_u32_2b(blk + 2u + lane4);
-            s2 = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s2);
-        }
-        if (nvalid > 3u) {
-            const unsigned char* blk = w3 + boff;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            int wv = (int)read_u32_2b(blk + 2u + lane4);
-            s3 = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s3);
-        }
-    }
-    s0 = warp_sum(s0);
-    if (nvalid > 1u) s1 = warp_sum(s1);
-    if (nvalid > 2u) s2 = warp_sum(s2);
-    if (nvalid > 3u) s3 = warp_sum(s3);
-    if (tid == 0u) {
-        Y[row0] = s0;
-        if (nvalid > 1u) Y[row0 + 1u] = s1;
-        if (nvalid > 2u) Y[row0 + 2u] = s2;
-        if (nvalid > 3u) Y[row0 + 3u] = s3;
-    }
-}
-
-__device__ __forceinline__ void dot_dp4a_warp_pair(
-    const unsigned char* __restrict__ qx_row,
-    const unsigned char* __restrict__ wrow0,
-    const unsigned char* __restrict__ wrow1,
-    unsigned int K,
-    unsigned int qtype,
-    unsigned int tid,
-    float* out0,
-    float* out1
-) {
-    unsigned int nb = K >> 5;
-    float s0 = 0.0f, s1 = 0.0f;
-    if (qtype == 2u) {
-        unsigned int grp = tid >> 2;
-        unsigned int lane4 = (tid & 3u) * 4u;
-        for (unsigned int b = grp; b < nb; b += 8u) {
-            const unsigned char* qxb = qx_row + (size_t)b * 36u;
-            float dx = *(const float*)qxb;
-            int x_lo = *(const int*)(qxb + 4u + lane4);
-            int x_hi = *(const int*)(qxb + 20u + lane4);
-            int bias = dp4a_s32(0x08080808, x_lo, dp4a_s32(0x08080808, x_hi, 0));
-            size_t boff = (size_t)b * 18u;
-            const unsigned char* b0 = wrow0 + boff;
-            float d0 = f16_to_f32(*(const unsigned short*)b0);
-            unsigned int q0 = read_u32_2b(b0 + 2u + lane4);
-            int dot0 = dp4a_s32((int)(q0 & 0x0F0F0F0Fu), x_lo,
-                       dp4a_s32((int)((q0 >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
-            s0 = fmaf(d0 * dx, (float)dot0, s0);
-
-            const unsigned char* b1 = wrow1 + boff;
-            float d1 = f16_to_f32(*(const unsigned short*)b1);
-            unsigned int q1 = read_u32_2b(b1 + 2u + lane4);
-            int dot1 = dp4a_s32((int)(q1 & 0x0F0F0F0Fu), x_lo,
-                       dp4a_s32((int)((q1 >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
-            s1 = fmaf(d1 * dx, (float)dot1, s1);
-        }
-    } else {
-        unsigned int grp = tid >> 3;
-        unsigned int lane4 = (tid & 7u) * 4u;
-        for (unsigned int b = grp; b < nb; b += 4u) {
-            const unsigned char* qxb = qx_row + (size_t)b * 36u;
-            float dx = *(const float*)qxb;
-            int xv = *(const int*)(qxb + 4u + lane4);
-            size_t boff = (size_t)b * 34u;
-            const unsigned char* b0 = wrow0 + boff;
-            float d0 = f16_to_f32(*(const unsigned short*)b0);
-            int w0 = (int)read_u32_2b(b0 + 2u + lane4);
-            s0 = fmaf(d0 * dx, (float)dp4a_s32(w0, xv, 0), s0);
-
-            const unsigned char* b1 = wrow1 + boff;
-            float d1 = f16_to_f32(*(const unsigned short*)b1);
-            int w1 = (int)read_u32_2b(b1 + 2u + lane4);
-            s1 = fmaf(d1 * dx, (float)dp4a_s32(w1, xv, 0), s1);
-        }
-    }
-    *out0 = warp_sum(s0);
-    *out1 = warp_sum(s1);
-}
-
-__device__ __forceinline__ float dot_dp4a_warp(
-    const unsigned char* __restrict__ qx_row,
-    const unsigned char* __restrict__ wrow,
-    unsigned int K,
-    unsigned int qtype,
+__device__ __forceinline__ void load_tile_coalesced(
+    const unsigned char* __restrict__ src,
+    uint4* __restrict__ dst_smem,
+    unsigned int nbytes,
     unsigned int tid
 ) {
-    unsigned int nb = K >> 5;
-    float s = 0.0f;
-    if (qtype == 2u) {
-        unsigned int grp = tid >> 2;
-        unsigned int lane4 = (tid & 3u) * 4u;
-        for (unsigned int b = grp; b < nb; b += 8u) {
-            const unsigned char* qxb = qx_row + (size_t)b * 36u;
-            float dx = *(const float*)qxb;
-            int x_lo = *(const int*)(qxb + 4u + lane4);
-            int x_hi = *(const int*)(qxb + 20u + lane4);
-            int bias = dp4a_s32(0x08080808, x_lo, dp4a_s32(0x08080808, x_hi, 0));
-            const unsigned char* blk = wrow + (size_t)b * 18u;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            unsigned int q = read_u32_2b(blk + 2u + lane4);
-            int dot = dp4a_s32((int)(q & 0x0F0F0F0Fu), x_lo,
-                      dp4a_s32((int)((q >> 4) & 0x0F0F0F0Fu), x_hi, -bias));
-            s = fmaf(dw * dx, (float)dot, s);
+    if ((((size_t)src & 15u) == 0u) && ((nbytes & 15u) == 0u)) {
+        const uint4* s4 = (const uint4*)src;
+        unsigned int n4 = nbytes >> 4;
+        for (unsigned int i = tid; i < n4; i += 32u) {
+            dst_smem[i] = __ldg(s4 + i);
+        }
+    } else if ((((size_t)src & 3u) == 0u) && ((nbytes & 3u) == 0u)) {
+        const unsigned int* s32 = (const unsigned int*)src;
+        unsigned int* d32 = (unsigned int*)dst_smem;
+        unsigned int n32 = nbytes >> 2;
+        for (unsigned int i = tid; i < n32; i += 32u) {
+            d32[i] = __ldg(s32 + i);
         }
     } else {
-        unsigned int grp = tid >> 3;
-        unsigned int lane4 = (tid & 7u) * 4u;
-        for (unsigned int b = grp; b < nb; b += 4u) {
-            const unsigned char* qxb = qx_row + (size_t)b * 36u;
-            float dx = *(const float*)qxb;
-            int xv = *(const int*)(qxb + 4u + lane4);
-            const unsigned char* blk = wrow + (size_t)b * 34u;
-            float dw = f16_to_f32(*(const unsigned short*)blk);
-            int wv = (int)read_u32_2b(blk + 2u + lane4);
-            s = fmaf(dw * dx, (float)dp4a_s32(wv, xv, 0), s);
+        const unsigned short* s16 = (const unsigned short*)src;
+        unsigned short* d16 = (unsigned short*)dst_smem;
+        unsigned int n16 = nbytes >> 1;
+        for (unsigned int i = tid; i < n16; i += 32u) {
+            d16[i] = __ldg(s16 + i);
         }
     }
-    return warp_sum(s);
+    __syncwarp();
 }
 
-__global__ void mlp_gate_up_geglu_dp4a(
-    const unsigned char* __restrict__ Qx,
+__device__ __forceinline__ float dot_q4_0_smem_block(
+    const unsigned char* blk,
+    const float* xb
+) {
+    float d = f16_to_f32(*(const unsigned short*)blk);
+    const unsigned char* qs = blk + 2u;
+    float bsum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        unsigned char q = qs[j];
+        bsum = fmaf(xb[j],      (float)((int)(q & 0xFu) - 8), bsum);
+        bsum = fmaf(xb[j + 16], (float)((int)(q >> 4)   - 8), bsum);
+    }
+    return bsum * d;
+}
+
+__device__ __forceinline__ float dot_q8_0_smem_block(
+    const unsigned char* blk,
+    const float* xb
+) {
+    float d = f16_to_f32(*(const unsigned short*)blk);
+    const signed char* qs = (const signed char*)(blk + 2u);
+    float bsum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        bsum = fmaf(xb[j], (float)qs[j], bsum);
+    }
+    return bsum * d;
+}
+
+// Coalesced 128-bit SMEM-staged exact-f32 Q4_0 GEMV (4 warps = 4 rows/CTA, 0 bank conflicts on sm_x).
+__global__ void matvec_q4_0_smem(
+    const float* __restrict__ X,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int N, unsigned int K, unsigned int row_bytes
+) {
+    __shared__ float sm_x[32][33];
+    __shared__ uint4 sm_w[4][36]; // 4 warps * 576 bytes = 2304 bytes
+
+    unsigned int tid = threadIdx.x;
+    unsigned int wid = threadIdx.y;
+    unsigned int lin_tid = wid * 32u + tid;
+    unsigned int row = blockIdx.x * 4u + wid;
+    unsigned int nb = K >> 5;
+    const unsigned char* wrow = (row < N) ? (W + (size_t)row * row_bytes) : nullptr;
+    float sum = 0.0f;
+
+    for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
+        unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
+        unsigned int nfloats = nblk * 32u;
+        for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
+            sm_x[i >> 5][i & 31u] = __ldg(X + (size_t)b0 * 32u + i);
+        }
+        __syncthreads();
+
+        if (wrow != nullptr) {
+            load_tile_coalesced(wrow + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+            if (tid < nblk) {
+                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+                sum += dot_q4_0_smem_block(blk, sm_x[tid]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (wrow != nullptr) {
+        sum = warp_sum(sum);
+        if (tid == 0u) Y[row] = sum;
+    }
+}
+
+// Coalesced 128-bit SMEM-staged exact-f32 Q8_0 GEMV (huge win on 262K Q8_0 lm_head!).
+__global__ void matvec_q8_0_smem(
+    const float* __restrict__ X,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int N, unsigned int K, unsigned int row_bytes
+) {
+    __shared__ float sm_x[32][33];
+    __shared__ uint4 sm_w[4][68]; // 4 warps * 1088 bytes = 4352 bytes
+
+    unsigned int tid = threadIdx.x;
+    unsigned int wid = threadIdx.y;
+    unsigned int lin_tid = wid * 32u + tid;
+    unsigned int row = blockIdx.x * 4u + wid;
+    unsigned int nb = K >> 5;
+    const unsigned char* wrow = (row < N) ? (W + (size_t)row * row_bytes) : nullptr;
+    float sum = 0.0f;
+
+    for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
+        unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
+        unsigned int nfloats = nblk * 32u;
+        for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
+            sm_x[i >> 5][i & 31u] = __ldg(X + (size_t)b0 * 32u + i);
+        }
+        __syncthreads();
+
+        if (wrow != nullptr) {
+            load_tile_coalesced(wrow + (size_t)b0 * 34u, sm_w[wid], nblk * 34u, tid);
+            if (tid < nblk) {
+                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 34u;
+                sum += dot_q8_0_smem_block(blk, sm_x[tid]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (wrow != nullptr) {
+        sum = warp_sum(sum);
+        if (tid == 0u) Y[row] = sum;
+    }
+}
+
+// 128-bit coalesced uint4 BF16 GEMV (8 BF16 elements per thread per load).
+__global__ void matvec_bf16_vec(
+    const float* __restrict__ X,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int N, unsigned int K
+) {
+    unsigned int row = blockIdx.x * 4u + threadIdx.y;
+    if (row >= N) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int k8 = K >> 3;
+    const uint4* w4 = (const uint4*)(W + (size_t)row * K * 2u);
+    const float4* x4 = (const float4*)X;
+    float sum = 0.0f;
+    for (unsigned int j = tid; j < k8; j += 32u) {
+        uint4 wv = __ldg(w4 + j);
+        float4 xa = __ldg(x4 + j * 2u);
+        float4 xb = __ldg(x4 + j * 2u + 1u);
+        sum = fmaf(xa.x, bf16_to_f32((unsigned short)(wv.x & 0xFFFFu)), sum);
+        sum = fmaf(xa.y, bf16_to_f32((unsigned short)(wv.x >> 16)),      sum);
+        sum = fmaf(xa.z, bf16_to_f32((unsigned short)(wv.y & 0xFFFFu)), sum);
+        sum = fmaf(xa.w, bf16_to_f32((unsigned short)(wv.y >> 16)),      sum);
+        sum = fmaf(xb.x, bf16_to_f32((unsigned short)(wv.z & 0xFFFFu)), sum);
+        sum = fmaf(xb.y, bf16_to_f32((unsigned short)(wv.z >> 16)),      sum);
+        sum = fmaf(xb.z, bf16_to_f32((unsigned short)(wv.w & 0xFFFFu)), sum);
+        sum = fmaf(xb.w, bf16_to_f32((unsigned short)(wv.w >> 16)),      sum);
+    }
+    sum = warp_sum(sum);
+    if (tid == 0u) Y[row] = sum;
+}
+
+// Coalesced 128-bit SMEM-staged exact-f32 fused MLP gate+up+GeGLU for Q4_0 (m == 1).
+__global__ void mlp_gate_up_geglu_q4_0_smem(
+    const float* __restrict__ X,
     const unsigned char* __restrict__ W_gate,
     const unsigned char* __restrict__ W_up,
     float* __restrict__ Out,
-    unsigned int M, unsigned int N, unsigned int K,
-    unsigned int qtype, unsigned int row_bytes, unsigned int mode
+    unsigned int N, unsigned int K, unsigned int row_bytes, unsigned int mode
 ) {
-    unsigned int row = blockIdx.x * 4u + threadIdx.y;
-    unsigned int m_idx = blockIdx.y;
-    if (row >= N || m_idx >= M) return;
+    __shared__ float sm_x[32][33];
+    __shared__ uint4 sm_w[4][36];
+
     unsigned int tid = threadIdx.x;
-    const unsigned char* qx_row = Qx + (size_t)m_idx * (K >> 5) * 36u;
-    const unsigned char* wg = W_gate + (size_t)row * row_bytes;
-    const unsigned char* wu = W_up + (size_t)row * row_bytes;
-    float g, u;
-    dot_dp4a_warp_pair(qx_row, wg, wu, K, qtype, tid, &g, &u);
-    if (tid == 0u) {
-        Out[(size_t)m_idx * N + row] = apply_act(g, mode) * u;
+    unsigned int wid = threadIdx.y;
+    unsigned int lin_tid = wid * 32u + tid;
+    unsigned int row = blockIdx.x * 4u + wid;
+    unsigned int nb = K >> 5;
+    const unsigned char* wg = (row < N) ? (W_gate + (size_t)row * row_bytes) : nullptr;
+    const unsigned char* wu = (row < N) ? (W_up   + (size_t)row * row_bytes) : nullptr;
+    float g_sum = 0.0f, u_sum = 0.0f;
+
+    for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
+        unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
+        unsigned int nfloats = nblk * 32u;
+        for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
+            sm_x[i >> 5][i & 31u] = __ldg(X + (size_t)b0 * 32u + i);
+        }
+        __syncthreads();
+
+        if (wg != nullptr) {
+            load_tile_coalesced(wg + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+            if (tid < nblk) {
+                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+                g_sum += dot_q4_0_smem_block(blk, sm_x[tid]);
+            }
+            __syncwarp();
+            load_tile_coalesced(wu + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+            if (tid < nblk) {
+                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+                u_sum += dot_q4_0_smem_block(blk, sm_x[tid]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (wg != nullptr) {
+        g_sum = warp_sum(g_sum);
+        u_sum = warp_sum(u_sum);
+        if (tid == 0u) Out[row] = apply_act(g_sum, mode) * u_sum;
     }
 }
 
-__global__ void moe_gate_up_geglu_dp4a(
-    const unsigned char* __restrict__ Qx,
+// Coalesced 128-bit SMEM-staged exact-f32 MoE gate+up+GeGLU for Q4_0.
+__global__ void moe_gate_up_geglu_q4_0_smem(
+    const float* __restrict__ X,
     const unsigned char* __restrict__ W_gu,
     const unsigned int* __restrict__ exp_ids,
     float* __restrict__ Out_act,
@@ -3298,28 +3132,62 @@ __global__ void moe_gate_up_geglu_dp4a(
     unsigned long long expert_stride,
     unsigned int mode
 ) {
-    unsigned int r = blockIdx.x * 4u + threadIdx.y;
+    (void)qtype;
+    __shared__ float sm_x[32][33];
+    __shared__ uint4 sm_w[4][36];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int wid = threadIdx.y;
+    unsigned int lin_tid = wid * 32u + tid;
+    unsigned int r = blockIdx.x * 4u + wid;
     unsigned int k_idx = blockIdx.y;
     unsigned int t = blockIdx.z;
-    if (r >= moe_inter || k_idx >= top_k || t >= seq_len) return;
-    unsigned int tid = threadIdx.x;
+    if (k_idx >= top_k || t >= seq_len) return;
+
     unsigned int exp_id = exp_ids[(size_t)t * top_k + k_idx];
-    const unsigned char* qx_tok = Qx + (size_t)t * (hidden >> 5) * 36u;
+    const float* x_tok = X + (size_t)t * hidden;
     const unsigned char* w_exp = W_gu + (size_t)exp_id * (size_t)expert_stride;
-    float g, u;
-    dot_dp4a_warp_pair(
-        qx_tok,
-        w_exp + (size_t)r * row_bytes,
-        w_exp + (size_t)(r + moe_inter) * row_bytes,
-        hidden, qtype, tid, &g, &u
-    );
-    if (tid == 0u) {
-        Out_act[((size_t)t * top_k + k_idx) * moe_inter + r] = apply_act(g, mode) * u;
+    const unsigned char* wg = (r < moe_inter) ? (w_exp + (size_t)r * row_bytes) : nullptr;
+    const unsigned char* wu = (r < moe_inter) ? (w_exp + (size_t)(r + moe_inter) * row_bytes) : nullptr;
+    unsigned int nb = hidden >> 5;
+    float g_sum = 0.0f, u_sum = 0.0f;
+
+    for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
+        unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
+        unsigned int nfloats = nblk * 32u;
+        for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
+            sm_x[i >> 5][i & 31u] = __ldg(x_tok + (size_t)b0 * 32u + i);
+        }
+        __syncthreads();
+
+        if (wg != nullptr) {
+            load_tile_coalesced(wg + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+            if (tid < nblk) {
+                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+                g_sum += dot_q4_0_smem_block(blk, sm_x[tid]);
+            }
+            __syncwarp();
+            load_tile_coalesced(wu + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+            if (tid < nblk) {
+                const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+                u_sum += dot_q4_0_smem_block(blk, sm_x[tid]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (wg != nullptr) {
+        g_sum = warp_sum(g_sum);
+        u_sum = warp_sum(u_sum);
+        if (tid == 0u) {
+            Out_act[((size_t)t * top_k + k_idx) * moe_inter + r] = apply_act(g_sum, mode) * u_sum;
+        }
     }
 }
 
-__global__ void moe_down_reduce_dp4a(
-    const unsigned char* __restrict__ Qact,
+// Coalesced 128-bit SMEM-staged exact-f32 MoE down-projection + weighted reduction for Q4_0.
+__global__ void moe_down_reduce_q4_0_smem(
+    const float* __restrict__ Act,
     const unsigned char* __restrict__ W_dn,
     const unsigned int* __restrict__ exp_ids,
     const float* __restrict__ exp_weights,
@@ -3332,22 +3200,55 @@ __global__ void moe_down_reduce_dp4a(
     unsigned int row_bytes,
     unsigned long long expert_stride
 ) {
-    unsigned int row = blockIdx.x * 4u + threadIdx.y;
-    unsigned int t = blockIdx.y;
-    if (row >= hidden || t >= seq_len) return;
+    (void)qtype;
+    __shared__ float sm_x[32][33];
+    __shared__ uint4 sm_w[4][36];
+
     unsigned int tid = threadIdx.x;
-    size_t act_row_bytes = (size_t)(moe_inter >> 5) * 36u;
+    unsigned int wid = threadIdx.y;
+    unsigned int lin_tid = wid * 32u + tid;
+    unsigned int row = blockIdx.x * 4u + wid;
+    unsigned int t = blockIdx.y;
+    if (t >= seq_len) return;
+
+    unsigned int nb = moe_inter >> 5;
     float total = 0.0f;
+
     for (unsigned int k_idx = 0u; k_idx < top_k; ++k_idx) {
         unsigned int exp_id = exp_ids[(size_t)t * top_k + k_idx];
-        const unsigned char* wrow = W_dn + (size_t)exp_id * (size_t)expert_stride + (size_t)row * row_bytes;
-        const unsigned char* qxrow = Qact + ((size_t)t * top_k + k_idx) * act_row_bytes;
-        float val = dot_dp4a_warp(qxrow, wrow, moe_inter, qtype, tid);
-        if (tid == 0u) {
-            total = fmaf(val, exp_weights[(size_t)t * top_k + k_idx], total);
+        const float* act_row = Act + ((size_t)t * top_k + k_idx) * moe_inter;
+        const unsigned char* wrow = (row < hidden)
+            ? (W_dn + (size_t)exp_id * (size_t)expert_stride + (size_t)row * row_bytes)
+            : nullptr;
+        float sum = 0.0f;
+
+        for (unsigned int b0 = 0u; b0 < nb; b0 += 32u) {
+            unsigned int nblk = (nb - b0 < 32u) ? (nb - b0) : 32u;
+            unsigned int nfloats = nblk * 32u;
+            for (unsigned int i = lin_tid; i < nfloats; i += 128u) {
+                sm_x[i >> 5][i & 31u] = __ldg(act_row + (size_t)b0 * 32u + i);
+            }
+            __syncthreads();
+
+            if (wrow != nullptr) {
+                load_tile_coalesced(wrow + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
+                if (tid < nblk) {
+                    const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
+                    sum += dot_q4_0_smem_block(blk, sm_x[tid]);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (wrow != nullptr) {
+            sum = warp_sum(sum);
+            if (tid == 0u) {
+                total = fmaf(sum, exp_weights[(size_t)t * top_k + k_idx], total);
+            }
         }
     }
-    if (tid == 0u) {
+
+    if (row < hidden && tid == 0u) {
         Out[(size_t)t * hidden + row] = total;
     }
 }

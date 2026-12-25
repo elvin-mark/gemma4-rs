@@ -6,7 +6,7 @@ use crate::backend::cuda::{
     SCRATCH_ARGMAX_TMP, SCRATCH_ATTN_OUT, SCRATCH_FF_OUT, SCRATCH_H, SCRATCH_K, SCRATCH_LOGITS,
     SCRATCH_MLP_ACT, SCRATCH_MLP_UP, SCRATCH_MOE_H1, SCRATCH_MOE_META, SCRATCH_MOE_SCORES,
     SCRATCH_MOE_X2, SCRATCH_NORMED, SCRATCH_PLE_ALL, SCRATCH_PLE_TOK, SCRATCH_Q, SCRATCH_STEP_POS,
-    SCRATCH_TMP, SCRATCH_V, SCRATCH_VIS_BIDS, SCRATCH_XQ8,
+    SCRATCH_TMP, SCRATCH_V, SCRATCH_VIS_BIDS,
 };
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
@@ -152,7 +152,6 @@ struct CudaCorePtrs {
     mlp_act_ptr: CUdeviceptr,
     mlp_up_ptr: CUdeviceptr,
     ff_out_ptr: CUdeviceptr,
-    xq8_ptr: CUdeviceptr,
     moe_h1_ptr: CUdeviceptr,
     moe_x2_ptr: CUdeviceptr,
     moe_scores_ptr: CUdeviceptr,
@@ -1153,14 +1152,6 @@ impl Gemma4TextModel {
         let mlp_up_ptr = sess.ensure_slot(SCRATCH_MLP_UP, seq_len * max_inter.max(1) * 4)?;
         let ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * hidden * 4)?;
 
-        // Size Q8_0 activation scratch once for the largest quantized GEMV / MoE activation input
-        let max_q8_elems = hidden
-            .max(max_q_dim)
-            .max(max_inter)
-            .max(moe_act_len)
-            .max(ple_dim);
-        let xq8_ptr = sess.ensure_slot(SCRATCH_XQ8, seq_len * max_q8_elems.div_ceil(32) * 36)?;
-
         let (moe_h1_ptr, moe_x2_ptr, moe_scores_ptr, moe_ids_ptr, moe_wts_ptr) =
             if cfg.enable_moe_block {
                 let h1 = sess.ensure_slot(SCRATCH_MOE_H1, seq_len * hidden * 4)?;
@@ -1221,7 +1212,6 @@ impl Gemma4TextModel {
                 mlp_act_ptr,
                 mlp_up_ptr,
                 ff_out_ptr,
-                xq8_ptr,
                 moe_h1_ptr,
                 moe_x2_ptr,
                 moe_scores_ptr,
@@ -1312,31 +1302,7 @@ impl Gemma4TextModel {
                 .q_proj
                 .cuda_desc()
                 .ok_or_else(|| Error::Backend("missing CUDA q_proj".into()))?;
-
-            // Quantize pre-attention normed vector to Q8_0 once and share across Q, K, V dp4a GEMVs
-            let qx_opt = if seq_len == 1 && hidden.is_multiple_of(32) {
-                let q_dp4a = matches!(q_desc.quant, Some((2 | 8, _)));
-                let k_dp4a = attn
-                    .k_proj
-                    .as_ref()
-                    .and_then(|w| w.cuda_desc())
-                    .is_some_and(|d| matches!(d.quant, Some((2 | 8, _))));
-                let v_dp4a = attn
-                    .v_proj
-                    .as_ref()
-                    .and_then(|w| w.cuda_desc())
-                    .is_some_and(|d| matches!(d.quant, Some((2 | 8, _))));
-                if q_dp4a || k_dp4a || v_dp4a {
-                    sess.quantize_q8_0(ptrs.normed_ptr, ptrs.xq8_ptr, 1, hidden)?;
-                    Some(ptrs.xq8_ptr)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            sess.linear_prequant(ptrs.normed_ptr, qx_opt, q_desc, ptrs.q_ptr, seq_len)?;
+            sess.linear(ptrs.normed_ptr, q_desc, ptrs.q_ptr, seq_len)?;
             // Fused Q RMSNorm + RoPE (in-place on q_ptr)
             sess.rmsnorm_rope_kv(
                 ptrs.q_ptr,
@@ -1372,7 +1338,7 @@ impl Gemma4TextModel {
                         .as_ref()
                         .and_then(|w| w.cuda_desc())
                         .ok_or_else(|| Error::Backend("missing CUDA k_proj".into()))?;
-                    sess.linear_prequant(ptrs.normed_ptr, qx_opt, k_desc, ptrs.k_ptr, seq_len)?;
+                    sess.linear(ptrs.normed_ptr, k_desc, ptrs.k_ptr, seq_len)?;
 
                     if attn.use_k_eq_v {
                         // Fused V RMSNorm written directly to KV cache at position (reads raw k_ptr)
@@ -1386,7 +1352,7 @@ impl Gemma4TextModel {
                             .as_ref()
                             .and_then(|w| w.cuda_desc())
                             .ok_or_else(|| Error::Backend("missing CUDA v_proj".into()))?;
-                        sess.linear_prequant(ptrs.normed_ptr, qx_opt, v_desc, ptrs.v_ptr, seq_len)?;
+                        sess.linear(ptrs.normed_ptr, v_desc, ptrs.v_ptr, seq_len)?;
                         sess.rmsnorm_rope_kv(
                             ptrs.v_ptr, None, None, dst_v, seq_len, past_len, d_pos_ptr, nkvh, hd,
                             eps, true,
