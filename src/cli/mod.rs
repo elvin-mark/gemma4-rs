@@ -83,6 +83,7 @@ fn parse_device(s: &str) -> Result<DevicePreference> {
         "cpu" => Ok(DevicePreference::Cpu),
         "gpu" => Ok(DevicePreference::Gpu),
         "cuda" => Ok(DevicePreference::Cuda),
+        "metal" => Ok(DevicePreference::Metal),
         "vulkan" => Ok(DevicePreference::Vulkan),
         "auto" => Ok(DevicePreference::Auto),
         _ => Err(Error::InvalidArg(format!("invalid --device '{s}'"))),

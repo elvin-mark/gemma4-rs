@@ -481,6 +481,24 @@ unsafe fn matmul_nt_quantized_cols(
                 _ => {}
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            match ggml_type {
+                GgmlType::Q4_0 => {
+                    matvec_q4_0_neon(a, b_raw, row_bytes, k, col_start, col_end, out_ptr);
+                    return;
+                }
+                GgmlType::Q8_0 => {
+                    matvec_q8_0_neon(a, b_raw, row_bytes, k, col_start, col_end, out_ptr);
+                    return;
+                }
+                GgmlType::BF16 => {
+                    matvec_bf16_neon(a, b_raw, row_bytes, k, col_start, col_end, out_ptr);
+                    return;
+                }
+                _ => {}
+            }
+        }
 
         let mut scratch = if needs_dequant_scratch(ggml_type) {
             vec![0.0f32; k]
@@ -2003,7 +2021,189 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: AVX2 + FMA checked.
         return unsafe { dot_f32_avx2(a, b) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets (Apple Silicon, ARM64 Linux).
+        return unsafe { dot_f32_neon(a, b) };
+    }
+    #[allow(unreachable_code)]
     a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut i = 0;
+    while i + 8 <= n {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+        i += 8;
+    }
+    acc0 = vaddq_f32(acc0, acc1);
+    while i + 4 <= n {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+        i += 4;
+    }
+    let mut s = vaddvq_f32(acc0);
+    while i < n {
+        s += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    s
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn axpy_f32_neon(dst: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let vs = vdupq_n_f32(scale);
+    let mut i = 0;
+    while i + 4 <= n {
+        let vd = vld1q_f32(dp.add(i));
+        let vr = vfmaq_f32(vd, vs, vld1q_f32(sp.add(i)));
+        vst1q_f32(dp.add(i), vr);
+        i += 4;
+    }
+    while i < n {
+        *dp.add(i) += scale * *sp.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_dot_i8x16_f32(
+    q: std::arch::aarch64::int8x16_t,
+    xp: *const f32,
+) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    let lo16 = vmovl_s8(vget_low_s8(q));
+    let hi16 = vmovl_s8(vget_high_s8(q));
+    let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+    let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+    let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+    let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+    let a0 = vmulq_f32(f0, vld1q_f32(xp));
+    let a1 = vfmaq_f32(a0, f1, vld1q_f32(xp.add(4)));
+    let a2 = vfmaq_f32(a1, f2, vld1q_f32(xp.add(8)));
+    vfmaq_f32(a2, f3, vld1q_f32(xp.add(12)))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn matvec_q4_0_neon(
+    x: &[f32],
+    b_raw: &[u8],
+    row_bytes: usize,
+    k: usize,
+    col_start: usize,
+    col_end: usize,
+    out_ptr: *mut f32,
+) {
+    use std::arch::aarch64::*;
+    let nb = k / 32;
+    let x_ptr = x.as_ptr();
+    let mask0f = vdupq_n_u8(0x0F);
+    let sub8 = vdupq_n_s8(8);
+
+    for col in col_start..col_end {
+        let w = b_raw.as_ptr().add(col * row_bytes);
+        let mut acc = vdupq_n_f32(0.0);
+        for b in 0..nb {
+            let blk = w.add(b * 18);
+            let h = u16::from_le_bytes([*blk, *blk.add(1)]);
+            let d = vdupq_n_f32(f16_to_f32(h));
+            let qs = vld1q_u8(blk.add(2));
+            let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, mask0f)), sub8);
+            let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(qs, 4)), sub8);
+            let xb = x_ptr.add(b * 32);
+            let bsum = vaddq_f32(
+                neon_dot_i8x16_f32(lo, xb),
+                neon_dot_i8x16_f32(hi, xb.add(16)),
+            );
+            acc = vfmaq_f32(acc, bsum, d);
+        }
+        *out_ptr.add(col) = vaddvq_f32(acc);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn matvec_q8_0_neon(
+    x: &[f32],
+    b_raw: &[u8],
+    row_bytes: usize,
+    k: usize,
+    col_start: usize,
+    col_end: usize,
+    out_ptr: *mut f32,
+) {
+    use std::arch::aarch64::*;
+    let nb = k / 32;
+    let x_ptr = x.as_ptr();
+
+    for col in col_start..col_end {
+        let w = b_raw.as_ptr().add(col * row_bytes);
+        let mut acc = vdupq_n_f32(0.0);
+        for b in 0..nb {
+            let blk = w.add(b * 34);
+            let h = u16::from_le_bytes([*blk, *blk.add(1)]);
+            let d = vdupq_n_f32(f16_to_f32(h));
+            let q0 = vld1q_s8(blk.add(2) as *const i8);
+            let q1 = vld1q_s8(blk.add(18) as *const i8);
+            let xb = x_ptr.add(b * 32);
+            let bsum = vaddq_f32(
+                neon_dot_i8x16_f32(q0, xb),
+                neon_dot_i8x16_f32(q1, xb.add(16)),
+            );
+            acc = vfmaq_f32(acc, bsum, d);
+        }
+        *out_ptr.add(col) = vaddvq_f32(acc);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn matvec_bf16_neon(
+    x: &[f32],
+    b_raw: &[u8],
+    row_bytes: usize,
+    k: usize,
+    col_start: usize,
+    col_end: usize,
+    out_ptr: *mut f32,
+) {
+    use std::arch::aarch64::*;
+    let x_ptr = x.as_ptr();
+    let k8 = k & !7;
+    for col in col_start..col_end {
+        let w = b_raw.as_ptr().add(col * row_bytes) as *const u16;
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0;
+        while i < k8 {
+            let u0 = vld1_u16(w.add(i));
+            let u1 = vld1_u16(w.add(i + 4));
+            let f0 = vreinterpretq_f32_u32(vshll_n_u16(u0, 16));
+            let f1 = vreinterpretq_f32_u32(vshll_n_u16(u1, 16));
+            acc0 = vfmaq_f32(acc0, f0, vld1q_f32(x_ptr.add(i)));
+            acc1 = vfmaq_f32(acc1, f1, vld1q_f32(x_ptr.add(i + 4)));
+            i += 8;
+        }
+        let mut s = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < k {
+            s += bf16_to_f32(*w.add(i)) * *x_ptr.add(i);
+            i += 1;
+        }
+        *out_ptr.add(col) = s;
+    }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2040,6 +2240,15 @@ pub fn axpy_f32(dst: &mut [f32], src: &[f32], scale: f32) {
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe {
+            axpy_f32_neon(dst, src, scale);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d += scale * s;
     }

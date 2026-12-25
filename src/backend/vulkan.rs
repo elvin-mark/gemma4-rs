@@ -528,7 +528,12 @@ unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Result<T> {
 
 impl VkFns {
     unsafe fn load() -> Result<Self> {
-        let candidates = ["libvulkan.so.1", "libvulkan.so"];
+        let candidates = [
+            "libvulkan.so.1",
+            "libvulkan.so",
+            "libvulkan.1.dylib",
+            "libMoltenVK.dylib",
+        ];
         let mut lib = ptr::null_mut();
         for c in candidates {
             let cs = CString::new(c).unwrap();
