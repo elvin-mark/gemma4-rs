@@ -634,7 +634,7 @@ impl<'a> CudaSession<'a> {
                     );
                 }
             }
-            if (2..=8).contains(&m) && qtype_id == 2 && gate_w.in_features.is_multiple_of(32) {
+            if m >= 2 && qtype_id == 2 && gate_w.in_features.is_multiple_of(32) {
                 let mut x_arg = x_ptr;
                 let mut wg_arg = gate_w.buf.ptr + gate_w.byte_offset as u64;
                 let mut wu_arg = up_w.buf.ptr + up_w.byte_offset as u64;
@@ -660,7 +660,7 @@ impl<'a> CudaSession<'a> {
                         (self.cu.fns.cuLaunchKernel)(
                             self.cu.fn_mlp_gate_up_geglu_q4_0_smem_batch,
                             n_u.div_ceil(4),
-                            1,
+                            m_u.div_ceil(8),
                             1,
                             32,
                             4,
@@ -1924,12 +1924,9 @@ impl CudaBackend {
                     "cuLaunchKernel(matvec_smem)",
                 );
             }
-            // Small-batch (2..=8, e.g. MTP speculative verification) weight-reusing GEMM:
-            // loads each Q4_0/Q8_0 weight row from VRAM ONCE across all `m` tokens!
-            if (2..=8).contains(&m)
-                && (qtype_id == 2 || qtype_id == 8)
-                && w.in_features.is_multiple_of(32)
-            {
+            // Tiled weight-reusing GEMM for any batch `m >= 2` (8x less VRAM traffic on prefill & MTP!):
+            // processes 8 tokens per blockIdx.y tile, loading each Q4_0/Q8_0 weight row ONCE per tile.
+            if m >= 2 && (qtype_id == 2 || qtype_id == 8) && w.in_features.is_multiple_of(32) {
                 let mut params: [*mut c_void; 7] = [
                     &mut a_arg as *mut _ as *mut c_void,
                     &mut w_arg as *mut _ as *mut c_void,
@@ -1948,7 +1945,7 @@ impl CudaBackend {
                     (self.fns.cuLaunchKernel)(
                         func,
                         n_u.div_ceil(4),
-                        1,
+                        m_u.div_ceil(8),
                         1,
                         32,
                         4,
@@ -3121,7 +3118,7 @@ __global__ void matvec_q8_0_smem(
     }
 }
 
-// Small-batch (2..=8) weight-reusing Q4_0 GEMM: reads W ONCE from VRAM across all M tokens!
+// Tiled weight-reusing Q4_0 GEMM for any M >= 2: processes 8 tokens per blockIdx.y tile (8x less VRAM traffic!).
 __global__ void matvec_q4_0_smem_batch(
     const float* __restrict__ X,
     const unsigned char* __restrict__ W,
@@ -3132,7 +3129,9 @@ __global__ void matvec_q4_0_smem_batch(
     unsigned int tid = threadIdx.x;
     unsigned int wid = threadIdx.y;
     unsigned int row = blockIdx.x * 4u + wid;
-    if (row >= N) return;
+    unsigned int m0 = blockIdx.y * 8u;
+    if (row >= N || m0 >= M) return;
+    unsigned int m_cnt = (M - m0 < 8u) ? (M - m0) : 8u;
     unsigned int nb = K >> 5;
     const unsigned char* wrow = W + (size_t)row * row_bytes;
     float sum[8];
@@ -3145,19 +3144,19 @@ __global__ void matvec_q4_0_smem_batch(
         if (tid < nblk) {
             const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
             size_t xoff = (size_t)(b0 + tid) * 32u;
-            for (unsigned int t = 0u; t < M; ++t) {
-                sum[t] += dot_q4_0_smem_block(blk, X + (size_t)t * K + xoff);
+            for (unsigned int t = 0u; t < m_cnt; ++t) {
+                sum[t] += dot_q4_0_smem_block(blk, X + (size_t)(m0 + t) * K + xoff);
             }
         }
         __syncwarp();
     }
-    for (unsigned int t = 0u; t < M; ++t) {
+    for (unsigned int t = 0u; t < m_cnt; ++t) {
         float s = warp_sum(sum[t]);
-        if (tid == 0u) Y[(size_t)t * N + row] = s;
+        if (tid == 0u) Y[(size_t)(m0 + t) * N + row] = s;
     }
 }
 
-// Small-batch (2..=8) weight-reusing Q8_0 GEMM: reads W ONCE from VRAM across all M tokens!
+// Tiled weight-reusing Q8_0 GEMM for any M >= 2: processes 8 tokens per blockIdx.y tile (8x less VRAM traffic!).
 __global__ void matvec_q8_0_smem_batch(
     const float* __restrict__ X,
     const unsigned char* __restrict__ W,
@@ -3168,7 +3167,9 @@ __global__ void matvec_q8_0_smem_batch(
     unsigned int tid = threadIdx.x;
     unsigned int wid = threadIdx.y;
     unsigned int row = blockIdx.x * 4u + wid;
-    if (row >= N) return;
+    unsigned int m0 = blockIdx.y * 8u;
+    if (row >= N || m0 >= M) return;
+    unsigned int m_cnt = (M - m0 < 8u) ? (M - m0) : 8u;
     unsigned int nb = K >> 5;
     const unsigned char* wrow = W + (size_t)row * row_bytes;
     float sum[8];
@@ -3181,19 +3182,19 @@ __global__ void matvec_q8_0_smem_batch(
         if (tid < nblk) {
             const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 34u;
             size_t xoff = (size_t)(b0 + tid) * 32u;
-            for (unsigned int t = 0u; t < M; ++t) {
-                sum[t] += dot_q8_0_smem_block(blk, X + (size_t)t * K + xoff);
+            for (unsigned int t = 0u; t < m_cnt; ++t) {
+                sum[t] += dot_q8_0_smem_block(blk, X + (size_t)(m0 + t) * K + xoff);
             }
         }
         __syncwarp();
     }
-    for (unsigned int t = 0u; t < M; ++t) {
+    for (unsigned int t = 0u; t < m_cnt; ++t) {
         float s = warp_sum(sum[t]);
-        if (tid == 0u) Y[(size_t)t * N + row] = s;
+        if (tid == 0u) Y[(size_t)(m0 + t) * N + row] = s;
     }
 }
 
-// Small-batch (2..=8) weight-reusing fused MLP gate+up+GeGLU for Q4_0!
+// Tiled weight-reusing fused MLP gate+up+GeGLU for Q4_0 (any M >= 2, 8 tokens per tile!).
 __global__ void mlp_gate_up_geglu_q4_0_smem_batch(
     const float* __restrict__ X,
     const unsigned char* __restrict__ W_gate,
@@ -3205,7 +3206,9 @@ __global__ void mlp_gate_up_geglu_q4_0_smem_batch(
     unsigned int tid = threadIdx.x;
     unsigned int wid = threadIdx.y;
     unsigned int row = blockIdx.x * 4u + wid;
-    if (row >= N) return;
+    unsigned int m0 = blockIdx.y * 8u;
+    if (row >= N || m0 >= M) return;
+    unsigned int m_cnt = (M - m0 < 8u) ? (M - m0) : 8u;
     unsigned int nb = K >> 5;
     const unsigned char* wg = W_gate + (size_t)row * row_bytes;
     const unsigned char* wu = W_up   + (size_t)row * row_bytes;
@@ -3219,24 +3222,24 @@ __global__ void mlp_gate_up_geglu_q4_0_smem_batch(
         load_tile_coalesced(wg + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
         if (tid < nblk) {
             const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
-            for (unsigned int t = 0u; t < M; ++t) {
-                g_sum[t] += dot_q4_0_smem_block(blk, X + (size_t)t * K + xoff);
+            for (unsigned int t = 0u; t < m_cnt; ++t) {
+                g_sum[t] += dot_q4_0_smem_block(blk, X + (size_t)(m0 + t) * K + xoff);
             }
         }
         __syncwarp();
         load_tile_coalesced(wu + (size_t)b0 * 18u, sm_w[wid], nblk * 18u, tid);
         if (tid < nblk) {
             const unsigned char* blk = ((const unsigned char*)sm_w[wid]) + tid * 18u;
-            for (unsigned int t = 0u; t < M; ++t) {
-                u_sum[t] += dot_q4_0_smem_block(blk, X + (size_t)t * K + xoff);
+            for (unsigned int t = 0u; t < m_cnt; ++t) {
+                u_sum[t] += dot_q4_0_smem_block(blk, X + (size_t)(m0 + t) * K + xoff);
             }
         }
         __syncwarp();
     }
-    for (unsigned int t = 0u; t < M; ++t) {
+    for (unsigned int t = 0u; t < m_cnt; ++t) {
         float gs = warp_sum(g_sum[t]);
         float us = warp_sum(u_sum[t]);
-        if (tid == 0u) Out[(size_t)t * N + row] = apply_act(gs, mode) * us;
+        if (tid == 0u) Out[(size_t)(m0 + t) * N + row] = apply_act(gs, mode) * us;
     }
 }
 

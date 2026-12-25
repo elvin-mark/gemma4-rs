@@ -548,12 +548,18 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
 
         let mut parser = Gemma4StreamParser::new(stop_sequences);
         let mut saw_tool_call = false;
+        let mut saw_reasoning = false;
         let mut client_ok = true;
+        let mut silent_tokens = 0usize;
 
         let mut emit_events = |events: Vec<StreamEvent>, s: &mut TcpStream| -> bool {
             for ev in events {
                 match ev {
                     StreamEvent::Reasoning(r) if !r.is_empty() => {
+                        if !saw_reasoning && r.trim().is_empty() {
+                            continue;
+                        }
+                        saw_reasoning = true;
                         let chunk = build_chat_chunk(
                             &req_id,
                             created,
@@ -620,9 +626,22 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
                     return true;
                 }
                 let events = parser.push(&piece);
-                if !emit_events(events, stream) {
-                    client_ok = false;
-                    return false;
+                if events.is_empty() {
+                    silent_tokens += 1;
+                    // Send SSE keep-alive comment while buffering large tool calls so clients/proxies don't time out
+                    if silent_tokens.is_multiple_of(32)
+                        && (stream.write_all(b": keep-alive\n\n").is_err()
+                            || stream.flush().is_err())
+                    {
+                        client_ok = false;
+                        return false;
+                    }
+                } else {
+                    silent_tokens = 0;
+                    if !emit_events(events, stream) {
+                        client_ok = false;
+                        return false;
+                    }
                 }
                 !parser.is_stopped()
             },
@@ -729,7 +748,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         } else {
             message.insert("content".into(), JsonValue::String(content));
         }
-        if !reasoning.is_empty() {
+        if !reasoning.trim().is_empty() {
             message.insert("reasoning_content".into(), JsonValue::String(reasoning));
         }
         if !parsed_calls.is_empty() {
