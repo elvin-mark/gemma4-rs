@@ -28,7 +28,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 ```text
 .
 ├── .devcontainer/           # VS Code Dev Container (Rust, Vulkan, glslang, Python)
-├── Dockerfile               # Multi-stage production container (CPU + Vulkan GPU)
+├── Dockerfile               # Multi-target production container (CPU, Vulkan GPU, NVIDIA CUDA)
 ├── build.rs                 # Compiles GLSL compute shaders -> SPIR-V (glslc or glslangValidator)
 ├── shaders/                 # Vulkan GLSL compute shaders (matmul, matvec, rmsnorm, geglu, elementwise)
 ├── src/
@@ -94,17 +94,32 @@ No `nvcc`, Vulkan ICD, or extra Rust crates are required—`gemma4` dynamically 
 
 ### Docker
 
+The multi-target [Dockerfile](Dockerfile) builds one universal binary and provides three runtime targets:
+- `runtime` *(default)*: CPU + Vulkan GPU (`--device /dev/dri`)
+- `cuda`: NVIDIA CUDA via NVRTC + CPU (`--gpus all`)
+- `cpu`: Minimal CPU-only image (no GPU drivers)
+
 ```bash
-# Build production image
+# Build default image (CPU + Vulkan)
 docker build -t gemma4-rs .
+
+# Build NVIDIA CUDA image
+docker build --target cuda -t gemma4-rs:cuda .
+
+# Build minimal CPU-only image
+docker build --target cpu -t gemma4-rs:cpu .
 
 # Run OpenAI-compatible server on CPU
 docker run --rm -p 8080:8080 -v /path/to/model:/model:ro \
-  gemma4-rs serve --model /model --host 0.0.0.0 --port 8080 --device cpu
+  gemma4-rs:cpu serve --model /model --host 0.0.0.0 --port 8080 --device cpu
 
 # Run with Vulkan GPU acceleration (/dev/dri)
 docker run --rm --device /dev/dri -p 8080:8080 -v /path/to/model:/model:ro \
   gemma4-rs serve --model /model --host 0.0.0.0 --port 8080 --device gpu
+
+# Run with NVIDIA CUDA acceleration (requires NVIDIA Container Toolkit)
+docker run --rm --gpus all -p 8080:8080 -v /path/to/model:/model:ro \
+  gemma4-rs:cuda serve --model /model --host 0.0.0.0 --port 8080 --device cuda
 ```
 
 ### Dev Container
