@@ -1764,6 +1764,48 @@ impl Gemma4TextModel {
         Ok((logits, h_ret))
     }
 
+    /// Batched greedy verification pass for MTP speculative decoding: runs the decoder, `lm_head`,
+    /// and on-GPU `argmax` for all `seq_len` positions, copying back only `seq_len` token IDs
+    /// (`seq_len * 4` bytes instead of `seq_len * vocab * 4` bytes) and `[seq_len, hidden]` states.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_cuda_greedy_batch_with_hidden(
+        &self,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+        lm_head: &WeightMatrix,
+        cu: &CudaBackend,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        let hidden = self.config.hidden_size;
+        let vocab = lm_head.out_features;
+        let lm_desc = lm_head
+            .cuda_desc()
+            .ok_or_else(|| Error::Backend("missing CUDA lm_head".into()))?;
+
+        let mut sess = cu.begin_session()?;
+        let h_ptr = self.forward_cuda_core(
+            &mut sess,
+            inputs_embeds,
+            token_ple,
+            vision_block_ids,
+            seq_len,
+            cache,
+        )?;
+        let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, seq_len * vocab * 4)?;
+        sess.linear(h_ptr, lm_desc, logits_ptr, seq_len)?;
+
+        // `tanh(x / cap) * cap` is strictly monotonic for cap > 0, so argmax is identical without softcap
+        let mut tokens = Vec::with_capacity(seq_len);
+        for t in 0..seq_len {
+            let row_ptr = logits_ptr + (t * vocab * 4) as u64;
+            tokens.push(sess.argmax_u32(row_ptr, vocab)?);
+        }
+        let h_ret = sess.dtoh_f32(h_ptr, seq_len * hidden)?;
+        Ok((tokens, h_ret))
+    }
+
     /// Full GPU-resident greedy forward pass: executes all layers, GPU KV cache, `lm_head`,
     /// `softcap`, and two-stage on-GPU `argmax` — copying only **4 bytes** (`u32`) back to host!
     /// For steady-state `seq_len == 1` decoding, captures the entire decode step into a reusable

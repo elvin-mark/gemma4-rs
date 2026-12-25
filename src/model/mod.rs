@@ -815,17 +815,50 @@ impl Gemma4Model {
             let mut verify_ids = Vec::with_capacity(1 + k_steps);
             verify_ids.push(cur_tok);
             verify_ids.extend_from_slice(&draft_tokens);
-            let (mut all_logits, all_hidden) =
-                self.forward_with_hidden(&verify_ids, &[], &[], &mut cache, true)?;
 
             // 4. Lossless accept/reject
             let mut accepted = 0usize;
             let mut next_tok = 0u32;
             let mut hit_eos = false;
+            let all_hidden: Vec<f32>;
 
             if params.temperature <= 0.0 {
+                // Fast greedy CUDA verification: argmax on GPU (copies ~20 bytes instead of 5.2 MB!)
+                let (t_tokens, h_out) = if let Backend::Cuda(cu) = &self.backend {
+                    let (inputs_embeds, token_ple, vis_opt) =
+                        self.prepare_embeddings(&verify_ids, &[], &[])?;
+                    match self.language_model.forward_cuda_greedy_batch_with_hidden(
+                        &inputs_embeds,
+                        token_ple.as_deref(),
+                        vis_opt.as_deref(),
+                        verify_ids.len(),
+                        &mut cache,
+                        &self.lm_head,
+                        cu,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            eprintln!("[CUDA fallback mtp_verify]: {e}");
+                            let (all_logits, h_out) =
+                                self.forward_with_hidden(&verify_ids, &[], &[], &mut cache, true)?;
+                            let toks: Vec<u32> = (0..verify_ids.len())
+                                .map(|j| argmax(&all_logits[j * vocab..(j + 1) * vocab]))
+                                .collect();
+                            (toks, h_out)
+                        }
+                    }
+                } else {
+                    let (all_logits, h_out) =
+                        self.forward_with_hidden(&verify_ids, &[], &[], &mut cache, true)?;
+                    let toks: Vec<u32> = (0..verify_ids.len())
+                        .map(|j| argmax(&all_logits[j * vocab..(j + 1) * vocab]))
+                        .collect();
+                    (toks, h_out)
+                };
+                all_hidden = h_out;
+
                 for (j, &dt) in draft_tokens.iter().enumerate() {
-                    let t_tok = argmax(&all_logits[j * vocab..(j + 1) * vocab]);
+                    let t_tok = t_tokens[j];
                     if t_tok == dt {
                         accepted += 1;
                         if self.config.eos_token_ids.contains(&dt) {
@@ -844,9 +877,12 @@ impl Gemma4Model {
                     }
                 }
                 if !hit_eos && accepted == k_steps {
-                    next_tok = argmax(&all_logits[k_steps * vocab..(k_steps + 1) * vocab]);
+                    next_tok = t_tokens[k_steps];
                 }
             } else {
+                let (mut all_logits, h_out) =
+                    self.forward_with_hidden(&verify_ids, &[], &[], &mut cache, true)?;
+                all_hidden = h_out;
                 for (j, &dt) in draft_tokens.iter().enumerate() {
                     let p_t = logits_to_probs(&mut all_logits[j * vocab..(j + 1) * vocab], params);
                     let p_d = &draft_probs[j];
