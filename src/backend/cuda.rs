@@ -1492,7 +1492,7 @@ impl<'a> CudaSession<'a> {
     }
 
     pub(crate) fn argmax_u32(&mut self, logits_ptr: CUdeviceptr, len: usize) -> Result<u32> {
-        let n_blocks = len.div_ceil(1024).clamp(1, 256);
+        let n_blocks = len.div_ceil(1024).clamp(1, 128);
         let tmp_ptr = self.ensure_slot(SCRATCH_ARGMAX_TMP, n_blocks * 8)?;
         let out_ptr = self.ensure_slot(SCRATCH_ARGMAX_OUT, 16)?;
         self.argmax_launch_only(logits_ptr, len, tmp_ptr, out_ptr)?;
@@ -1506,7 +1506,7 @@ impl<'a> CudaSession<'a> {
         tmp_ptr: CUdeviceptr,
         out_ptr: CUdeviceptr,
     ) -> Result<()> {
-        let n_blocks = (len.div_ceil(1024)).clamp(1, 256) as u32;
+        let n_blocks = (len.div_ceil(1024)).clamp(1, 128) as u32;
         let vals_ptr = tmp_ptr;
         let idxs_ptr = tmp_ptr + (n_blocks as u64) * 4;
         let mut la = logits_ptr;
@@ -3850,8 +3850,16 @@ __global__ void argmax_stage2_f32(
     unsigned int n_blocks
 ) {
     unsigned int tid = threadIdx.x;
-    float best_v = (tid < n_blocks) ? in_vals[tid] : -3.402823466e+38f;
-    unsigned int best_i = (tid < n_blocks) ? in_idxs[tid] : 0xFFFFFFFFu;
+    float best_v = -3.402823466e+38f;
+    unsigned int best_i = 0xFFFFFFFFu;
+    for (unsigned int i = tid; i < n_blocks; i += blockDim.x) {
+        float v = in_vals[i];
+        unsigned int idx = in_idxs[i];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
 
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);

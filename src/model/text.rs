@@ -1805,7 +1805,7 @@ impl Gemma4TextModel {
             )?;
             let step_pos_ptr = sess.ensure_slot(SCRATCH_STEP_POS, 16)?;
             let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, vocab * 4)?;
-            let argmax_blocks = vocab.div_ceil(1024).clamp(1, 256);
+            let argmax_blocks = vocab.div_ceil(1024).clamp(1, 128);
             let argmax_tmp_ptr = sess.ensure_slot(SCRATCH_ARGMAX_TMP, argmax_blocks * 8)?;
             let argmax_out_ptr = sess.ensure_slot(SCRATCH_ARGMAX_OUT, 16)?;
 
