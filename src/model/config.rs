@@ -45,6 +45,10 @@ pub struct Gemma4TextConfig {
     pub moe_intermediate_size: usize,
     pub sliding_rope: RopeParams,
     pub full_rope: RopeParams,
+    /// True for encoder-only bidirectional models (e.g. `google/embeddinggemma-2`).
+    pub is_bidirectional_encoder: bool,
+    /// Output embedding dimension for embedding models (`None` for causal LMs).
+    pub embedding_dim: Option<usize>,
 }
 
 impl Gemma4TextConfig {
@@ -57,7 +61,9 @@ impl Gemma4TextConfig {
     }
 
     pub fn layer_num_kv_heads(&self, layer_idx: usize) -> usize {
-        if self.layer_types[layer_idx] == "full_attention" && self.attention_k_eq_v {
+        if self.layer_types[layer_idx] == "full_attention"
+            && (self.attention_k_eq_v || self.is_bidirectional_encoder)
+        {
             self.num_global_key_value_heads
                 .unwrap_or(self.num_key_value_heads)
         } else {
@@ -142,11 +148,12 @@ impl Gemma4Config {
             .get_meta("general.architecture")
             .and_then(|v| v.as_str())
             .unwrap_or("gemma4");
-        if arch != "gemma4" {
+        if arch != "gemma4" && arch != "gemma-embedding2" {
             return Err(Error::Config(format!(
-                "GGUF architecture '{arch}' is not 'gemma4'"
+                "GGUF architecture '{arch}' is not 'gemma4' or 'gemma-embedding2'"
             )));
         }
+        let is_embedding2 = arch == "gemma-embedding2";
 
         let k = |suffix: &str| format!("{arch}.{suffix}");
         let meta_usize = |suffix: &str, default: usize| -> usize {
@@ -230,13 +237,36 @@ impl Gemma4Config {
         let global_head_dim = meta_usize("attention.key_length", 512);
         let head_dim = meta_usize("attention.key_length_swa", global_head_dim);
         let num_kv_shared_layers = meta_usize("attention.shared_kv_layers", 0);
-        let sliding_window = meta_usize("attention.sliding_window", 512);
+        // llama.cpp stores `2 * hf_sliding_window` for bidirectional EmbeddingGemma 2.
+        let raw_sliding_window = meta_usize("attention.sliding_window", 512);
+        let sliding_window = if is_embedding2 {
+            raw_sliding_window / 2
+        } else {
+            raw_sliding_window
+        };
         let rms_norm_eps = meta_f32("attention.layer_norm_rms_epsilon", 1e-6);
         let hidden_size_per_layer_input = meta_usize("embedding_length_per_layer_input", 0);
-        let final_logit_softcapping = gguf
-            .get_meta(&k("final_logit_softcapping"))
-            .and_then(|v| v.as_f32())
-            .filter(|&c| c > 0.0);
+        let final_logit_softcapping = if is_embedding2 {
+            None
+        } else {
+            gguf.get_meta(&k("final_logit_softcapping"))
+                .and_then(|v| v.as_f32())
+                .filter(|&c| c > 0.0)
+        };
+        let embedding_dim = if is_embedding2 {
+            let dim = gguf
+                .get_meta(&k("embedding_length_out"))
+                .and_then(|v| v.as_usize())
+                .or_else(|| {
+                    gguf.tensors
+                        .get("output.weight")
+                        .and_then(|t| t.dims.get(1).copied())
+                })
+                .unwrap_or(768);
+            Some(dim)
+        } else {
+            None
+        };
 
         let num_experts = meta_usize("expert_count", 0);
         let top_k_experts = meta_usize("expert_used_count", 0);
@@ -286,7 +316,7 @@ impl Gemma4Config {
             .and_then(|v| v.as_f64())
             .unwrap_or(10_000.0);
 
-        let tie_word_embeddings = !gguf.contains("output.weight");
+        let tie_word_embeddings = !is_embedding2 && !gguf.contains("output.weight");
 
         let text_config = Gemma4TextConfig {
             vocab_size,
@@ -308,14 +338,16 @@ impl Gemma4Config {
             sliding_window,
             layer_types,
             final_logit_softcapping,
-            use_bidirectional_attention: if enable_moe_block {
+            use_bidirectional_attention: if is_embedding2 {
+                Some("all".to_string())
+            } else if enable_moe_block {
                 Some("vision".to_string())
             } else {
                 None
             },
             vocab_size_per_layer_input: vocab_size,
             hidden_size_per_layer_input,
-            attention_k_eq_v,
+            attention_k_eq_v: !is_embedding2 && attention_k_eq_v,
             num_kv_shared_layers,
             enable_moe_block,
             use_double_wide_mlp,
@@ -329,11 +361,17 @@ impl Gemma4Config {
                 factor: 1.0,
             },
             full_rope: RopeParams {
-                rope_type: "proportional".to_string(),
+                rope_type: if is_embedding2 {
+                    "default".to_string()
+                } else {
+                    "proportional".to_string()
+                },
                 rope_theta: rope_freq_full,
-                partial_rotary_factor: 0.25,
+                partial_rotary_factor: if is_embedding2 { 1.0 } else { 0.25 },
                 factor: 1.0,
             },
+            is_bidirectional_encoder: is_embedding2,
+            embedding_dim,
         };
 
         Ok(Self {
@@ -355,6 +393,9 @@ impl Gemma4Config {
     pub fn from_json_str(text: &str) -> Result<Self> {
         let root = JsonValue::parse(text)?;
         let tc = root.get("text_config").unwrap_or(&root);
+        let is_embedding2 = root.get("model_type").and_then(|v| v.as_str())
+            == Some("embedding_gemma2")
+            || tc.get("model_type").and_then(|v| v.as_str()) == Some("embedding_gemma2_text");
 
         let top_eos = parse_eos_ids(root.get("eos_token_id"));
         let text_eos = parse_eos_ids(tc.get("eos_token_id"));
@@ -398,29 +439,65 @@ impl Gemma4Config {
         );
         let full_rope = parse_rope(
             rope_params.and_then(|r| r.get("full_attention")),
-            "proportional",
+            if is_embedding2 {
+                "default"
+            } else {
+                "proportional"
+            },
             1_000_000.0,
-            0.25,
+            if is_embedding2 { 1.0 } else { 0.25 },
         );
 
         let head_dim = get_usize(tc, "head_dim", 256);
-        let global_head_dim = get_usize(tc, "global_head_dim", 512);
-        let tie_word_embeddings = root
-            .get("tie_word_embeddings")
-            .and_then(|v| v.as_bool())
-            .or_else(|| tc.get("tie_word_embeddings").and_then(|v| v.as_bool()))
-            .unwrap_or(true);
+        let first_full_cfg = layer_types
+            .iter()
+            .position(|t| t == "full_attention")
+            .and_then(|idx| {
+                tc.get("per_layer_config")
+                    .and_then(|plc| plc.get(&idx.to_string()))
+            });
+        let global_head_dim = tc
+            .get("global_head_dim")
+            .and_then(|v| v.as_usize())
+            .or_else(|| {
+                first_full_cfg
+                    .and_then(|c| c.get("head_dim"))
+                    .and_then(|v| v.as_usize())
+            })
+            .unwrap_or(512);
+        let num_global_key_value_heads = tc
+            .get("num_global_key_value_heads")
+            .and_then(|v| v.as_usize())
+            .or_else(|| {
+                first_full_cfg
+                    .and_then(|c| c.get("num_key_value_heads"))
+                    .and_then(|v| v.as_usize())
+            });
+        let tie_word_embeddings = if is_embedding2 {
+            false
+        } else {
+            root.get("tie_word_embeddings")
+                .and_then(|v| v.as_bool())
+                .or_else(|| tc.get("tie_word_embeddings").and_then(|v| v.as_bool()))
+                .unwrap_or(true)
+        };
+        let embedding_dim = tc
+            .get("embedding_dim")
+            .and_then(|v| v.as_usize())
+            .or(if is_embedding2 { Some(768) } else { None });
 
         let text_config = Gemma4TextConfig {
             vocab_size: get_usize(tc, "vocab_size", 262_144),
-            hidden_size: get_usize(tc, "hidden_size", 2304),
-            intermediate_size: get_usize(tc, "intermediate_size", 9216),
+            hidden_size: get_usize(tc, "hidden_size", if is_embedding2 { 512 } else { 2304 }),
+            intermediate_size: get_usize(
+                tc,
+                "intermediate_size",
+                if is_embedding2 { 2048 } else { 9216 },
+            ),
             num_hidden_layers,
             num_attention_heads: get_usize(tc, "num_attention_heads", 8),
             num_key_value_heads: get_usize(tc, "num_key_value_heads", 4),
-            num_global_key_value_heads: tc
-                .get("num_global_key_value_heads")
-                .and_then(|v| v.as_usize()),
+            num_global_key_value_heads,
             head_dim,
             global_head_dim,
             hidden_activation: tc
@@ -436,14 +513,20 @@ impl Gemma4Config {
             tie_word_embeddings,
             sliding_window: get_usize(tc, "sliding_window", 512),
             layer_types,
-            final_logit_softcapping: tc
-                .get("final_logit_softcapping")
-                .and_then(|v| v.as_f64())
-                .map(|v| v as f32),
-            use_bidirectional_attention: tc
-                .get("use_bidirectional_attention")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+            final_logit_softcapping: if is_embedding2 {
+                None
+            } else {
+                tc.get("final_logit_softcapping")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+            },
+            use_bidirectional_attention: if is_embedding2 {
+                Some("all".to_string())
+            } else {
+                tc.get("use_bidirectional_attention")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            },
             vocab_size_per_layer_input: get_usize(tc, "vocab_size_per_layer_input", 262_144),
             hidden_size_per_layer_input: get_usize(tc, "hidden_size_per_layer_input", 0),
             attention_k_eq_v: get_bool(tc, "attention_k_eq_v", false),
@@ -455,6 +538,8 @@ impl Gemma4Config {
             moe_intermediate_size: get_usize(tc, "moe_intermediate_size", 0),
             sliding_rope,
             full_rope,
+            is_bidirectional_encoder: is_embedding2,
+            embedding_dim,
         };
 
         let vision_config = match root.get("vision_config") {

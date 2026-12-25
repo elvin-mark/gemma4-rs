@@ -45,7 +45,7 @@ pub fn serve(
 
     eprintln!("Gemma 4 OpenAI-compatible server listening on http://{addr}");
     eprintln!(
-        "  Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions"
+        "  Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/embeddings"
     );
 
     for stream in listener.incoming() {
@@ -144,6 +144,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
         }
         ("POST", "/v1/chat/completions") => handle_chat_completions(&mut stream, &body, state),
         ("POST", "/v1/completions") => handle_completions(&mut stream, &body, state),
+        ("POST", "/v1/embeddings") => handle_embeddings(&mut stream, &body, state),
         _ => write_json_response(
             &mut stream,
             404,
@@ -601,6 +602,239 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
 
         write_json_response(stream, 200, "OK", &JsonValue::Object(resp).to_json_string())
     }
+}
+
+fn handle_embeddings(stream: &mut TcpStream, body: &[u8], state: &ServerState) -> Result<()> {
+    let body_str = std::str::from_utf8(body)
+        .map_err(|_| Error::Server("request body is not valid UTF-8".into()))?;
+    let req = match JsonValue::parse(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &error_json(&format!("invalid JSON: {e}")),
+            )
+        }
+    };
+
+    let input_val = match req.get("input") {
+        Some(v) => v,
+        None => {
+            return write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &error_json("missing 'input' field"),
+            )
+        }
+    };
+    let dimensions = req.get("dimensions").and_then(|v| v.as_usize());
+    let normalize = req
+        .get("normalize")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    // Normalize `input` into a list of items (each item is either a String or a multimodal parts Array).
+    let items: Vec<&JsonValue> = match input_val {
+        JsonValue::String(_) => vec![input_val],
+        JsonValue::Array(arr) if !arr.is_empty() => {
+            // Distinguish a single multimodal content array `[{"type":"text",...}]`
+            // from a batch `["str1", "str2"]` or `[[parts1], [parts2]]`.
+            if arr[0].get("type").is_some() {
+                vec![input_val]
+            } else {
+                arr.iter().collect()
+            }
+        }
+        _ => {
+            return write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &error_json(
+                    "'input' must be a string, array of strings, or multimodal content array",
+                ),
+            )
+        }
+    };
+
+    let model = state.model.lock().unwrap();
+    let cfg = &model.config;
+
+    let mut data_arr = Vec::with_capacity(items.len());
+    let mut total_prompt_tokens = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        let mut text = String::new();
+        let mut images: Vec<ProcessedImage> = Vec::new();
+        let mut audios: Vec<ProcessedAudio> = Vec::new();
+
+        match item {
+            JsonValue::String(s) => text.push_str(s),
+            JsonValue::Array(parts) => {
+                for part in parts {
+                    let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match ptype {
+                        "text" => {
+                            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                                text.push_str(t);
+                            }
+                        }
+                        "image_url" => {
+                            let url = part
+                                .get("image_url")
+                                .and_then(|u| u.get("url").or(Some(u)))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let rgb = match load_image_from_url(url) {
+                                Ok(img) => img,
+                                Err(e) => {
+                                    return write_json_response(
+                                        stream,
+                                        400,
+                                        "Bad Request",
+                                        &error_json(&format!("failed to load image_url: {e}")),
+                                    )
+                                }
+                            };
+                            let vc = match &cfg.vision_config {
+                                Some(vc) => vc,
+                                None => {
+                                    return write_json_response(
+                                        stream,
+                                        400,
+                                        "Bad Request",
+                                        &error_json("loaded model does not support image input"),
+                                    )
+                                }
+                            };
+                            let processed = match preprocess_image(
+                                &rgb,
+                                vc.patch_size,
+                                vc.pooling_kernel_size,
+                                vc.default_output_length,
+                            ) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    return write_json_response(
+                                        stream,
+                                        400,
+                                        "Bad Request",
+                                        &error_json(&format!("image preprocessing failed: {e}")),
+                                    )
+                                }
+                            };
+                            images.push(processed);
+                            text.push_str("<|image|>");
+                        }
+                        "input_audio" => {
+                            let b64 = part
+                                .get("input_audio")
+                                .and_then(|a| a.get("data"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let ac = match &cfg.audio_config {
+                                Some(ac) => ac,
+                                None => {
+                                    return write_json_response(
+                                        stream,
+                                        400,
+                                        "Bad Request",
+                                        &error_json("loaded model does not support audio input"),
+                                    )
+                                }
+                            };
+                            let wav_bytes = match base64::decode(b64) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    return write_json_response(
+                                        stream,
+                                        400,
+                                        "Bad Request",
+                                        &error_json(&format!("invalid base64 audio: {e}")),
+                                    )
+                                }
+                            };
+                            let samples = match decode_wav_16khz(&wav_bytes) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    return write_json_response(
+                                        stream,
+                                        400,
+                                        "Bad Request",
+                                        &error_json(&format!("invalid WAV audio: {e}")),
+                                    )
+                                }
+                            };
+                            audios.push(extract_audio_features(
+                                &samples,
+                                ac.subsampling_conv_channels[0],
+                            ));
+                            text.push_str("<|audio|>");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                return write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &error_json("each embedding input item must be a string or content array"),
+                )
+            }
+        }
+
+        let raw_ids = state.tokenizer.encode(&text, true);
+        let input_ids = expand_multimodal_tokens(&raw_ids, cfg, &images, &audios);
+        total_prompt_tokens += input_ids.len();
+
+        let vec = match model.embed(&input_ids, &images, &audios, dimensions, normalize) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &error_json(&format!("embedding failed: {e}")),
+                )
+            }
+        };
+
+        let mut emb_obj = BTreeMap::new();
+        emb_obj.insert("object".into(), JsonValue::String("embedding".into()));
+        emb_obj.insert("index".into(), JsonValue::Number(idx as f64));
+        emb_obj.insert(
+            "embedding".into(),
+            JsonValue::Array(
+                vec.into_iter()
+                    .map(|v| JsonValue::Number(v as f64))
+                    .collect(),
+            ),
+        );
+        data_arr.push(JsonValue::Object(emb_obj));
+    }
+
+    let mut usage = BTreeMap::new();
+    usage.insert(
+        "prompt_tokens".into(),
+        JsonValue::Number(total_prompt_tokens as f64),
+    );
+    usage.insert(
+        "total_tokens".into(),
+        JsonValue::Number(total_prompt_tokens as f64),
+    );
+
+    let mut resp = BTreeMap::new();
+    resp.insert("object".into(), JsonValue::String("list".into()));
+    resp.insert("data".into(), JsonValue::Array(data_arr));
+    resp.insert("model".into(), JsonValue::String(state.model_name.clone()));
+    resp.insert("usage".into(), JsonValue::Object(usage));
+
+    write_json_response(stream, 200, "OK", &JsonValue::Object(resp).to_json_string())
 }
 
 fn load_image_from_url(url: &str) -> Result<RgbImage> {

@@ -288,7 +288,8 @@ impl EmbeddingTable {
 }
 
 struct PleModelWeights {
-    embed_tokens_per_layer: EmbeddingTable, // [vocab_ple, num_layers * ple_dim]
+    /// `Some` for Gemma 4 E2B/E4B; `None` for projection-only PLE (EmbeddingGemma 2).
+    embed_tokens_per_layer: Option<EmbeddingTable>, // [vocab_ple, num_layers * ple_dim]
     per_layer_model_projection: WeightMatrix,
     per_layer_projection_norm: GpuNorm,
 }
@@ -314,16 +315,28 @@ impl Gemma4TextModel {
         let embed_tokens = EmbeddingTable::from_f32(embed_tokens_f32, config.hidden_size);
 
         let ple_weights = if config.hidden_size_per_layer_input > 0 {
-            let (_, embed_tokens_per_layer_f32) =
-                st.load_f32(&format!("{prefix}.embed_tokens_per_layer.weight"))?;
-            let embed_tokens_per_layer = EmbeddingTable::from_f32(
-                embed_tokens_per_layer_f32,
-                config.num_hidden_layers * config.hidden_size_per_layer_input,
-            );
-            let (ps, pw) = st.load_f32(&format!("{prefix}.per_layer_model_projection.weight"))?;
+            let tok_ple_key = format!("{prefix}.embed_tokens_per_layer.weight");
+            let embed_tokens_per_layer = if st.contains(&tok_ple_key) {
+                let (_, embed_tokens_per_layer_f32) = st.load_f32(&tok_ple_key)?;
+                Some(EmbeddingTable::from_f32(
+                    embed_tokens_per_layer_f32,
+                    config.num_hidden_layers * config.hidden_size_per_layer_input,
+                ))
+            } else {
+                None
+            };
+            // EmbeddingGemma 2 nests projection-only PLE under `{prefix}.ple.*`.
+            let ple_prefix =
+                if st.contains(&format!("{prefix}.ple.per_layer_model_projection.weight")) {
+                    format!("{prefix}.ple")
+                } else {
+                    prefix.to_string()
+                };
+            let (ps, pw) =
+                st.load_f32(&format!("{ple_prefix}.per_layer_model_projection.weight"))?;
             let per_layer_model_projection = WeightMatrix::new(ps[0], ps[1], pw, backend)?;
             let (_, per_layer_projection_norm) =
-                st.load_f32(&format!("{prefix}.per_layer_projection_norm.weight"))?;
+                st.load_f32(&format!("{ple_prefix}.per_layer_projection_norm.weight"))?;
             Some(PleModelWeights {
                 embed_tokens_per_layer,
                 per_layer_model_projection,
@@ -460,10 +473,16 @@ impl Gemma4TextModel {
             };
 
             let ple = if config.hidden_size_per_layer_input > 0 {
-                let (pgs, pgw) = st.load_f32(&format!("{lp}.per_layer_input_gate.weight"))?;
-                let (pps, ppw) = st.load_f32(&format!("{lp}.per_layer_projection.weight"))?;
+                // EmbeddingGemma 2 nests layer PLE under `{lp}.ple_block.*`.
+                let pb = if st.contains(&format!("{lp}.ple_block.per_layer_input_gate.weight")) {
+                    format!("{lp}.ple_block")
+                } else {
+                    lp.clone()
+                };
+                let (pgs, pgw) = st.load_f32(&format!("{pb}.per_layer_input_gate.weight"))?;
+                let (pps, ppw) = st.load_f32(&format!("{pb}.per_layer_projection.weight"))?;
                 let post_norm = GpuNorm::new(
-                    st.load_f32(&format!("{lp}.post_per_layer_input_norm.weight"))?
+                    st.load_f32(&format!("{pb}.post_per_layer_input_norm.weight"))?
                         .1,
                     backend,
                 )?;
@@ -542,8 +561,15 @@ impl Gemma4TextModel {
 
         let ple_weights = if config.hidden_size_per_layer_input > 0 {
             let packed_dim = config.num_hidden_layers * config.hidden_size_per_layer_input;
-            let embed_tokens_per_layer =
-                EmbeddingTable::from_gguf(gguf, "per_layer_token_embd.weight", packed_dim)?;
+            let embed_tokens_per_layer = if gguf.contains("per_layer_token_embd.weight") {
+                Some(EmbeddingTable::from_gguf(
+                    gguf,
+                    "per_layer_token_embd.weight",
+                    packed_dim,
+                )?)
+            } else {
+                None
+            };
             let per_layer_model_projection = load_wm("per_layer_model_proj.weight")?;
             let (_, per_layer_projection_norm) = gguf.load_f32("per_layer_proj_norm.weight")?;
             Some(PleModelWeights {
@@ -807,6 +833,7 @@ impl Gemma4TextModel {
     /// Compute token-identity PLE from `llm_input_ids` (where multimodal tokens are already replaced with `pad_token_id`).
     pub fn get_per_layer_inputs(&self, llm_input_ids: &[u32]) -> Option<Vec<f32>> {
         let ple_w = self.ple_weights.as_ref()?;
+        let emb_tbl = ple_w.embed_tokens_per_layer.as_ref()?;
         let num_layers = self.config.num_hidden_layers;
         let ple_dim = self.config.hidden_size_per_layer_input;
         let packed_dim = num_layers * ple_dim;
@@ -816,7 +843,7 @@ impl Gemma4TextModel {
         for (t, &id) in llm_input_ids.iter().enumerate() {
             let idx = (id as usize).min(self.config.vocab_size_per_layer_input - 1);
             let dst = &mut out[t * packed_dim..(t + 1) * packed_dim];
-            ple_w.embed_tokens_per_layer.lookup_scaled(idx, scale, dst);
+            emb_tbl.lookup_scaled(idx, scale, dst);
         }
         Some(out)
     }
@@ -1112,7 +1139,17 @@ impl Gemma4TextModel {
                 (0, 0, 0, 0, 0)
             };
 
-        let vis_bids_ptr = if let Some(bids) = vision_block_ids {
+        let all_bidir_vec = if cfg.is_bidirectional_encoder {
+            Some(vec![0i32; seq_len])
+        } else {
+            None
+        };
+        let eff_vis_bids = if cfg.is_bidirectional_encoder {
+            all_bidir_vec.as_deref()
+        } else {
+            vision_block_ids
+        };
+        let vis_bids_ptr = if let Some(bids) = eff_vis_bids {
             let p = sess.ensure_slot(SCRATCH_VIS_BIDS, bids.len() * 4)?;
             sess.htod_i32(p, bids)?;
             Some(p)
@@ -1243,14 +1280,24 @@ impl Gemma4TextModel {
                 .ok_or_else(|| Error::Backend("missing CUDA KV cache V buffer".into()))?
                 .ptr();
             let sliding_win = if attn.is_sliding {
-                Some(cfg.sliding_window)
+                // EmbeddingGemma 2 uses an inclusive symmetric radius `|q - k| <= sliding_window`,
+                // whereas our attention kernel checks `|q - k| < sliding_win`.
+                if cfg.is_bidirectional_encoder {
+                    Some(cfg.sliding_window + 1)
+                } else {
+                    Some(cfg.sliding_window)
+                }
             } else {
                 None
             };
-            let use_vis_bidir = attn.is_sliding
-                && cfg.use_bidirectional_attention.as_deref() == Some("vision")
-                && past_len == 0
-                && vis_bids_ptr.is_some();
+            let use_vis_bidir = if cfg.is_bidirectional_encoder {
+                vis_bids_ptr.is_some()
+            } else {
+                attn.is_sliding
+                    && cfg.use_bidirectional_attention.as_deref() == Some("vision")
+                    && past_len == 0
+                    && vis_bids_ptr.is_some()
+            };
 
             sess.gqa_attention(
                 q_ptr,
@@ -1630,14 +1677,34 @@ impl Gemma4TextModel {
         let kv = cache.layers[kv_layer_idx].as_ref().unwrap();
         let total_kv = kv.seq_len;
         let sliding_window = if attn.is_sliding {
-            Some(self.config.sliding_window)
+            if self.config.is_bidirectional_encoder {
+                Some(self.config.sliding_window + 1)
+            } else {
+                Some(self.config.sliding_window)
+            }
         } else {
             None
         };
-        let use_vision_bidir = attn.is_sliding
-            && self.config.use_bidirectional_attention.as_deref() == Some("vision")
-            && past_len == 0
-            && vision_block_ids.is_some();
+        let all_bidir_vec = if self.config.is_bidirectional_encoder {
+            Some(vec![0i32; seq_len])
+        } else {
+            None
+        };
+        let use_vision_bidir = if self.config.is_bidirectional_encoder {
+            true
+        } else {
+            attn.is_sliding
+                && self.config.use_bidirectional_attention.as_deref() == Some("vision")
+                && past_len == 0
+                && vision_block_ids.is_some()
+        };
+        let bidir_ids = if self.config.is_bidirectional_encoder {
+            all_bidir_vec.as_deref()
+        } else if use_vision_bidir {
+            vision_block_ids
+        } else {
+            None
+        };
 
         let num_threads = match backend {
             Backend::Cpu { num_threads } => *num_threads,
@@ -1656,11 +1723,7 @@ impl Gemma4TextModel {
             num_kv_heads,
             head_dim,
             sliding_window,
-            if use_vision_bidir {
-                vision_block_ids
-            } else {
-                None
-            },
+            bidir_ids,
             num_threads,
         );
 

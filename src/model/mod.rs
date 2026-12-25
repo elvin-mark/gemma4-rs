@@ -78,10 +78,12 @@ impl Gemma4Model {
         let config = Gemma4Config::from_dir(model_path)?;
         let st = SafeTensors::load_dir(model_path)?;
 
-        // Support both Gemma4ForConditionalGeneration (`model.language_model.*`) and
-        // standalone Gemma4ForCausalLM (`model.*`).
+        // Support Gemma4ForConditionalGeneration (`model.language_model.*`),
+        // EmbeddingGemma2Model (`language_model.*`), and standalone CausalLM (`model.*`).
         let text_prefix = if st.contains("model.language_model.embed_tokens.weight") {
             "model.language_model"
+        } else if st.contains("language_model.embed_tokens.weight") {
+            "language_model"
         } else {
             "model"
         };
@@ -90,10 +92,17 @@ impl Gemma4Model {
             Gemma4TextModel::load(&st, text_prefix, config.text_config.clone(), &backend)?;
 
         let (vision_tower, embed_vision) = if let Some(vc) = &config.vision_config {
-            if st.contains("model.vision_tower.patch_embedder.input_proj.weight") {
-                let vt = Gemma4VisionModel::load(&st, "model.vision_tower", vc.clone(), &backend)?;
-                let ev =
-                    MultimodalEmbedder::load(&st, "model.embed_vision", vc.rms_norm_eps, &backend)?;
+            let (vt_prefix, ev_prefix) =
+                if st.contains("model.vision_tower.patch_embedder.input_proj.weight") {
+                    (Some("model.vision_tower"), Some("model.embed_vision"))
+                } else if st.contains("vision_tower.patch_embedder.input_proj.weight") {
+                    (Some("vision_tower"), Some("embed_vision"))
+                } else {
+                    (None, None)
+                };
+            if let (Some(vtp), Some(evp)) = (vt_prefix, ev_prefix) {
+                let vt = Gemma4VisionModel::load(&st, vtp, vc.clone(), &backend)?;
+                let ev = MultimodalEmbedder::load(&st, evp, vc.rms_norm_eps, &backend)?;
                 (Some(vt), Some(ev))
             } else {
                 (None, None)
@@ -103,10 +112,16 @@ impl Gemma4Model {
         };
 
         let (audio_tower, embed_audio) = if let Some(ac) = &config.audio_config {
-            if st.contains("model.audio_tower.output_proj.weight") {
-                let at = Gemma4AudioModel::load(&st, "model.audio_tower", ac.clone(), &backend)?;
-                let ea =
-                    MultimodalEmbedder::load(&st, "model.embed_audio", ac.rms_norm_eps, &backend)?;
+            let (at_prefix, ea_prefix) = if st.contains("model.audio_tower.output_proj.weight") {
+                (Some("model.audio_tower"), Some("model.embed_audio"))
+            } else if st.contains("audio_tower.output_proj.weight") {
+                (Some("audio_tower"), Some("embed_audio"))
+            } else {
+                (None, None)
+            };
+            if let (Some(atp), Some(eap)) = (at_prefix, ea_prefix) {
+                let at = Gemma4AudioModel::load(&st, atp, ac.clone(), &backend)?;
+                let ea = MultimodalEmbedder::load(&st, eap, ac.rms_norm_eps, &backend)?;
                 (Some(at), Some(ea))
             } else {
                 (None, None)
@@ -115,7 +130,11 @@ impl Gemma4Model {
             (None, None)
         };
 
-        let lm_head = if st.contains("lm_head.weight") {
+        let emb_proj_key = format!("{text_prefix}.embedding_projection.weight");
+        let lm_head = if st.contains(&emb_proj_key) {
+            let (s, w) = st.load_f32(&emb_proj_key)?;
+            WeightMatrix::new(s[0], s[1], w, &backend)?
+        } else if st.contains("lm_head.weight") {
             let (s, w) = st.load_f32("lm_head.weight")?;
             WeightMatrix::new(s[0], s[1], w, &backend)?
         } else if config.tie_word_embeddings {
@@ -126,7 +145,9 @@ impl Gemma4Model {
                 &backend,
             )?
         } else {
-            return Err(Error::Model("missing lm_head.weight".into()));
+            return Err(Error::Model(
+                "missing lm_head.weight / embedding_projection.weight".into(),
+            ));
         };
 
         Ok(Self {
@@ -550,6 +571,112 @@ impl Gemma4Model {
             }
         }
         Ok(argmax(&logits))
+    }
+
+    /// True when this model is a bidirectional embedding model (e.g. `google/embeddinggemma-2`).
+    pub fn is_embedding_model(&self) -> bool {
+        self.config.text_config.embedding_dim.is_some()
+    }
+
+    /// Output embedding dimensionality (`768` for EmbeddingGemma 2, or `hidden_size` for causal models).
+    pub fn embedding_dim(&self) -> usize {
+        self.config
+            .text_config
+            .embedding_dim
+            .unwrap_or(self.config.text_config.hidden_size)
+    }
+
+    /// Compute per-token projected embeddings `[seq_len, embedding_dim]`.
+    /// For `EmbeddingGemma2Model`, this matches `model(...).last_hidden_state` 1:1.
+    pub fn embed_token_states(
+        &self,
+        input_ids: &[u32],
+        images: &[ProcessedImage],
+        audios: &[ProcessedAudio],
+    ) -> Result<Vec<f32>> {
+        if input_ids.is_empty() {
+            return Err(Error::InvalidArg(
+                "cannot embed empty token sequence".into(),
+            ));
+        }
+        let mut cache = self.new_cache();
+        if self.is_embedding_model() {
+            // `lm_head` holds `embedding_projection.weight` (`[embedding_dim, hidden_size]`)
+            // and `final_logit_softcapping` is `None`.
+            self.forward(input_ids, images, audios, &mut cache, true)
+        } else {
+            // Fallback for causal Gemma 4 models: use post-final-norm hidden states.
+            let (_, hidden) =
+                self.forward_with_hidden(input_ids, images, audios, &mut cache, true)?;
+            Ok(hidden)
+        }
+    }
+
+    /// Compute a single pooled embedding vector for `input_ids` (plus optional images/audio).
+    ///
+    /// Performs mean pooling across non-pad tokens, optional Matryoshka truncation to
+    /// `dimensions` (e.g. `512`, `256`, `128`), and optional L2 normalization.
+    pub fn embed(
+        &self,
+        input_ids: &[u32],
+        images: &[ProcessedImage],
+        audios: &[ProcessedAudio],
+        dimensions: Option<usize>,
+        normalize: bool,
+    ) -> Result<Vec<f32>> {
+        let full_dim = self.embedding_dim();
+        let target_dim = match dimensions {
+            Some(d) => {
+                if d == 0 || d > full_dim {
+                    return Err(Error::InvalidArg(format!(
+                        "requested embedding dimensions {d} out of range 1..={full_dim}"
+                    )));
+                }
+                d
+            }
+            None => full_dim,
+        };
+
+        let token_states = self.embed_token_states(input_ids, images, audios)?;
+        let seq_len = input_ids.len();
+        let pad_id = self.config.text_config.pad_token_id;
+
+        let mut pooled = vec![0.0f32; target_dim];
+        let mut count = 0usize;
+        for (t, &id) in input_ids.iter().enumerate() {
+            if id == pad_id {
+                continue;
+            }
+            let row = &token_states[t * full_dim..t * full_dim + target_dim];
+            for d in 0..target_dim {
+                pooled[d] += row[d];
+            }
+            count += 1;
+        }
+        if count == 0 {
+            // If every token happened to be pad_id, fall back to mean over all positions.
+            for t in 0..seq_len {
+                let row = &token_states[t * full_dim..t * full_dim + target_dim];
+                for d in 0..target_dim {
+                    pooled[d] += row[d];
+                }
+            }
+            count = seq_len.max(1);
+        }
+        let inv = 1.0 / (count as f32);
+        for v in &mut pooled {
+            *v *= inv;
+        }
+
+        if normalize {
+            let norm_sq: f64 = pooled.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            let norm = norm_sq.sqrt().max(1e-12);
+            for v in &mut pooled {
+                *v = (*v as f64 / norm) as f32;
+            }
+        }
+
+        Ok(pooled)
     }
 
     /// Generate tokens autoregressively, invoking `on_token(token_id)` for each generated token.

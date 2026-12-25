@@ -24,6 +24,7 @@ pub fn run() -> Result<()> {
 
     match args[1].as_str() {
         "generate" => cmd_generate(&args[2..]),
+        "embed" => cmd_embed(&args[2..]),
         "chat" => cmd_chat(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
@@ -43,6 +44,7 @@ fn print_usage() {
 
 USAGE:
   gemma4 generate --model <DIR> --prompt <TEXT> [OPTIONS]
+  gemma4 embed    --model <DIR> [--prompt <TEXT>] [--image <PATH>] [--audio <PATH>] [OPTIONS]
   gemma4 chat     --model <DIR> [OPTIONS]
   gemma4 serve    --model <DIR> [--host 127.0.0.1] [--port 8080] [OPTIONS]
   gemma4 verify   --model <DIR> --input-ids <IDS> --out-logits <BIN> [OPTIONS]
@@ -59,10 +61,14 @@ COMMON OPTIONS:
   --top-k <N>            Top-K sampling cutoff [default: 40]
   --seed <N>             RNG seed [default: 42]
 
-MULTIMODAL OPTIONS (generate / chat):
-  --image <PATH>         Attach image (PNG, BMP, PPM); repeatable (generate)
-  --audio <PATH>         Attach WAV audio; repeatable (generate)
+MULTIMODAL OPTIONS (generate / embed / chat):
+  --image <PATH>         Attach image (PNG, BMP, PPM); repeatable (generate/embed)
+  --audio <PATH>         Attach WAV audio; repeatable (generate/embed)
   --image-tokens <N>     Max soft tokens per image (70..1120) [default: 280]
+
+EMBEDDING OPTIONS (embed):
+  --dim <N>              Matryoshka output dimension (e.g. 768, 512, 256, 128)
+  --no-normalize         Skip L2 normalization of the pooled embedding vector
 
 CHAT REPL COMMANDS:
   /image <PATH>          Attach an image to the next turn
@@ -293,6 +299,145 @@ fn cmd_generate(args: &[String]) -> Result<()> {
         gen.len(),
         dt,
         gen.len() as f64 / dt.max(1e-6)
+    );
+    Ok(())
+}
+
+fn cmd_embed(args: &[String]) -> Result<()> {
+    let mut model_dir: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
+    let mut prompt = String::new();
+    let mut device = DevicePreference::Auto;
+    let mut image_paths: Vec<PathBuf> = Vec::new();
+    let mut audio_paths: Vec<PathBuf> = Vec::new();
+    let mut image_tokens: Option<usize> = None;
+    let mut dimensions: Option<usize> = None;
+    let mut normalize = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
+            }
+            "--mmproj" => {
+                i += 1;
+                mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
+            }
+            "--prompt" => {
+                i += 1;
+                prompt = req_arg(args, i, "--prompt")?.to_string();
+            }
+            "--device" => {
+                i += 1;
+                device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--image" => {
+                i += 1;
+                image_paths.push(PathBuf::from(req_arg(args, i, "--image")?));
+            }
+            "--audio" => {
+                i += 1;
+                audio_paths.push(PathBuf::from(req_arg(args, i, "--audio")?));
+            }
+            "--image-tokens" => {
+                i += 1;
+                let n: usize = req_arg(args, i, "--image-tokens")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --image-tokens".into()))?;
+                if n == 0 {
+                    return Err(Error::InvalidArg("--image-tokens must be > 0".into()));
+                }
+                image_tokens = Some(n);
+            }
+            "--dim" | "--dimensions" => {
+                i += 1;
+                let n: usize = req_arg(args, i, "--dim")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --dim".into()))?;
+                dimensions = Some(n);
+            }
+            "--no-normalize" => {
+                normalize = false;
+            }
+            other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
+        }
+        i += 1;
+    }
+
+    let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
+    let (model, tok) = load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), None, device)?;
+
+    let mut images = Vec::new();
+    for p in &image_paths {
+        let vc = model
+            .config
+            .vision_config
+            .as_ref()
+            .ok_or_else(|| Error::Model("model has no vision tower".into()))?;
+        let rgb = RgbImage::load_file(p)?;
+        images.push(preprocess_image(
+            &rgb,
+            vc.patch_size,
+            vc.pooling_kernel_size,
+            image_tokens.unwrap_or(vc.default_output_length),
+        )?);
+    }
+
+    let mut audios = Vec::new();
+    for p in &audio_paths {
+        let ac = model
+            .config
+            .audio_config
+            .as_ref()
+            .ok_or_else(|| Error::Model("model has no audio tower".into()))?;
+        let wav = load_wav_16khz(p)?;
+        audios.push(extract_audio_features(
+            &wav,
+            ac.subsampling_conv_channels[0],
+        ));
+    }
+
+    let mut content = String::new();
+    if !images.is_empty() && !prompt.contains("<|image|>") {
+        for _ in 0..images.len() {
+            content.push_str("<|image|>");
+        }
+    }
+    if !audios.is_empty() && !prompt.contains("<|audio|>") {
+        for _ in 0..audios.len() {
+            content.push_str("<|audio|>");
+        }
+    }
+    content.push_str(&prompt);
+
+    let raw_ids = tok.encode(&content, true);
+    let input_ids = expand_multimodal_tokens(&raw_ids, &model.config, &images, &audios);
+
+    let t0 = Instant::now();
+    let emb = model.embed(&input_ids, &images, &audios, dimensions, normalize)?;
+    let dt = t0.elapsed().as_secs_f64();
+
+    let mut out = String::with_capacity(emb.len() * 14 + 64);
+    out.push_str("{\"dimensions\":");
+    out.push_str(&emb.len().to_string());
+    out.push_str(",\"prompt_tokens\":");
+    out.push_str(&input_ids.len().to_string());
+    out.push_str(",\"embedding\":[");
+    for (idx, v) in emb.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{v:.7}"));
+    }
+    out.push_str("]}");
+    println!("{out}");
+    eprintln!(
+        "Embedded {} tokens -> {}-d vector in {:.2}ms",
+        input_ids.len(),
+        emb.len(),
+        dt * 1e3
     );
     Ok(())
 }
