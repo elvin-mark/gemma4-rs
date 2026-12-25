@@ -743,6 +743,106 @@ impl Gemma4Model {
         Ok(generated)
     }
 
+    /// Generate tokens reusing a persistent `KvCache` + `cached_tokens` prefix across turns
+    /// (e.g. multi-turn coding agent loops in `gemma4 serve`).
+    ///
+    /// `on_token(token_id)` returns `true` to continue generating or `false` to stop early
+    /// (e.g. when a `stop` sequence is matched or the client disconnects).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_cache<F>(
+        &self,
+        prompt_ids: &[u32],
+        images: &[ProcessedImage],
+        audios: &[ProcessedAudio],
+        params: &SamplingParams,
+        cache: &mut KvCache,
+        cached_tokens: &mut Vec<u32>,
+        mut on_token: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if prompt_ids.is_empty() || params.max_new_tokens == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Reuse the shared KV prefix only for pure-text prompts (multimodal tokens depend on images/audios)
+        let prefill_slice =
+            if images.is_empty() && audios.is_empty() && cache.seq_len == cached_tokens.len() {
+                let common = prompt_ids
+                    .iter()
+                    .zip(cached_tokens.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(prompt_ids.len().saturating_sub(1));
+                cache.truncate(common);
+                cached_tokens.truncate(common);
+                &prompt_ids[common..]
+            } else {
+                cache.clear();
+                cached_tokens.clear();
+                prompt_ids
+            };
+
+        let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut generated = Vec::new();
+
+        if params.temperature <= 0.0 {
+            let mut next_id =
+                self.forward_greedy_next_token(prefill_slice, images, audios, cache)?;
+            if images.is_empty() && audios.is_empty() {
+                cached_tokens.extend_from_slice(prefill_slice);
+            } else {
+                // Multimodal prefill: don't reuse prefix on next turn
+                cached_tokens.clear();
+            }
+
+            for step in 0..params.max_new_tokens {
+                if self.config.eos_token_ids.contains(&next_id) {
+                    break;
+                }
+                generated.push(next_id);
+                if !on_token(next_id) {
+                    break;
+                }
+                if step + 1 < params.max_new_tokens {
+                    let prev = next_id;
+                    next_id = self.forward_greedy_next_token(&[prev], &[], &[], cache)?;
+                    if !cached_tokens.is_empty() {
+                        cached_tokens.push(prev);
+                    }
+                }
+            }
+            return Ok(generated);
+        }
+
+        let mut logits = self.forward(prefill_slice, images, audios, cache, false)?;
+        if images.is_empty() && audios.is_empty() {
+            cached_tokens.extend_from_slice(prefill_slice);
+        } else {
+            cached_tokens.clear();
+        }
+
+        for step in 0..params.max_new_tokens {
+            let next_id = sample_token(&mut logits, params, &mut rng_state);
+            if self.config.eos_token_ids.contains(&next_id) {
+                break;
+            }
+            generated.push(next_id);
+            if !on_token(next_id) {
+                break;
+            }
+            if step + 1 < params.max_new_tokens {
+                logits = self.forward(&[next_id], &[], &[], cache, false)?;
+                if !cached_tokens.is_empty() {
+                    cached_tokens.push(next_id);
+                }
+            }
+        }
+
+        Ok(generated)
+    }
+
     /// Lossless speculative decoding using an attached `Gemma4MtpDrafter`.
     fn generate_with_mtp<F>(
         &self,

@@ -1,6 +1,14 @@
-//! Zero-dependency OpenAI-compatible HTTP/1.1 API server (`POST /v1/chat/completions`,
-//! `POST /v1/completions`, `GET /v1/models`, `GET /health`) with SSE streaming and full
-//! multimodal support (`image_url` base64/file and `input_audio` base64 WAV).
+//! Zero-dependency OpenAI & `llama-server` compatible HTTP/1.1 API server:
+//! - `GET /health`, `GET /props`, `GET /v1/models` (`/models`)
+//! - `POST /v1/chat/completions` (`/chat/completions`) with SSE streaming, `stream_options.include_usage`,
+//!   native Gemma 4 tool/function calling (`tools`, `tool_choice`, `role: "tool"`, `tool_calls`),
+//!   `reasoning_content` (`<|channel>thought...<channel|>`), `stop` sequences, `role: "developer"`,
+//!   multimodal `image_url` / `input_audio`, and multi-turn prefix KV-cache reuse
+//! - `POST /v1/completions` (`/completions`)
+//! - `POST /v1/embeddings` (`/embeddings`)
+//! - Supports both `Content-Length` and `Transfer-Encoding: chunked` HTTP request bodies.
+
+pub mod gemma4_tools;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,11 +25,21 @@ use crate::media::{
     decode_wav_16khz, extract_audio_features, preprocess_image, ProcessedAudio, ProcessedImage,
     RgbImage,
 };
+use crate::model::text::KvCache;
 use crate::model::{expand_multimodal_tokens, Gemma4Model, SamplingParams};
-use crate::tokenizer::{format_chat_prompt, Tokenizer};
+use crate::server::gemma4_tools::{
+    format_gemma4_chat_prompt, ChatMessage, ChatToolCall, Gemma4StreamParser, StreamEvent,
+};
+use crate::tokenizer::Tokenizer;
+
+pub struct ServerEngine {
+    pub model: Gemma4Model,
+    pub kv_cache: KvCache,
+    pub cached_tokens: Vec<u32>,
+}
 
 pub struct ServerState {
-    pub model: Mutex<Gemma4Model>,
+    pub engine: Mutex<ServerEngine>,
     pub tokenizer: Tokenizer,
     pub model_name: String,
     pub req_counter: AtomicU64,
@@ -36,8 +54,13 @@ pub fn serve(
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)?;
+    let kv_cache = model.new_cache();
     let state = Arc::new(ServerState {
-        model: Mutex::new(model),
+        engine: Mutex::new(ServerEngine {
+            model,
+            kv_cache,
+            cached_tokens: Vec::new(),
+        }),
         tokenizer,
         model_name,
         req_counter: AtomicU64::new(1),
@@ -45,7 +68,7 @@ pub fn serve(
 
     eprintln!("Gemma 4 OpenAI-compatible server listening on http://{addr}");
     eprintln!(
-        "  Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/embeddings"
+        "  Endpoints: GET /health, GET /props, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/embeddings"
     );
 
     for stream in listener.incoming() {
@@ -71,6 +94,36 @@ fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` request body.
+pub fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line)? == 0 {
+            break;
+        }
+        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex, 16)
+            .map_err(|_| Error::Server(format!("invalid chunk size '{hex}'")))?;
+        if chunk_size == 0 {
+            // Drain trailing CRLF / optional trailer headers until empty line
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 || trailer.trim().is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader.read_exact(&mut out[start..start + chunk_size])?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(out)
+}
+
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
@@ -90,6 +143,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
     let mut content_length = 0usize;
+    let mut is_chunked = false;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line)?;
@@ -100,20 +154,29 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
             }
         }
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
-    }
+    let body = if is_chunked {
+        read_chunked_body(&mut reader)?
+    } else {
+        let mut b = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut b)?;
+        }
+        b
+    };
 
     if method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\n\
             Access-Control-Allow-Origin: *\r\n\
             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-            Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+            Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept\r\n\
             Content-Length: 0\r\n\r\n";
         stream.write_all(resp.as_bytes())?;
         return Ok(());
@@ -121,7 +184,29 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
 
     match (method, path) {
         ("GET", "/health") => write_json_response(&mut stream, 200, "OK", r#"{"status":"ok"}"#),
-        ("GET", "/v1/models") => {
+        ("GET", "/props") => {
+            let ctx_len = state
+                .engine
+                .lock()
+                .map(|e| e.model.config.text_config.max_position_embeddings)
+                .unwrap_or(131072);
+            let mut gen = BTreeMap::new();
+            gen.insert("n_ctx".into(), JsonValue::Number(ctx_len as f64));
+            let mut root = BTreeMap::new();
+            root.insert("total_slots".into(), JsonValue::Number(1.0));
+            root.insert(
+                "model_path".into(),
+                JsonValue::String(state.model_name.clone()),
+            );
+            root.insert("default_generation_settings".into(), JsonValue::Object(gen));
+            write_json_response(
+                &mut stream,
+                200,
+                "OK",
+                &JsonValue::Object(root).to_json_string(),
+            )
+        }
+        ("GET", "/v1/models") | ("GET", "/models") => {
             let now = unix_timestamp();
             let mut item = BTreeMap::new();
             item.insert("id".into(), JsonValue::String(state.model_name.clone()));
@@ -142,15 +227,33 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
                 &JsonValue::Object(root).to_json_string(),
             )
         }
-        ("POST", "/v1/chat/completions") => handle_chat_completions(&mut stream, &body, state),
-        ("POST", "/v1/completions") => handle_completions(&mut stream, &body, state),
-        ("POST", "/v1/embeddings") => handle_embeddings(&mut stream, &body, state),
+        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
+            handle_chat_completions(&mut stream, &body, state)
+        }
+        ("POST", "/v1/completions") | ("POST", "/completions") => {
+            handle_completions(&mut stream, &body, state)
+        }
+        ("POST", "/v1/embeddings") | ("POST", "/embeddings") => {
+            handle_embeddings(&mut stream, &body, state)
+        }
         _ => write_json_response(
             &mut stream,
             404,
             "Not Found",
             &error_json(&format!("unknown route {method} {path}")),
         ),
+    }
+}
+
+fn parse_stop_sequences(req: &JsonValue) -> Vec<String> {
+    match req.get("stop") {
+        Some(JsonValue::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(JsonValue::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -181,11 +284,12 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         }
     };
 
+    // Default to 4096 tokens when omitted (coding agents often omit max_tokens for long edits)
     let max_tokens = req
         .get("max_completion_tokens")
         .or_else(|| req.get("max_tokens"))
         .and_then(|v| v.as_usize())
-        .unwrap_or(128);
+        .unwrap_or(4096);
     let temperature = req
         .get("temperature")
         .and_then(|v| v.as_f64())
@@ -196,18 +300,39 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
         .unwrap_or(0.95);
+    let top_k = req.get("top_k").and_then(|v| v.as_usize()).unwrap_or(40);
     let seed = req
         .get("seed")
         .and_then(|v| v.as_usize())
         .map(|v| v as u64)
         .unwrap_or(42);
     let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_usage = req
+        .get("stream_options")
+        .and_then(|so| so.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let enable_thinking = req
+        .get("enable_thinking")
+        .or_else(|| {
+            req.get("chat_template_kwargs")
+                .and_then(|k| k.get("enable_thinking"))
+        })
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let stop_sequences = parse_stop_sequences(&req);
+    let tools: Vec<JsonValue> = req
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let tool_choice = req.get("tool_choice");
 
-    let model = state.model.lock().unwrap();
-    let cfg = &model.config;
+    let mut engine = state.engine.lock().unwrap();
+    let cfg = engine.model.config.clone();
 
-    // Parse messages (text + multimodal image_url + input_audio)
-    let mut chat_turns: Vec<(String, String)> = Vec::new();
+    // Parse messages (system/developer/user/assistant/tool + multimodal image_url/input_audio + tool_calls)
+    let mut chat_messages: Vec<ChatMessage> = Vec::with_capacity(messages_arr.len());
     let mut images: Vec<ProcessedImage> = Vec::new();
     let mut audios: Vec<ProcessedAudio> = Vec::new();
 
@@ -217,6 +342,43 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             .and_then(|v| v.as_str())
             .unwrap_or("user")
             .to_string();
+        let name = msg.get("name").and_then(|v| v.as_str()).map(str::to_string);
+        let tool_call_id = msg
+            .get("tool_call_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let reasoning_content = msg
+            .get("reasoning_content")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let mut tool_calls = Vec::new();
+        if let Some(tc_arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+            for (idx, tc) in tc_arr.iter().enumerate() {
+                let id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{}", idx + 1));
+                let func = tc.get("function").unwrap_or(tc);
+                let fname = func
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool")
+                    .to_string();
+                let args = match func.get("arguments") {
+                    Some(JsonValue::String(s)) => s.clone(),
+                    Some(v @ JsonValue::Object(_)) => v.to_json_string(),
+                    _ => "{}".to_string(),
+                };
+                tool_calls.push(ChatToolCall {
+                    id,
+                    name: fname,
+                    arguments: args,
+                });
+            }
+        }
+
         let content_val = msg.get("content");
         let mut text_parts = String::new();
 
@@ -328,19 +490,26 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             }
             _ => {}
         }
-        chat_turns.push((role, text_parts));
+        chat_messages.push(ChatMessage {
+            role,
+            content: text_parts,
+            reasoning_content,
+            name,
+            tool_call_id,
+            tool_calls,
+        });
     }
 
-    let prompt = format_chat_prompt(&chat_turns);
+    let prompt = format_gemma4_chat_prompt(&chat_messages, &tools, tool_choice, enable_thinking);
     let raw_ids = state.tokenizer.encode(&prompt, true);
-    let input_ids = expand_multimodal_tokens(&raw_ids, cfg, &images, &audios);
+    let input_ids = expand_multimodal_tokens(&raw_ids, &cfg, &images, &audios);
     let prompt_tokens = input_ids.len();
 
     let params = SamplingParams {
         max_new_tokens: max_tokens,
         temperature,
         top_p,
-        top_k: 40,
+        top_k,
         seed,
         ..SamplingParams::default()
     };
@@ -351,6 +520,12 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
     );
     let created = unix_timestamp();
 
+    let ServerEngine {
+        model,
+        kv_cache,
+        cached_tokens,
+    } = &mut *engine;
+
     if is_stream {
         let header = "HTTP/1.1 200 OK\r\n\
             Content-Type: text/event-stream\r\n\
@@ -359,7 +534,6 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             Access-Control-Allow-Origin: *\r\n\r\n";
         stream.write_all(header.as_bytes())?;
 
-        // Initial role chunk
         let init_chunk = build_chat_chunk(
             &req_id,
             created,
@@ -367,37 +541,166 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             Some("assistant"),
             None,
             None,
+            None,
+            None,
         );
         write_sse(stream, &init_chunk)?;
 
-        let gen = model.generate(&input_ids, &images, &audios, &params, |tok_id| {
-            let text = state.tokenizer.decode_token(tok_id, true);
-            if !text.is_empty() {
-                let chunk =
-                    build_chat_chunk(&req_id, created, &state.model_name, None, Some(&text), None);
-                let _ = write_sse(stream, &chunk);
-            }
-        });
+        let mut parser = Gemma4StreamParser::new(stop_sequences);
+        let mut saw_tool_call = false;
+        let mut client_ok = true;
 
-        let finish = match gen {
-            Ok(ids) if ids.len() >= max_tokens => "length",
-            Ok(_) => "stop",
-            Err(_) => "stop",
+        let mut emit_events = |events: Vec<StreamEvent>, s: &mut TcpStream| -> bool {
+            for ev in events {
+                match ev {
+                    StreamEvent::Reasoning(r) if !r.is_empty() => {
+                        let chunk = build_chat_chunk(
+                            &req_id,
+                            created,
+                            &state.model_name,
+                            None,
+                            None,
+                            Some(&r),
+                            None,
+                            None,
+                        );
+                        if write_sse(s, &chunk).is_err() {
+                            return false;
+                        }
+                    }
+                    StreamEvent::Content(c) if !c.is_empty() => {
+                        let chunk = build_chat_chunk(
+                            &req_id,
+                            created,
+                            &state.model_name,
+                            None,
+                            Some(&c),
+                            None,
+                            None,
+                            None,
+                        );
+                        if write_sse(s, &chunk).is_err() {
+                            return false;
+                        }
+                    }
+                    StreamEvent::ToolCall { index, call } => {
+                        saw_tool_call = true;
+                        let chunk = build_chat_chunk(
+                            &req_id,
+                            created,
+                            &state.model_name,
+                            None,
+                            None,
+                            None,
+                            Some((index, &call)),
+                            None,
+                        );
+                        if write_sse(s, &chunk).is_err() {
+                            return false;
+                        }
+                    }
+                    StreamEvent::StopHit => return false,
+                    _ => {}
+                }
+            }
+            true
         };
+
+        let gen = model.generate_with_cache(
+            &input_ids,
+            &images,
+            &audios,
+            &params,
+            kv_cache,
+            cached_tokens,
+            |tok_id| {
+                // Decode with `skip_special = false` so `<|channel>thought`, `<|tool_call>`, `<|"|>` are preserved
+                let piece = state.tokenizer.decode_token(tok_id, false);
+                if piece.is_empty() {
+                    return true;
+                }
+                let events = parser.push(&piece);
+                if !emit_events(events, stream) {
+                    client_ok = false;
+                    return false;
+                }
+                !parser.is_stopped()
+            },
+        );
+
+        if client_ok {
+            let tail = parser.finish();
+            let _ = emit_events(tail, stream);
+        }
+
+        let completion_tokens = gen.as_ref().map(|v| v.len()).unwrap_or(0);
+        let finish = if saw_tool_call {
+            "tool_calls"
+        } else if completion_tokens >= max_tokens && !parser.is_stopped() {
+            "length"
+        } else {
+            "stop"
+        };
+
         let end_chunk = build_chat_chunk(
             &req_id,
             created,
             &state.model_name,
             None,
             None,
+            None,
+            None,
             Some(finish),
         );
-        write_sse(stream, &end_chunk)?;
-        stream.write_all(b"data: [DONE]\n\n")?;
-        stream.flush()?;
+        let _ = write_sse(stream, &end_chunk);
+
+        if include_usage {
+            let usage_chunk = build_usage_chunk(
+                &req_id,
+                created,
+                &state.model_name,
+                prompt_tokens,
+                completion_tokens,
+            );
+            let _ = write_sse(stream, &usage_chunk);
+        }
+
+        let _ = stream.write_all(b"data: [DONE]\n\n");
+        let _ = stream.flush();
         Ok(())
     } else {
-        let gen_ids = match model.generate(&input_ids, &images, &audios, &params, |_| {}) {
+        let mut parser = Gemma4StreamParser::new(stop_sequences);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut parsed_calls: Vec<ChatToolCall> = Vec::new();
+
+        let mut collect = |events: Vec<StreamEvent>| {
+            for ev in events {
+                match ev {
+                    StreamEvent::Reasoning(r) => reasoning.push_str(&r),
+                    StreamEvent::Content(c) => content.push_str(&c),
+                    StreamEvent::ToolCall { call, .. } => parsed_calls.push(call),
+                    StreamEvent::StopHit => {}
+                }
+            }
+        };
+
+        let gen_ids = match model.generate_with_cache(
+            &input_ids,
+            &images,
+            &audios,
+            &params,
+            kv_cache,
+            cached_tokens,
+            |tok_id| {
+                let piece = state.tokenizer.decode_token(tok_id, false);
+                if !piece.is_empty() {
+                    let evs = parser.push(&piece);
+                    collect(evs);
+                }
+                !parser.is_stopped()
+            },
+        ) {
             Ok(ids) => ids,
             Err(e) => {
                 return write_json_response(
@@ -408,17 +711,43 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
                 )
             }
         };
+        collect(parser.finish());
+
         let completion_tokens = gen_ids.len();
-        let finish_reason = if completion_tokens >= max_tokens {
+        let finish_reason = if !parsed_calls.is_empty() {
+            "tool_calls"
+        } else if completion_tokens >= max_tokens && !parser.is_stopped() {
             "length"
         } else {
             "stop"
         };
-        let text = state.tokenizer.decode(&gen_ids, true);
 
         let mut message = BTreeMap::new();
         message.insert("role".into(), JsonValue::String("assistant".into()));
-        message.insert("content".into(), JsonValue::String(text));
+        if content.is_empty() && !parsed_calls.is_empty() {
+            message.insert("content".into(), JsonValue::Null);
+        } else {
+            message.insert("content".into(), JsonValue::String(content));
+        }
+        if !reasoning.is_empty() {
+            message.insert("reasoning_content".into(), JsonValue::String(reasoning));
+        }
+        if !parsed_calls.is_empty() {
+            let tc_json: Vec<JsonValue> = parsed_calls
+                .iter()
+                .map(|c| {
+                    let mut func = BTreeMap::new();
+                    func.insert("name".into(), JsonValue::String(c.name.clone()));
+                    func.insert("arguments".into(), JsonValue::String(c.arguments.clone()));
+                    let mut obj = BTreeMap::new();
+                    obj.insert("id".into(), JsonValue::String(c.id.clone()));
+                    obj.insert("type".into(), JsonValue::String("function".into()));
+                    obj.insert("function".into(), JsonValue::Object(func));
+                    JsonValue::Object(obj)
+                })
+                .collect();
+            message.insert("tool_calls".into(), JsonValue::Array(tc_json));
+        }
 
         let mut choice = BTreeMap::new();
         choice.insert("index".into(), JsonValue::Number(0.0));
@@ -428,19 +757,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             JsonValue::String(finish_reason.into()),
         );
 
-        let mut usage = BTreeMap::new();
-        usage.insert(
-            "prompt_tokens".into(),
-            JsonValue::Number(prompt_tokens as f64),
-        );
-        usage.insert(
-            "completion_tokens".into(),
-            JsonValue::Number(completion_tokens as f64),
-        );
-        usage.insert(
-            "total_tokens".into(),
-            JsonValue::Number((prompt_tokens + completion_tokens) as f64),
-        );
+        let usage = build_usage_obj(prompt_tokens, completion_tokens);
 
         let mut resp = BTreeMap::new();
         resp.insert("id".into(), JsonValue::String(req_id));
@@ -451,7 +768,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             "choices".into(),
             JsonValue::Array(vec![JsonValue::Object(choice)]),
         );
-        resp.insert("usage".into(), JsonValue::Object(usage));
+        resp.insert("usage".into(), usage);
 
         write_json_response(stream, 200, "OK", &JsonValue::Object(resp).to_json_string())
     }
@@ -476,7 +793,7 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
     let max_tokens = req
         .get("max_tokens")
         .and_then(|v| v.as_usize())
-        .unwrap_or(64);
+        .unwrap_or(256);
     let temperature = req
         .get("temperature")
         .and_then(|v| v.as_f64())
@@ -507,7 +824,12 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
 
     let req_id = format!("cmpl-{}", state.req_counter.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
-    let model = state.model.lock().unwrap();
+    let mut engine = state.engine.lock().unwrap();
+    let ServerEngine {
+        model,
+        kv_cache,
+        cached_tokens,
+    } = &mut *engine;
 
     if is_stream {
         let header = "HTTP/1.1 200 OK\r\n\
@@ -517,25 +839,36 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
             Access-Control-Allow-Origin: *\r\n\r\n";
         stream.write_all(header.as_bytes())?;
 
-        let gen = model.generate(&input_ids, &[], &[], &params, |tok_id| {
-            let text = state.tokenizer.decode_token(tok_id, true);
-            if !text.is_empty() {
-                let mut choice = BTreeMap::new();
-                choice.insert("text".into(), JsonValue::String(text));
-                choice.insert("index".into(), JsonValue::Number(0.0));
-                choice.insert("finish_reason".into(), JsonValue::Null);
-                let mut chunk = BTreeMap::new();
-                chunk.insert("id".into(), JsonValue::String(req_id.clone()));
-                chunk.insert("object".into(), JsonValue::String("text_completion".into()));
-                chunk.insert("created".into(), JsonValue::Number(created as f64));
-                chunk.insert("model".into(), JsonValue::String(state.model_name.clone()));
-                chunk.insert(
-                    "choices".into(),
-                    JsonValue::Array(vec![JsonValue::Object(choice)]),
-                );
-                let _ = write_sse(stream, &JsonValue::Object(chunk).to_json_string());
-            }
-        });
+        let gen = model.generate_with_cache(
+            &input_ids,
+            &[],
+            &[],
+            &params,
+            kv_cache,
+            cached_tokens,
+            |tok_id| {
+                let text = state.tokenizer.decode_token(tok_id, true);
+                if !text.is_empty() {
+                    let mut choice = BTreeMap::new();
+                    choice.insert("text".into(), JsonValue::String(text));
+                    choice.insert("index".into(), JsonValue::Number(0.0));
+                    choice.insert("finish_reason".into(), JsonValue::Null);
+                    let mut chunk = BTreeMap::new();
+                    chunk.insert("id".into(), JsonValue::String(req_id.clone()));
+                    chunk.insert("object".into(), JsonValue::String("text_completion".into()));
+                    chunk.insert("created".into(), JsonValue::Number(created as f64));
+                    chunk.insert("model".into(), JsonValue::String(state.model_name.clone()));
+                    chunk.insert(
+                        "choices".into(),
+                        JsonValue::Array(vec![JsonValue::Object(choice)]),
+                    );
+                    if write_sse(stream, &JsonValue::Object(chunk).to_json_string()).is_err() {
+                        return false;
+                    }
+                }
+                true
+            },
+        );
         let finish = match gen {
             Ok(ids) if ids.len() >= max_tokens => "length",
             _ => "stop",
@@ -558,7 +891,15 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
         stream.flush()?;
         Ok(())
     } else {
-        let gen_ids = model.generate(&input_ids, &[], &[], &params, |_| {})?;
+        let gen_ids = model.generate_with_cache(
+            &input_ids,
+            &[],
+            &[],
+            &params,
+            kv_cache,
+            cached_tokens,
+            |_| true,
+        )?;
         let completion_tokens = gen_ids.len();
         let finish_reason = if completion_tokens >= max_tokens {
             "length"
@@ -575,19 +916,7 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
             JsonValue::String(finish_reason.into()),
         );
 
-        let mut usage = BTreeMap::new();
-        usage.insert(
-            "prompt_tokens".into(),
-            JsonValue::Number(prompt_tokens as f64),
-        );
-        usage.insert(
-            "completion_tokens".into(),
-            JsonValue::Number(completion_tokens as f64),
-        );
-        usage.insert(
-            "total_tokens".into(),
-            JsonValue::Number((prompt_tokens + completion_tokens) as f64),
-        );
+        let usage = build_usage_obj(prompt_tokens, completion_tokens);
 
         let mut resp = BTreeMap::new();
         resp.insert("id".into(), JsonValue::String(req_id));
@@ -598,7 +927,7 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
             "choices".into(),
             JsonValue::Array(vec![JsonValue::Object(choice)]),
         );
-        resp.insert("usage".into(), JsonValue::Object(usage));
+        resp.insert("usage".into(), usage);
 
         write_json_response(stream, 200, "OK", &JsonValue::Object(resp).to_json_string())
     }
@@ -636,12 +965,9 @@ fn handle_embeddings(stream: &mut TcpStream, body: &[u8], state: &ServerState) -
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    // Normalize `input` into a list of items (each item is either a String or a multimodal parts Array).
     let items: Vec<&JsonValue> = match input_val {
         JsonValue::String(_) => vec![input_val],
         JsonValue::Array(arr) if !arr.is_empty() => {
-            // Distinguish a single multimodal content array `[{"type":"text",...}]`
-            // from a batch `["str1", "str2"]` or `[[parts1], [parts2]]`.
             if arr[0].get("type").is_some() {
                 vec![input_val]
             } else {
@@ -660,7 +986,8 @@ fn handle_embeddings(stream: &mut TcpStream, body: &[u8], state: &ServerState) -
         }
     };
 
-    let model = state.model.lock().unwrap();
+    let engine = state.engine.lock().unwrap();
+    let model = &engine.model;
     let cfg = &model.config;
 
     let mut data_arr = Vec::with_capacity(items.len());
@@ -851,12 +1178,32 @@ fn load_image_from_url(url: &str) -> Result<RgbImage> {
     }
 }
 
+fn build_usage_obj(prompt_tokens: usize, completion_tokens: usize) -> JsonValue {
+    let mut usage = BTreeMap::new();
+    usage.insert(
+        "prompt_tokens".into(),
+        JsonValue::Number(prompt_tokens as f64),
+    );
+    usage.insert(
+        "completion_tokens".into(),
+        JsonValue::Number(completion_tokens as f64),
+    );
+    usage.insert(
+        "total_tokens".into(),
+        JsonValue::Number((prompt_tokens + completion_tokens) as f64),
+    );
+    JsonValue::Object(usage)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_chat_chunk(
     id: &str,
     created: u64,
     model: &str,
     role: Option<&str>,
     content: Option<&str>,
+    reasoning_content: Option<&str>,
+    tool_call: Option<(usize, &ChatToolCall)>,
     finish_reason: Option<&str>,
 ) -> String {
     let mut delta = BTreeMap::new();
@@ -865,6 +1212,23 @@ fn build_chat_chunk(
     }
     if let Some(c) = content {
         delta.insert("content".into(), JsonValue::String(c.into()));
+    }
+    if let Some(rc) = reasoning_content {
+        delta.insert("reasoning_content".into(), JsonValue::String(rc.into()));
+    }
+    if let Some((idx, tc)) = tool_call {
+        let mut func = BTreeMap::new();
+        func.insert("name".into(), JsonValue::String(tc.name.clone()));
+        func.insert("arguments".into(), JsonValue::String(tc.arguments.clone()));
+        let mut tc_obj = BTreeMap::new();
+        tc_obj.insert("index".into(), JsonValue::Number(idx as f64));
+        tc_obj.insert("id".into(), JsonValue::String(tc.id.clone()));
+        tc_obj.insert("type".into(), JsonValue::String("function".into()));
+        tc_obj.insert("function".into(), JsonValue::Object(func));
+        delta.insert(
+            "tool_calls".into(),
+            JsonValue::Array(vec![JsonValue::Object(tc_obj)]),
+        );
     }
 
     let mut choice = BTreeMap::new();
@@ -889,6 +1253,29 @@ fn build_chat_chunk(
     root.insert(
         "choices".into(),
         JsonValue::Array(vec![JsonValue::Object(choice)]),
+    );
+    JsonValue::Object(root).to_json_string()
+}
+
+fn build_usage_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> String {
+    let mut root = BTreeMap::new();
+    root.insert("id".into(), JsonValue::String(id.into()));
+    root.insert(
+        "object".into(),
+        JsonValue::String("chat.completion.chunk".into()),
+    );
+    root.insert("created".into(), JsonValue::Number(created as f64));
+    root.insert("model".into(), JsonValue::String(model.into()));
+    root.insert("choices".into(), JsonValue::Array(Vec::new()));
+    root.insert(
+        "usage".into(),
+        build_usage_obj(prompt_tokens, completion_tokens),
     );
     JsonValue::Object(root).to_json_string()
 }
@@ -928,4 +1315,18 @@ fn error_json(msg: &str) -> String {
     let mut root = BTreeMap::new();
     root.insert("error".into(), JsonValue::Object(err));
     JsonValue::Object(root).to_json_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn decodes_http_chunked_request_body() {
+        let raw = b"7\r\n{\"a\":1,\r\n9;ext=1\r\n\"b\":\"hi\"}\r\n0\r\n\r\n";
+        let mut cursor = Cursor::new(&raw[..]);
+        let decoded = read_chunked_body(&mut cursor).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), r#"{"a":1,"b":"hi"}"#);
+    }
 }
