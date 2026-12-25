@@ -1,6 +1,6 @@
 # Inference Engine Internals
 
-`gemma4-rs` is implemented from scratch in Rust with **zero external crate dependencies** (`Cargo.toml` has an empty `[dependencies]` section). Every subsystem—from JSON and Safetensors parsing to PNG/WAV decoding, SIMD linear algebra, Vulkan compute dispatch, and the OpenAI HTTP/SSE server—lives inside `src/`.
+`gemma4-rs` is implemented from scratch in Rust with **zero external crate dependencies** (`Cargo.toml` has an empty `[dependencies]` section). Every subsystem—from JSON and Safetensors/GGUF parsing to PNG/WAV decoding, x86_64 AVX2 / ARM NEON SIMD, CUDA / Metal / Vulkan compute dispatch, and the OpenAI/`llama-server` HTTP/SSE server—lives inside `src/`.
 
 ---
 
@@ -25,7 +25,7 @@
     2. Run Gemma4VisionModel (padding-compacted) + embed_vision -> scatter into <|image|> slots
     3. Run Gemma4AudioModel + embed_audio -> scatter into <|audio|> slots
     4. Track vision_block_ids (26B-A4B vision bidir) or full bidirectional mask (EmbeddingGemma 2)
-    5. Run Gemma4TextModel::forward (CPU AVX2 or GPU-resident CUDA session)
+    5. Run Gemma4TextModel::forward (CPU AVX2/NEON, Apple Metal, Vulkan, or GPU-resident CUDA session)
     6. Causal LMs: lm_head + softcap -> greedy (4-byte GPU argmax) / Top-K/P / MTP speculative decode
        EmbeddingGemma 2: embedding_projection -> mean pool -> Matryoshka truncate -> L2 normalize
 ```
@@ -49,22 +49,32 @@
   - Extracts log-mel spectrograms using a pure-Rust radix-2 Cooley-Tukey FFT (`N = 512`), periodic Hann window (`L = 320`, hop `160`), 128-bin HTK Mel filterbank, and frame-aware validity masks matching `Gemma4AudioFeatureExtractor`.
 
 ### `src/tokenizer.rs` — Tokenizer & Chat Formatting
-- Loads Hugging Face `tokenizer.json` (both object-based BPE/WordPiece and array-based Unigram vocabularies, BPE merge ranks, SentencePiece `▁` metaspace normalization, `<0xXX>` byte fallback, and `added_tokens`).
-- Formats multi-turn conversations into Gemma 4's `<start_of_turn>{role}\n{content}<end_of_turn>\n<start_of_turn>model\n` template.
+- Loads Hugging Face `tokenizer.json` (both object-based BPE/WordPiece and array-based Unigram vocabularies, BPE merge ranks, SentencePiece `▁` metaspace normalization, `<0xXX>` byte fallback, and `added_tokens`) as well as embedded GGUF `tokenizer.ggml.*` vocabularies.
+- Formats multi-turn conversations into Gemma 4's native `<|turn>{role}\n{content}<turn|>\n<|turn>model\n` template (falling back to `<start_of_turn>`/`<end_of_turn>` only when a legacy tokenizer lacks `<|turn>`), with support for `<|think|>`, `<|channel>thought...<channel|>`, `<|tool>...<tool|>`, `<|tool_call>...<tool_call|>`, and `<|tool_response>...<tool_response|>`.
 
 ### `src/model/` — Gemma 4 Architecture & KV Cache
 - **`config.rs`**: Parses `Gemma4Config` (for both Gemma 4 and `EmbeddingGemma2Model` via SafeTensors `config.json` or GGUF `gemma4` / `gemma-embedding2`), resolving per-layer `head_dim`, `num_key_value_heads`, KV-sharing boundaries, bidirectional symmetric SWA, `embedding_dim`, and sliding/full RoPE parameters.
 - **`text.rs`**:
-  - **`KvCache`**: Allocates a `LayerKvCache` (host + optional GPU VRAM buffers `gpu_k`/`gpu_v`) only for non-sharing layers (`layers[i] = None` for KV-shared layers). Shared layers read `cache.layers[src]` directly—zero extra memory and zero copies. Supports `truncate(len)` for lossless MTP speculative rollback.
-  - Supports prefill (`seq_len > 1`), single-token cached decode (`seq_len == 1`), full GPU-resident CUDA execution (`forward_cuda_core` / `forward_cuda_greedy`), sliding-window & symmetric bidirectional masking, token+projection & projection-only PLE, and Top-K MoE routing.
+  - **`KvCache`**: Allocates a `LayerKvCache` (host + optional GPU VRAM buffers `gpu_k`/`gpu_v`) only for non-sharing layers (`layers[i] = None` for KV-shared layers). Shared layers read `cache.layers[src]` directly—zero extra memory and zero copies. GPU KV capacity grows in linear **512-token increments** (instead of power-of-2 doubling) to prevent multi-GB VRAM spikes on tight GPUs, and supports `truncate(len)` for lossless MTP speculative rollback and prefix KV-cache reuse.
+  - Supports prefill (`seq_len > 1`, automatically chunked into **512-token tiles** on CUDA via `forward_cuda_prefill_only`), single-token cached decode (`seq_len == 1`), full GPU-resident CUDA execution with **CUDA Graph capture & replay** (`forward_cuda_core` / `forward_cuda_greedy` / `forward_cuda_greedy_batch_with_hidden`), sliding-window & symmetric bidirectional masking, token+projection & projection-only PLE, and Top-K MoE routing.
 - **`vision.rs` & `audio.rs`**: Implement `Gemma4VisionModel`, `Gemma4AudioModel`, `ClippableLinear`, and `MultimodalEmbedder` matching both Hugging Face SafeTensors and `llama.cpp` `mmproj` GGUFs (including 4D CHW → HWC transpose for `v.patch_embd.weight`, padding-patch compaction before the ViT stack, and pre-softplus `per_dim_scale` handling for GGUF audio).
-- **`mtp.rs`**: Implements `Gemma4MtpDrafter` for `gemma4-assistant` GGUF models with both CPU and GPU-resident CUDA draft steps.
+- **`mtp.rs`**: Implements `Gemma4MtpDrafter` for `gemma4-assistant` GGUF models with both CPU and GPU-resident CUDA draft steps (`forward_greedy` on-GPU `argmax` + batched target verification).
 
-### `src/server/mod.rs` — OpenAI-Compatible HTTP/1.1 Server
-- Built directly on `std::net::TcpListener` with one OS thread per incoming connection and a `Mutex<Gemma4Model>` guarding model execution.
-- Implements CORS preflight (`OPTIONS`), `GET /health`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`, and `POST /v1/embeddings` (supporting single/batched strings, multimodal content arrays, and Matryoshka `dimensions`).
-- Supports both standard JSON responses (with `usage` token counts and `finish_reason`) and Server-Sent Events (`Content-Type: text/event-stream`, `data: {...}\n\n`, terminating with `data: [DONE]\n\n`).
-- Parses OpenAI multimodal `content` arrays (`text`, `image_url`, and `input_audio`).
+### `src/backend/` — Compute Backends (`cpu.rs`, `cuda.rs`, `metal.rs`, `vulkan.rs`)
+- **`mod.rs`**: Defines the unified `Backend` trait and `DevicePreference` (`Auto` probes `CUDA → Metal → Vulkan → CPU`; explicit `Cpu`, `Gpu`, `Cuda`, `Metal`, `Vulkan` overrides).
+- **`cpu.rs`**: Persistent `CpuPool` with runtime-dispatched x86_64 AVX2+FMA+F16C kernels, ARM64 NEON kernels, and portable scalar fallback.
+- **`cuda.rs`**: Zero-dependency dynamic `libcuda.so.1` + `libnvrtc.so` backend with dedicated `CUstream`, CUDA Graphs, 128-bit coalesced SMEM kernels, and full GPU-resident decode/prefill/MTP.
+- **`metal.rs`**: Zero-dependency dynamic `Metal.framework` + `libobjc.A.dylib` backend for macOS / Apple Silicon (`MTLResourceStorageModeShared` unified memory, embedded MSL JIT compilation, all 11 GGML quant types, 8-token tiled `Q4_0`/`Q8_0` batch prefill, fused MLP, batched MoE, RMSNorm, GeGLU, and vision attention).
+- **`vulkan.rs`**: Zero-dependency dynamic `libvulkan.so.1` (and macOS MoltenVK `libvulkan.1.dylib`/`libMoltenVK.dylib`) compute backend with SPIR-V shaders and `DEVICE_LOCAL` VRAM staging.
+
+### `src/server/` — OpenAI & `llama-server`-Compatible HTTP/1.1 Server
+- **`mod.rs`**: Built directly on `std::net::TcpListener` with one OS thread per incoming connection and a `Mutex<ServerEngine>` holding the loaded `Gemma4Model` plus a **persistent multi-turn prefix KV cache** (`cached_tokens` + `KvCache`, invoked via `Gemma4Model::generate_with_cache`). When consecutive chat/agent turns share a common token prefix, only the new suffix tokens are prefilled—eliminating redundant multi-second prefills on long coding-agent histories.
+- Implements CORS preflight (`OPTIONS`), `Transfer-Encoding: chunked` request body decoding, `GET /health`, `GET /props`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`, and `POST /v1/embeddings` (plus unprefixed `/models`, `/completions`, `/chat/completions`, `/embeddings` aliases).
+- Supports both standard JSON responses (with `usage` token counts and `finish_reason`) and Server-Sent Events (`Content-Type: text/event-stream`, `stream_options.include_usage`, periodic `: keep-alive\n\n` heartbeats during tool-call buffering to prevent reverse-proxy timeouts, terminating with `data: [DONE]\n\n`).
+- Parses OpenAI multimodal `content` arrays (`text`, `image_url`, and `input_audio`), `role: "developer"`, `top_k`, `stop` sequences, `enable_thinking`, and `reasoning_effort`.
+- **`gemma4_tools.rs`**: Full native Gemma 4 tool-calling and reasoning bridge for coding agents (`pi`, `OpenCode`, Cline):
+  - Formats OpenAI `tools` JSON schemas into Gemma 4 `<|tool>declaration:...<tool|>` blocks inside `<|turn>system`, injects `<|think|>\n` when thinking is enabled, and formats `role: "tool"` results as `<|tool_response>response:...<tool_response|>`.
+  - Streams and parses `<|channel>thought...<channel|>` into `reasoning_content` / `delta.reasoning_content` and `<|tool_call>call:name{...}<tool_call|>` (supporting `<|"|>`, single-quoted, and JSON arguments) into structured OpenAI `tool_calls` with `finish_reason: "tool_calls"`, stopping cleanly if the model emits `<|tool_response>`.
 
 ### `src/cli/mod.rs` — CLI, Chat REPL, Embeddings, and Verification Harness
 - `generate`: Single-shot prompt generation with `--mmproj`, `--mtp`, `--mtp-steps`, `--image`, `--audio`, `--image-tokens`, and live token streaming.

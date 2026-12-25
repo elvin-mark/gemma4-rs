@@ -13,14 +13,15 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
   - HuggingFace `tokenizer.json` tokenizer & Gemma 4 chat template formatter
   - Pure-Rust PNG (with RFC 1951 DEFLATE/zlib), BMP, and PPM image decoder + Gemma 4 aspect-ratio-preserving bicubic resizer & patchifier (`--image-tokens 70..1120`)
   - Pure-Rust WAV PCM decoder + radix-2 FFT + HTK Mel filterbank audio feature extractor
-  - **CPU backend**: Persistent worker pool with runtime-dispatched **x86_64 AVX2 + FMA + F16C** `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` quantized GEMV/GEMM kernels, multi-threaded GQA attention, and scalar fallback
-  - **GPU backends**:
-    - **NVIDIA CUDA (NVRTC)** via dynamic `libcuda.so.1` + `libnvrtc.so` loading (works out of the box on **Google Colab T4/L4/A100/H100** with zero `nvcc` build dependency): full GPU-resident decoder, GPU KV cache, vectorized `float4` 2-row-per-warp `Q4_0`/`Q8_0` GEMV, fused `mlp_gate_up_geglu`, batched MoE, GPU vision attention, GPU MTP drafter, and 4-byte on-GPU greedy `argmax`
-    - **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` FFI with custom GLSL → SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`, `geglu`) and `DEVICE_LOCAL` VRAM staging for discrete GPUs
+  - **CPU backend**: Persistent worker pool with runtime-dispatched **x86_64 AVX2 + FMA + F16C** (`Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` quantized GEMV/GEMM), **ARM64 NEON** SIMD (`dot_f32`, `axpy_f32`, `Q4_0`, `Q8_0`, `BF16` kernels for Apple Silicon & ARM servers), multi-threaded GQA attention, and scalar fallback
+  - **GPU backends** (`--device auto` picks `CUDA → Metal → Vulkan → CPU`):
+    - **NVIDIA CUDA (NVRTC)** via dynamic `libcuda.so.1` + `libnvrtc.so` loading (works out of the box on **Google Colab T4/L4/A100/H100** with zero `nvcc` build dependency): full GPU-resident decoder on a dedicated `CUstream`, **CUDA Graph capture & replay** for `m == 1` greedy decode, 128-bit (`uint4`) coalesced SMEM-staged exact-`f32` `Q4_0`/`Q8_0`/`BF16` GEMV/MLP/MoE, **8-token tiled weight-reusing prefill & MTP verification** (`m >= 2`), fused `rmsnorm_rope_kv` & `rmsnorm_residual_add`, linear 512-token KV-cache growth + 512-token chunked prefill, GPU vision attention, GPU MTP drafter, and 4-byte on-GPU greedy `argmax`
+    - **Apple Metal** (`--device metal`) via zero-dependency dynamic `Metal.framework` + `libobjc.A.dylib` loading on macOS (Apple Silicon unified memory via `MTLResourceStorageModeShared`): embedded MSL shaders JIT-compiled at startup covering all 11 GGML quant types, 8-token tiled `Q4_0`/`Q8_0` batch prefill, fused MLP, batched MoE, RMSNorm, GeGLU, and vision attention
+    - **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` (and macOS MoltenVK `libvulkan.1.dylib`/`libMoltenVK.dylib`) FFI with custom GLSL → SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`, `geglu`) and `DEVICE_LOCAL` VRAM staging for discrete GPUs
 - **Full Gemma 4 & EmbeddingGemma 2 fidelity**:
   - Per-Layer Embeddings (both token+projection PLE for E2B/E4B and projection-only PLE for EmbeddingGemma 2), cross-layer KV sharing, interleaved sliding-window (causal & symmetric bidirectional) & full attention, proportional & default RoPE, Q/K/V RMSNorm, `attention_k_eq_v`, double-wide MLP, Top-K MoE router & experts, `layer_scalar`, final logit softcapping, and **lossless MTP speculative decoding** (`--mtp`)
   - Full **Vision Tower** (2D axial RoPE, clippable linears, 4D CHW `mmproj` support, padding-patch compaction, spatial average pooling, optional standardization, `embed_vision`) and **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`)
-- **CLI (`generate`, `embed`, `chat`, `serve`, `verify`), Interactive REPL Chat, and OpenAI-Compatible HTTP Server** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`) with full multimodal support (text, images, and audio).
+- **CLI (`generate`, `embed`, `chat`, `serve`, `verify`), Interactive REPL Chat, and OpenAI / `llama-server`-Compatible HTTP Server** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/props`) with full multimodal support (text, images, and audio), **coding-agent compatibility** (`pi`, `OpenCode`, Cline): native Gemma 4 tool calling, `<|think|>` / `reasoning_content` streaming, `stream_options.include_usage`, `stop` sequences, chunked HTTP request decoding, SSE keep-alive heartbeats, and **multi-turn prefix KV-cache reuse**.
 
 ## Project Layout
 
@@ -37,9 +38,9 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 │   ├── cli/                 # CLI subcommands (generate, embed, chat REPL, serve, verify)
 │   ├── formats/             # Zero-dependency JSON, Base64, mmap Safetensors & GGUF loaders
 │   ├── media/               # Pure-Rust PNG/BMP/PPM image & WAV/FFT/Mel audio preprocessors
-│   ├── backend/             # AVX2+FMA+F16C CPU, NVIDIA CUDA (NVRTC), & Vulkan 1.1+ GPU backends
+│   ├── backend/             # AVX2+FMA+F16C & ARM NEON CPU, NVIDIA CUDA, Apple Metal, & Vulkan GPU backends
 │   ├── model/               # Gemma 4 / EmbeddingGemma 2 text, vision, audio, and MTP drafter
-│   ├── server/              # OpenAI-compatible HTTP/1.1 + SSE server (/v1/chat/completions, /v1/completions, /v1/embeddings)
+│   ├── server/              # OpenAI / llama-server HTTP+SSE server & native Gemma 4 tool/thinking parser
 │   └── tokenizer.rs         # HuggingFace tokenizer.json & Gemma 4 chat template
 ├── tests/                   # Rust integration tests
 ├── docs/                    # Architecture, engine internals, and performance docs
@@ -51,7 +52,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 - [Documentation Index](docs/README.md)
 - [Gemma 4 & EmbeddingGemma 2 Architectures](docs/models.md) (`E2B`, `E4B`, `26B-A4B`, `EmbeddingGemma 2`, & MTP details)
 - [Inference Engine Internals](docs/engine-internals.md) (end-to-end pipeline & module walkthrough)
-- [Performance Engineering](docs/performance.md) (AVX2+FMA+F16C CPU, CUDA GPU-resident pipeline, Vulkan shaders, benchmarks)
+- [Performance Engineering](docs/performance.md) (AVX2+FMA+F16C & ARM NEON CPU, CUDA Graphs & coalesced SMEM, Apple Metal, Vulkan shaders, benchmarks)
 
 ## Build
 
@@ -59,6 +60,20 @@ Requires Rust 2021 toolchain. For Vulkan GPU compute shaders, `glslc` or `glslan
 
 ```bash
 cargo build --release
+```
+
+### macOS (Apple Silicon / Metal)
+
+No Xcode Metal toolchain or external crates are required—`gemma4` dynamically loads `Metal.framework` and `libobjc.A.dylib` at runtime and JIT-compiles embedded MSL compute shaders onto Apple Silicon unified memory (with ARM64 NEON SIMD for CPU ops):
+
+```bash
+cargo build --release
+
+# --device auto selects Apple Metal automatically on macOS (or pass --device metal / --device cpu)
+./target/release/gemma4 generate \
+  --model /path/to/gemma-4-E4B-it-Q4_0.gguf \
+  --prompt "Explain how Apple Silicon unified memory helps LLM inference." \
+  --device auto --max-tokens 128
 ```
 
 ### Google Colab (NVIDIA T4 / L4 / A100)
@@ -177,12 +192,19 @@ Inside the REPL:
   --host 127.0.0.1 --port 8080 --device auto
 ```
 
-Supported endpoints:
+Supported endpoints (OpenAI & `llama-server` compatible):
 - `GET /health`
-- `GET /v1/models`
-- `POST /v1/completions` (streaming SSE & non-streaming)
-- `POST /v1/chat/completions` (streaming SSE & non-streaming, including `image_url` base64/file and `input_audio` base64 WAV)
-- `POST /v1/embeddings` (text, batched strings, multimodal content arrays, and `dimensions` for Matryoshka truncation)
+- `GET /props` (`llama-server` model metadata / `n_ctx` / `modalities` probe)
+- `GET /v1/models` (aliases `/models`)
+- `POST /v1/completions` (streaming SSE & non-streaming, alias `/completions`)
+- `POST /v1/chat/completions` (streaming SSE & non-streaming, alias `/chat/completions`):
+  - Multimodal `image_url` (base64/file) and `input_audio` (base64 WAV)
+  - Native Gemma 4 **tool calling** (`tools`, `tool_choice`, `role: "tool"`, `tool_calls`, `finish_reason: "tool_calls"`)
+  - Native **thinking / reasoning** (`enable_thinking`, `reasoning_effort`, `<|think|>` injection, and `reasoning_content` / `delta.reasoning_content` separation)
+  - `role: "developer"`, `top_k`, `stop` sequences, `stream_options.include_usage`, `Transfer-Encoding: chunked` request decoding, SSE `: keep-alive` heartbeats, and **multi-turn prefix KV-cache reuse**
+- `POST /v1/embeddings` (text, batched strings, multimodal content arrays, and `dimensions` for Matryoshka truncation, alias `/embeddings`)
+
+Works out of the box with coding agents such as **`pi`**, **`OpenCode`**, and **Cline** by pointing their custom OpenAI-compatible provider at `http://<host>:<port>/v1` (with `api: "openai-completions"`).
 
 Example multimodal request:
 ```bash

@@ -10,9 +10,9 @@ Welcome to the technical documentation for **`gemma4-rs`**, a zero-dependency pu
    - Exact mathematical formulations for PLE (token+projection and projection-only), cross-layer KV sharing, proportional & default RoPE, causal & symmetric bidirectional sliding/full attention, parallel Dense+MoE blocks, Vision Tower (2D axial RoPE + spatial pooling), Audio Tower (Conformer), and Matryoshka embeddings
 2. **[Inference Engine Internals](engine-internals.md)**
    - End-to-end execution flow from raw text/image/audio inputs to streamed tokens or pooled embeddings
-   - Zero-dependency subsystems: `mmap` Safetensors & GGUF (`gemma4`, `gemma-embedding2`, `mmproj`, `gemma4-assistant`), JSON, Base64, Tokenizer, PNG/BMP/PPM & WAV/FFT/Mel preprocessors, OpenAI HTTP/SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`)
-   - Multimodal token expansion, KV-cache layout, MTP speculative decoding, and cross-validation against Hugging Face `transformers` and `llama.cpp`
+   - Zero-dependency subsystems: `mmap` Safetensors & GGUF (`gemma4`, `gemma-embedding2`, `mmproj`, `gemma4-assistant`), JSON, Base64, Tokenizer, PNG/BMP/PPM & WAV/FFT/Mel preprocessors, OpenAI/`llama-server` HTTP/SSE server with native Gemma 4 tool calling, `reasoning_content`, and multi-turn prefix KV-cache reuse
+   - Multimodal token expansion, linear KV-cache growth & chunked prefill, MTP speculative decoding, and cross-validation against Hugging Face `transformers` and `llama.cpp`
 3. **[Performance Engineering](performance.md)**
-   - CPU SIMD (AVX2+FMA+F16C `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` kernels, persistent worker pool, multi-threaded GQA)
-   - NVIDIA CUDA (NVRTC) full GPU-resident decoder, GPU KV cache, fused `mlp_gate_up_geglu`, 4-byte greedy argmax, and Colab L4 benchmarks
-   - Vulkan 1.1+ GPU compute pipeline (`DEVICE_LOCAL` VRAM staging, quantized compute shaders) and roadmap for further speedups
+   - CPU SIMD (x86_64 AVX2+FMA+F16C `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` kernels, ARM64 NEON SIMD, persistent worker pool, multi-threaded GQA)
+   - NVIDIA CUDA (NVRTC) full GPU-resident decoder, CUDA Graph capture & replay, 128-bit coalesced SMEM kernels, 8-token tiled prefill, fused RoPE/KV/residual kernels, 4-byte greedy argmax, and Colab L4 benchmarks
+   - Apple Metal unified-memory GPU backend (`Metal.framework` + embedded MSL), Vulkan 1.1+ compute pipeline (`DEVICE_LOCAL` VRAM staging + MoltenVK), and roadmap for further speedups
