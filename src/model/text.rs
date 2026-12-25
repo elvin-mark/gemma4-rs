@@ -1718,6 +1718,28 @@ impl Gemma4TextModel {
         sess.dtoh_f32(h_ptr, seq_len * self.config.hidden_size)
     }
 
+    /// Prefill-only CUDA pass for intermediate chunks (populates GPU KV cache with zero DtoH copy).
+    pub(crate) fn forward_cuda_prefill_only(
+        &self,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+        cu: &CudaBackend,
+    ) -> Result<()> {
+        let mut sess = cu.begin_session()?;
+        let _ = self.forward_cuda_core(
+            &mut sess,
+            inputs_embeds,
+            token_ple,
+            vision_block_ids,
+            seq_len,
+            cache,
+        )?;
+        Ok(())
+    }
+
     /// Full GPU-resident forward pass + `lm_head` + `softcap`, copying only the final
     /// `(logits, hidden)` back to host in a single sync.
     #[allow(clippy::too_many_arguments)]

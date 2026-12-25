@@ -494,7 +494,12 @@ impl Gemma4Model {
                 cu,
             ) {
                 Ok(pair) => return Ok(pair),
-                Err(e) => eprintln!("[CUDA fallback forward_with_hidden]: {e}"),
+                Err(e) => {
+                    if cache.seq_len > 0 {
+                        return Err(e);
+                    }
+                    eprintln!("[CUDA fallback forward_with_hidden]: {e}");
+                }
             }
         }
 
@@ -551,7 +556,12 @@ impl Gemma4Model {
                 cu,
             ) {
                 Ok(tok) => return Ok(tok),
-                Err(e) => eprintln!("[CUDA fallback forward_greedy]: {e}"),
+                Err(e) => {
+                    if cache.seq_len > 0 {
+                        return Err(e);
+                    }
+                    eprintln!("[CUDA fallback forward_greedy]: {e}");
+                }
             }
         }
         let hidden = self.config.text_config.hidden_size;
@@ -787,11 +797,46 @@ impl Gemma4Model {
         let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut generated = Vec::new();
 
+        // Chunk long text prefills into 512-token slices to bound CUDA activation scratch VRAM
+        const PREFILL_CHUNK: usize = 512;
+        let final_prefill =
+            if images.is_empty() && audios.is_empty() && prefill_slice.len() > PREFILL_CHUNK {
+                let mut offset = 0usize;
+                while prefill_slice.len() - offset > PREFILL_CHUNK {
+                    let chunk = &prefill_slice[offset..offset + PREFILL_CHUNK];
+                    let (emb, ple, vis) = self.prepare_embeddings(chunk, &[], &[])?;
+                    if let Backend::Cuda(cu) = &self.backend {
+                        self.language_model.forward_cuda_prefill_only(
+                            &emb,
+                            ple.as_deref(),
+                            vis.as_deref(),
+                            chunk.len(),
+                            cache,
+                            cu,
+                        )?;
+                    } else {
+                        let _ = self.language_model.forward(
+                            &emb,
+                            ple.as_deref(),
+                            vis.as_deref(),
+                            chunk.len(),
+                            cache,
+                            &self.backend,
+                        );
+                    }
+                    cached_tokens.extend_from_slice(chunk);
+                    offset += PREFILL_CHUNK;
+                }
+                &prefill_slice[offset..]
+            } else {
+                prefill_slice
+            };
+
         if params.temperature <= 0.0 {
             let mut next_id =
-                self.forward_greedy_next_token(prefill_slice, images, audios, cache)?;
+                self.forward_greedy_next_token(final_prefill, images, audios, cache)?;
             if images.is_empty() && audios.is_empty() {
-                cached_tokens.extend_from_slice(prefill_slice);
+                cached_tokens.extend_from_slice(final_prefill);
             } else {
                 // Multimodal prefill: don't reuse prefix on next turn
                 cached_tokens.clear();
@@ -816,9 +861,9 @@ impl Gemma4Model {
             return Ok(generated);
         }
 
-        let mut logits = self.forward(prefill_slice, images, audios, cache, false)?;
+        let mut logits = self.forward(final_prefill, images, audios, cache, false)?;
         if images.is_empty() && audios.is_empty() {
-            cached_tokens.extend_from_slice(prefill_slice);
+            cached_tokens.extend_from_slice(final_prefill);
         } else {
             cached_tokens.clear();
         }

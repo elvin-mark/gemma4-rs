@@ -430,7 +430,10 @@ impl<'a> CudaSession<'a> {
             None => true,
         };
         if realloc {
-            let cap = need_bytes.max(min_bytes).max(4096).next_power_of_two();
+            // Grow linearly in `min_bytes` (e.g. 512-token) steps instead of doubling via
+            // `next_power_of_two()`, avoiding 32 MB -> 64 MB VRAM spikes across 30+ layers on 22 GB GPUs.
+            let step = min_bytes.max(4096);
+            let cap = need_bytes.max(step).div_ceil(step) * step;
             unsafe {
                 let mut dptr: CUdeviceptr = 0;
                 check_cu(
