@@ -50,6 +50,8 @@ USAGE:
 COMMON OPTIONS:
   --model <PATH>         Path to HF model directory or GGUF file
   --mmproj <PATH>        Optional multimodal projector GGUF (for GGUF vision/audio)
+  --mtp <PATH>           Optional Gemma 4 MTP drafter GGUF (gemma4-assistant) for speculative decode
+  --mtp-steps <N>        Draft tokens per speculative step [default: 4]
   --device <MODE>        auto | cpu | gpu | cuda | vulkan [default: auto]
   --max-tokens <N>       Maximum tokens to generate [default: 128]
   --temperature <F>      Sampling temperature (0 = greedy) [default: 0.0]
@@ -83,6 +85,7 @@ fn parse_device(s: &str) -> Result<DevicePreference> {
 fn load_model_and_tokenizer(
     model_path: &Path,
     mmproj_path: Option<&Path>,
+    mtp_path: Option<&Path>,
     device: DevicePreference,
 ) -> Result<(Gemma4Model, Tokenizer)> {
     let t0 = Instant::now();
@@ -94,7 +97,11 @@ fn load_model_and_tokenizer(
             .and_then(|s| s.to_str())
             .map(|s| s.eq_ignore_ascii_case("gguf"))
             .unwrap_or(false);
-    let model = Gemma4Model::load_with_mmproj(model_path, mmproj_path, backend)?;
+    let mut model = Gemma4Model::load_with_mmproj(model_path, mmproj_path, backend)?;
+    if let Some(mp) = mtp_path {
+        model.attach_mtp(mp)?;
+        eprintln!("Attached MTP drafter from {}", mp.display());
+    }
     let tok = if is_gguf {
         let gguf = GgufFile::open(model_path)?;
         Tokenizer::from_gguf(&gguf)?
@@ -117,6 +124,7 @@ fn load_model_and_tokenizer(
 fn cmd_generate(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
+    let mut mtp_path: Option<PathBuf> = None;
     let mut prompt = String::new();
     let mut device = DevicePreference::Auto;
     let mut params = SamplingParams::default();
@@ -134,6 +142,16 @@ fn cmd_generate(args: &[String]) -> Result<()> {
             "--mmproj" => {
                 i += 1;
                 mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
+            }
+            "--mtp" => {
+                i += 1;
+                mtp_path = Some(PathBuf::from(req_arg(args, i, "--mtp")?));
+            }
+            "--mtp-steps" => {
+                i += 1;
+                params.mtp_steps = req_arg(args, i, "--mtp-steps")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --mtp-steps".into()))?;
             }
             "--prompt" => {
                 i += 1;
@@ -190,7 +208,12 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
-    let (model, tok) = load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), device)?;
+    let (model, tok) = load_model_and_tokenizer(
+        &model_dir,
+        mmproj_path.as_deref(),
+        mtp_path.as_deref(),
+        device,
+    )?;
 
     let mut images = Vec::new();
     for p in &image_paths {
@@ -265,6 +288,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
 fn cmd_chat(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
+    let mut mtp_path: Option<PathBuf> = None;
     let mut device = DevicePreference::Auto;
     let mut params = SamplingParams::default();
     let mut system_prompt: Option<String> = None;
@@ -279,6 +303,16 @@ fn cmd_chat(args: &[String]) -> Result<()> {
             "--mmproj" => {
                 i += 1;
                 mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
+            }
+            "--mtp" => {
+                i += 1;
+                mtp_path = Some(PathBuf::from(req_arg(args, i, "--mtp")?));
+            }
+            "--mtp-steps" => {
+                i += 1;
+                params.mtp_steps = req_arg(args, i, "--mtp-steps")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --mtp-steps".into()))?;
             }
             "--device" => {
                 i += 1;
@@ -306,7 +340,12 @@ fn cmd_chat(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
-    let (model, tok) = load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), device)?;
+    let (model, tok) = load_model_and_tokenizer(
+        &model_dir,
+        mmproj_path.as_deref(),
+        mtp_path.as_deref(),
+        device,
+    )?;
 
     let mut history: Vec<(String, String)> = Vec::new();
     if let Some(sys) = &system_prompt {
@@ -424,6 +463,7 @@ fn cmd_chat(args: &[String]) -> Result<()> {
 fn cmd_serve(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
+    let mut mtp_path: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut device = DevicePreference::Auto;
@@ -439,6 +479,10 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--mmproj" => {
                 i += 1;
                 mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
+            }
+            "--mtp" => {
+                i += 1;
+                mtp_path = Some(PathBuf::from(req_arg(args, i, "--mtp")?));
             }
             "--host" => {
                 i += 1;
@@ -471,7 +515,12 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             .unwrap_or("gemma-4")
             .to_string()
     });
-    let (model, tok) = load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), device)?;
+    let (model, tok) = load_model_and_tokenizer(
+        &model_dir,
+        mmproj_path.as_deref(),
+        mtp_path.as_deref(),
+        device,
+    )?;
     server::serve(&host, port, model, tok, name)
 }
 
@@ -479,6 +528,9 @@ fn cmd_serve(args: &[String]) -> Result<()> {
 fn cmd_verify(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
+    let mut mtp_path: Option<PathBuf> = None;
+    let mut out_hnext_path: Option<PathBuf> = None;
+    let mut mtp_gen_tokens: usize = 0;
     let mut input_ids_str: Option<String> = None;
     let mut out_logits_path: Option<PathBuf> = None;
     let mut device = DevicePreference::Cpu;
@@ -546,6 +598,18 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                 i += 1;
                 decode_steps = req_arg(args, i, "--decode-steps")?.parse().unwrap_or(0);
             }
+            "--mtp" => {
+                i += 1;
+                mtp_path = Some(PathBuf::from(req_arg(args, i, "--mtp")?));
+            }
+            "--out-hnext" => {
+                i += 1;
+                out_hnext_path = Some(PathBuf::from(req_arg(args, i, "--out-hnext")?));
+            }
+            "--mtp-gen-tokens" => {
+                i += 1;
+                mtp_gen_tokens = req_arg(args, i, "--mtp-gen-tokens")?.parse().unwrap_or(0);
+            }
             other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
         }
         i += 1;
@@ -567,7 +631,10 @@ fn cmd_verify(args: &[String]) -> Result<()> {
 
     let backend = Backend::new(device)?;
     eprintln!("Verify backend: {}", backend.name());
-    let model = Gemma4Model::load_with_mmproj(&model_dir, mmproj_path.as_deref(), backend)?;
+    let mut model = Gemma4Model::load_with_mmproj(&model_dir, mmproj_path.as_deref(), backend)?;
+    if let Some(mp) = &mtp_path {
+        model.attach_mtp(mp)?;
+    }
 
     let mut images = Vec::new();
     if let (Some(p_bin), Some(pos_bin)) = (image_bin, image_pos_bin) {
@@ -615,8 +682,60 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         });
     }
 
+    if mtp_gen_tokens > 0 {
+        let params_std = SamplingParams {
+            max_new_tokens: mtp_gen_tokens,
+            temperature: 0.0,
+            mtp_steps: 0,
+            ..SamplingParams::default()
+        };
+        let params_mtp = SamplingParams {
+            max_new_tokens: mtp_gen_tokens,
+            temperature: 0.0,
+            mtp_steps: 4,
+            ..SamplingParams::default()
+        };
+        let std_ids = model.generate(&input_ids, &images, &audios, &params_std, |_| {})?;
+        let mtp_ids = model.generate(&input_ids, &images, &audios, &params_mtp, |_| {})?;
+        if std_ids != mtp_ids {
+            return Err(Error::Model(format!(
+                "MTP lossless mismatch: std={std_ids:?} vs mtp={mtp_ids:?}"
+            )));
+        }
+        eprintln!(
+            "MTP lossless greedy match ({} tokens): {:?}",
+            std_ids.len(),
+            std_ids
+        );
+    }
+
     let mut cache = model.new_cache();
-    let mut logits = model.forward(&input_ids, &images, &audios, &mut cache, decode_steps == 0)?;
+    let (mut logits, h_last) = if let Some(drafter) = &model.mtp_drafter {
+        // Prefill target model, take greedy next token + post-norm hidden state, then run 1 MTP step
+        let (t_logits, h_target) =
+            model.forward_with_hidden(&input_ids, &images, &audios, &mut cache, false)?;
+        let next_id = t_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| idx as u32)
+            .unwrap_or(0);
+        let emb = model.language_model.embed_ids(&[next_id]);
+        let (d_logits, h_next) =
+            drafter.forward(&emb, &h_target, cache.seq_len, 1, &cache, &model.backend);
+        (d_logits, Some(h_next))
+    } else {
+        let l = model.forward(&input_ids, &images, &audios, &mut cache, decode_steps == 0)?;
+        (l, None)
+    };
+
+    if let (Some(h_path), Some(h_vec)) = (out_hnext_path, h_last) {
+        let mut h_bytes = Vec::with_capacity(h_vec.len() * 4);
+        for v in &h_vec {
+            h_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&h_path, &h_bytes)?;
+    }
 
     if decode_steps > 0 {
         let mut all_step_logits = logits.clone();

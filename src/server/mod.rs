@@ -341,6 +341,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         top_p,
         top_k: 40,
         seed,
+        ..SamplingParams::default()
     };
 
     let req_id = format!(
@@ -500,6 +501,7 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
         top_p,
         top_k: 40,
         seed,
+        ..SamplingParams::default()
     };
 
     let req_id = format!("cmpl-{}", state.req_counter.fetch_add(1, Ordering::Relaxed));

@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod config;
+pub mod mtp;
 pub mod text;
 pub mod vision;
 
@@ -13,6 +14,7 @@ use crate::formats::safetensors::SafeTensors;
 use crate::media::{ProcessedAudio, ProcessedImage};
 use crate::model::audio::Gemma4AudioModel;
 use crate::model::config::Gemma4Config;
+use crate::model::mtp::Gemma4MtpDrafter;
 use crate::model::text::{Gemma4TextModel, KvCache};
 use crate::model::vision::{Gemma4VisionModel, MultimodalEmbedder};
 
@@ -23,6 +25,7 @@ pub struct SamplingParams {
     pub top_p: f32,
     pub top_k: usize,
     pub seed: u64,
+    pub mtp_steps: usize,
 }
 
 impl Default for SamplingParams {
@@ -33,11 +36,12 @@ impl Default for SamplingParams {
             top_p: 0.95,
             top_k: 40,
             seed: 42,
+            mtp_steps: 4,
         }
     }
 }
 
-/// Top-level Gemma 4 Conditional Generation model (Text + Vision + Audio + LM Head).
+/// Top-level Gemma 4 Conditional Generation model (Text + Vision + Audio + LM Head + optional MTP).
 pub struct Gemma4Model {
     pub config: Gemma4Config,
     pub language_model: Gemma4TextModel,
@@ -46,7 +50,8 @@ pub struct Gemma4Model {
     pub audio_tower: Option<Gemma4AudioModel>,
     pub embed_audio: Option<MultimodalEmbedder>,
     pub lm_head: WeightMatrix,
-    /// Declared last so all resident GPU weight buffers are dropped before the Vulkan device.
+    pub mtp_drafter: Option<Gemma4MtpDrafter>,
+    /// Declared last so all resident GPU weight buffers are dropped before the Vulkan/CUDA device.
     pub backend: Backend,
 }
 
@@ -133,6 +138,7 @@ impl Gemma4Model {
             audio_tower,
             embed_audio,
             lm_head,
+            mtp_drafter: None,
         })
     }
 
@@ -258,8 +264,17 @@ impl Gemma4Model {
             audio_tower,
             embed_audio,
             lm_head,
+            mtp_drafter: None,
             backend,
         })
+    }
+
+    /// Attach a `gemma4-assistant` MTP speculative drafter GGUF to this model.
+    pub fn attach_mtp(&mut self, mtp_path: &Path) -> Result<()> {
+        let drafter =
+            Gemma4MtpDrafter::load_gguf(mtp_path, &self.config.text_config, &self.backend)?;
+        self.mtp_drafter = Some(drafter);
+        Ok(())
     }
 
     pub fn new_cache(&self) -> KvCache {
@@ -321,6 +336,22 @@ impl Gemma4Model {
         cache: &mut KvCache,
         all_logits: bool,
     ) -> Result<Vec<f32>> {
+        let (logits, _) = self.forward_with_hidden(input_ids, images, audios, cache, all_logits)?;
+        Ok(logits)
+    }
+
+    /// Run a forward pass and return `(logits, post_final_norm_hidden)`.
+    ///
+    /// When `all_logits` is true, returns `logits` `[seq_len, vocab]` and `hidden` `[seq_len, hidden]`.
+    /// Otherwise returns only the last position's `logits` `[vocab]` and `hidden` `[hidden]`.
+    pub fn forward_with_hidden(
+        &self,
+        input_ids: &[u32],
+        images: &[ProcessedImage],
+        audios: &[ProcessedAudio],
+        cache: &mut KvCache,
+        all_logits: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let seq_len = input_ids.len();
         let hidden = self.config.text_config.hidden_size;
         let pad_id = self.config.text_config.pad_token_id;
@@ -422,12 +453,15 @@ impl Gemma4Model {
             &self.backend,
         );
 
-        let mut logits = if all_logits {
-            self.backend
-                .linear(&hidden_out, &self.lm_head, None, seq_len)
+        let (mut logits, h_ret) = if all_logits {
+            let l = self
+                .backend
+                .linear(&hidden_out, &self.lm_head, None, seq_len);
+            (l, hidden_out)
         } else {
             let last = &hidden_out[(seq_len - 1) * hidden..seq_len * hidden];
-            self.backend.linear(last, &self.lm_head, None, 1)
+            let l = self.backend.linear(last, &self.lm_head, None, 1);
+            (l, last.to_vec())
         };
 
         if let Some(cap) = self.config.text_config.final_logit_softcapping {
@@ -436,10 +470,11 @@ impl Gemma4Model {
             }
         }
 
-        Ok(logits)
+        Ok((logits, h_ret))
     }
 
     /// Generate tokens autoregressively, invoking `on_token(token_id)` for each generated token.
+    /// Automatically uses lossless MTP speculative decoding when an MTP drafter is attached.
     pub fn generate<F>(
         &self,
         prompt_ids: &[u32],
@@ -451,6 +486,13 @@ impl Gemma4Model {
     where
         F: FnMut(u32),
     {
+        if let Some(drafter) = &self.mtp_drafter {
+            if params.mtp_steps > 0 {
+                return self
+                    .generate_with_mtp(drafter, prompt_ids, images, audios, params, on_token);
+            }
+        }
+
         let mut cache = self.new_cache();
         let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut generated = Vec::new();
@@ -476,6 +518,207 @@ impl Gemma4Model {
 
         Ok(generated)
     }
+
+    /// Lossless speculative decoding using an attached `Gemma4MtpDrafter`.
+    fn generate_with_mtp<F>(
+        &self,
+        drafter: &Gemma4MtpDrafter,
+        prompt_ids: &[u32],
+        images: &[ProcessedImage],
+        audios: &[ProcessedAudio],
+        params: &SamplingParams,
+        mut on_token: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut(u32),
+    {
+        let mut cache = self.new_cache();
+        let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut generated = Vec::new();
+
+        if prompt_ids.is_empty() || params.max_new_tokens == 0 {
+            return Ok(generated);
+        }
+
+        let hidden = self.config.text_config.hidden_size;
+        let vocab = self.config.text_config.vocab_size;
+
+        // 1. Target prefill
+        let (mut logits, mut h_state) =
+            self.forward_with_hidden(prompt_ids, images, audios, &mut cache, false)?;
+        let mut cur_tok = sample_token(&mut logits, params, &mut rng_state);
+        if self.config.eos_token_ids.contains(&cur_tok) {
+            return Ok(generated);
+        }
+        generated.push(cur_tok);
+        on_token(cur_tok);
+
+        while generated.len() < params.max_new_tokens {
+            let remaining = params.max_new_tokens - generated.len();
+            let k_steps = params.mtp_steps.min(remaining);
+            let base_pos = cache.seq_len;
+
+            // 2. Draft K tokens with the MTP assistant
+            let mut draft_tokens = Vec::with_capacity(k_steps);
+            let mut draft_probs: Vec<Vec<f32>> = Vec::with_capacity(k_steps);
+            let mut d_tok = cur_tok;
+            let mut d_h = h_state.clone();
+
+            for step in 0..k_steps {
+                let emb = self.language_model.embed_ids(&[d_tok]);
+                let (mut d_logits, h_next) =
+                    drafter.forward(&emb, &d_h, base_pos + step, 1, &cache, &self.backend);
+                let next_d = if params.temperature <= 0.0 {
+                    argmax(&d_logits)
+                } else {
+                    let probs = logits_to_probs(&mut d_logits, params);
+                    let tok = sample_from_probs(&probs, &mut rng_state);
+                    draft_probs.push(probs);
+                    tok
+                };
+                draft_tokens.push(next_d);
+                d_tok = next_d;
+                d_h = h_next;
+            }
+
+            // 3. Single batched target verification forward over [cur_tok, d_1, ..., d_K]
+            let mut verify_ids = Vec::with_capacity(1 + k_steps);
+            verify_ids.push(cur_tok);
+            verify_ids.extend_from_slice(&draft_tokens);
+            let (mut all_logits, all_hidden) =
+                self.forward_with_hidden(&verify_ids, &[], &[], &mut cache, true)?;
+
+            // 4. Lossless accept/reject
+            let mut accepted = 0usize;
+            let mut next_tok = 0u32;
+            let mut hit_eos = false;
+
+            if params.temperature <= 0.0 {
+                for (j, &dt) in draft_tokens.iter().enumerate() {
+                    let t_tok = argmax(&all_logits[j * vocab..(j + 1) * vocab]);
+                    if t_tok == dt {
+                        accepted += 1;
+                        if self.config.eos_token_ids.contains(&dt) {
+                            hit_eos = true;
+                            break;
+                        }
+                        generated.push(dt);
+                        on_token(dt);
+                        if generated.len() >= params.max_new_tokens {
+                            hit_eos = true;
+                            break;
+                        }
+                    } else {
+                        next_tok = t_tok;
+                        break;
+                    }
+                }
+                if !hit_eos && accepted == k_steps {
+                    next_tok = argmax(&all_logits[k_steps * vocab..(k_steps + 1) * vocab]);
+                }
+            } else {
+                for (j, &dt) in draft_tokens.iter().enumerate() {
+                    let p_t = logits_to_probs(&mut all_logits[j * vocab..(j + 1) * vocab], params);
+                    let p_d = &draft_probs[j];
+                    let ratio = if p_d[dt as usize] > 0.0 {
+                        (p_t[dt as usize] / p_d[dt as usize]).min(1.0)
+                    } else {
+                        1.0
+                    };
+                    if rand_f32(&mut rng_state) < ratio {
+                        accepted += 1;
+                        if self.config.eos_token_ids.contains(&dt) {
+                            hit_eos = true;
+                            break;
+                        }
+                        generated.push(dt);
+                        on_token(dt);
+                        if generated.len() >= params.max_new_tokens {
+                            hit_eos = true;
+                            break;
+                        }
+                    } else {
+                        let mut residual: Vec<f32> = p_t
+                            .iter()
+                            .zip(p_d.iter())
+                            .map(|(&a, &b)| (a - b).max(0.0))
+                            .collect();
+                        let sum: f32 = residual.iter().sum();
+                        if sum > 0.0 {
+                            for v in &mut residual {
+                                *v /= sum;
+                            }
+                            next_tok = sample_from_probs(&residual, &mut rng_state);
+                        } else {
+                            next_tok = sample_from_probs(&p_t, &mut rng_state);
+                        }
+                        break;
+                    }
+                }
+                if !hit_eos && accepted == k_steps {
+                    let p_bonus = logits_to_probs(
+                        &mut all_logits[k_steps * vocab..(k_steps + 1) * vocab],
+                        params,
+                    );
+                    next_tok = sample_from_probs(&p_bonus, &mut rng_state);
+                }
+            }
+
+            if hit_eos || self.config.eos_token_ids.contains(&next_tok) {
+                break;
+            }
+
+            generated.push(next_tok);
+            on_token(next_tok);
+
+            // Keep KV entries for [cur_tok, d_1, ..., d_accepted] and advance state
+            cache.truncate(base_pos + accepted + 1);
+            h_state = all_hidden[accepted * hidden..(accepted + 1) * hidden].to_vec();
+            cur_tok = next_tok;
+        }
+
+        Ok(generated)
+    }
+}
+
+fn argmax(logits: &[f32]) -> u32 {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    best_idx as u32
+}
+
+fn rand_f32(rng: &mut u64) -> f32 {
+    *rng ^= *rng >> 12;
+    *rng ^= *rng << 25;
+    *rng ^= *rng >> 27;
+    ((*rng).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / ((1u32 << 24) as f32)
+}
+
+fn logits_to_probs(logits: &mut [f32], params: &SamplingParams) -> Vec<f32> {
+    let inv_t = 1.0 / params.temperature.max(1e-6);
+    for v in logits.iter_mut() {
+        *v *= inv_t;
+    }
+    softmax_inplace(logits);
+    logits.to_vec()
+}
+
+fn sample_from_probs(probs: &[f32], rng: &mut u64) -> u32 {
+    let r = rand_f32(rng);
+    let mut target = r;
+    for (idx, &p) in probs.iter().enumerate() {
+        target -= p;
+        if target <= 0.0 {
+            return idx as u32;
+        }
+    }
+    probs.len().saturating_sub(1) as u32
 }
 
 /// Insert multimodal placeholder token sequences (`boi + image_token*N + eoi`, `boa + audio_token*M + eoa`)

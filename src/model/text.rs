@@ -39,6 +39,15 @@ impl LayerKvCache {
         self.v.clear();
         self.seq_len = 0;
     }
+
+    fn truncate(&mut self, new_seq_len: usize) {
+        if new_seq_len < self.seq_len {
+            let keep = new_seq_len * self.num_kv_heads * self.head_dim;
+            self.k.truncate(keep);
+            self.v.truncate(keep);
+            self.seq_len = new_seq_len;
+        }
+    }
 }
 
 /// Full KV cache across all non-shared decoder layers.
@@ -70,6 +79,15 @@ impl KvCache {
             c.clear();
         }
         self.seq_len = 0;
+    }
+
+    pub fn truncate(&mut self, new_seq_len: usize) {
+        if new_seq_len < self.seq_len {
+            for c in self.layers.iter_mut().flatten() {
+                c.truncate(new_seq_len);
+            }
+            self.seq_len = new_seq_len;
+        }
     }
 }
 
@@ -1045,7 +1063,7 @@ impl Gemma4TextModel {
     }
 }
 
-fn compute_inv_freq(head_dim: usize, rope: &RopeParams) -> Vec<f32> {
+pub(crate) fn compute_inv_freq(head_dim: usize, rope: &RopeParams) -> Vec<f32> {
     let half = head_dim / 2;
     let mut inv_freq = vec![0.0f32; half];
     if rope.rope_type == "proportional" {
@@ -1063,7 +1081,7 @@ fn compute_inv_freq(head_dim: usize, rope: &RopeParams) -> Vec<f32> {
     inv_freq
 }
 
-fn compute_rope_cos_sin(
+pub(crate) fn compute_rope_cos_sin(
     past_len: usize,
     seq_len: usize,
     head_dim: usize,
@@ -1087,7 +1105,7 @@ fn compute_rope_cos_sin(
     (cos, sin)
 }
 
-fn apply_rope_inplace(
+pub(crate) fn apply_rope_inplace(
     x: &mut [f32],
     cos: &[f32],
     sin: &[f32],
