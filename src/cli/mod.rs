@@ -286,21 +286,42 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let input_ids = expand_multimodal_tokens(&raw_ids, &model.config, &images, &audios);
 
     let t0 = Instant::now();
+    let mut first_tok_at: Option<Instant> = None;
     let stdout = io::stdout();
     let mut handle = stdout.lock();
     let gen = model.generate(&input_ids, &images, &audios, &params, |tok_id| {
+        if first_tok_at.is_none() {
+            first_tok_at = Some(Instant::now());
+        }
         let s = tok.decode_token(tok_id, true);
         let _ = write!(handle, "{s}");
         let _ = handle.flush();
     })?;
     writeln!(handle)?;
     let dt = t0.elapsed().as_secs_f64();
-    eprintln!(
-        "Generated {} tokens in {:.2}s ({:.1} tok/s)",
-        gen.len(),
-        dt,
-        gen.len() as f64 / dt.max(1e-6)
-    );
+    if let (Some(t1), true) = (first_tok_at, gen.len() > 1) {
+        let prefill_s = t1.duration_since(t0).as_secs_f64();
+        let decode_s = t1.elapsed().as_secs_f64();
+        let decode_toks = gen.len() - 1;
+        eprintln!(
+            "Prompt: {} tok ({:.1} tok/s) | Decode: {} tok in {:.2}s ({:.1} tok/s) | Total: {} tok in {:.2}s ({:.1} tok/s)",
+            input_ids.len(),
+            input_ids.len() as f64 / prefill_s.max(1e-6),
+            decode_toks,
+            decode_s,
+            decode_toks as f64 / decode_s.max(1e-6),
+            gen.len(),
+            dt,
+            gen.len() as f64 / dt.max(1e-6)
+        );
+    } else {
+        eprintln!(
+            "Generated {} tokens in {:.2}s ({:.1} tok/s)",
+            gen.len(),
+            dt,
+            gen.len() as f64 / dt.max(1e-6)
+        );
+    }
     Ok(())
 }
 

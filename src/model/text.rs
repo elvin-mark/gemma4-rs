@@ -6,7 +6,7 @@ use crate::backend::cuda::{
     SCRATCH_ARGMAX_TMP, SCRATCH_ATTN_OUT, SCRATCH_FF_OUT, SCRATCH_H, SCRATCH_K, SCRATCH_LOGITS,
     SCRATCH_MLP_ACT, SCRATCH_MLP_UP, SCRATCH_MOE_H1, SCRATCH_MOE_META, SCRATCH_MOE_SCORES,
     SCRATCH_MOE_X2, SCRATCH_NORMED, SCRATCH_PLE_ALL, SCRATCH_PLE_TOK, SCRATCH_Q, SCRATCH_STEP_POS,
-    SCRATCH_TMP, SCRATCH_V, SCRATCH_VIS_BIDS,
+    SCRATCH_TMP, SCRATCH_V, SCRATCH_VIS_BIDS, SCRATCH_XQ8,
 };
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
@@ -1151,6 +1151,13 @@ impl Gemma4TextModel {
         let mlp_act_ptr = sess.ensure_slot(SCRATCH_MLP_ACT, seq_len * max_act * 4)?;
         let mlp_up_ptr = sess.ensure_slot(SCRATCH_MLP_UP, seq_len * max_inter.max(1) * 4)?;
         let ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * hidden * 4)?;
+        // Pre-allocate Q8_1 activation scratch for zero-allocation CUDA Graph capture/replay
+        let max_q8_k = hidden
+            .max(max_inter)
+            .max(max_q_dim)
+            .max(moe_act_len)
+            .max(ple_dim);
+        let _ = sess.ensure_slot(SCRATCH_XQ8, max_q8_k.div_ceil(32) * 40)?;
 
         let (moe_h1_ptr, moe_x2_ptr, moe_scores_ptr, moe_ids_ptr, moe_wts_ptr) =
             if cfg.enable_moe_block {
@@ -1183,15 +1190,15 @@ impl Gemma4TextModel {
             None
         };
 
-        // Pre-allocate all non-shared KV buffers (min 512 tokens to amortize growth & keep CUDA graphs valid)
+        // Pre-allocate all non-shared F16 KV buffers (min 512 tokens to amortize growth & keep CUDA graphs valid)
         let mut any_kv_realloc = false;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if layer.self_attn.kv_source_layer.is_none() {
                 let kv = cache.layers[layer_idx].as_mut().unwrap();
                 let kv_dim = layer.self_attn.num_kv_heads * layer.self_attn.head_dim;
-                let old_bytes = past_len * kv_dim * 4;
-                let need_bytes = (past_len + seq_len) * kv_dim * 4;
-                let min_bytes = 512 * kv_dim * 4;
+                let old_bytes = past_len * kv_dim * 2;
+                let need_bytes = (past_len + seq_len) * kv_dim * 2;
+                let min_bytes = 512 * kv_dim * 2;
                 let (_, rk) =
                     sess.ensure_kv_buf(&mut kv.gpu_k, old_bytes, need_bytes, min_bytes)?;
                 let (_, rv) =
@@ -1303,7 +1310,7 @@ impl Gemma4TextModel {
                 .cuda_desc()
                 .ok_or_else(|| Error::Backend("missing CUDA q_proj".into()))?;
             sess.linear(ptrs.normed_ptr, q_desc, ptrs.q_ptr, seq_len)?;
-            // Fused Q RMSNorm + RoPE (in-place on q_ptr)
+            // Fused Q RMSNorm + RoPE (in-place on q_ptr, F32)
             sess.rmsnorm_rope_kv(
                 ptrs.q_ptr,
                 attn.q_norm.cuda_ptr(),
@@ -1315,6 +1322,7 @@ impl Gemma4TextModel {
                 nh,
                 hd,
                 eps,
+                false,
                 false,
             )?;
 
@@ -1341,10 +1349,10 @@ impl Gemma4TextModel {
                     sess.linear(ptrs.normed_ptr, k_desc, ptrs.k_ptr, seq_len)?;
 
                     if attn.use_k_eq_v {
-                        // Fused V RMSNorm written directly to KV cache at position (reads raw k_ptr)
+                        // Fused V RMSNorm written directly to F16 KV cache at position (reads raw k_ptr)
                         sess.rmsnorm_rope_kv(
                             ptrs.k_ptr, None, None, dst_v, seq_len, past_len, d_pos_ptr, nkvh, hd,
-                            eps, true,
+                            eps, true, true,
                         )?;
                     } else {
                         let v_desc = attn
@@ -1355,11 +1363,11 @@ impl Gemma4TextModel {
                         sess.linear(ptrs.normed_ptr, v_desc, ptrs.v_ptr, seq_len)?;
                         sess.rmsnorm_rope_kv(
                             ptrs.v_ptr, None, None, dst_v, seq_len, past_len, d_pos_ptr, nkvh, hd,
-                            eps, true,
+                            eps, true, true,
                         )?;
                     }
 
-                    // Fused K RMSNorm + RoPE written directly to KV cache at position (zero DtoD!)
+                    // Fused K RMSNorm + RoPE written directly to F16 KV cache at position (zero DtoD!)
                     let kn_ptr = attn.k_norm.as_ref().and_then(|n| n.cuda_ptr());
                     sess.rmsnorm_rope_kv(
                         ptrs.k_ptr,
@@ -1372,6 +1380,7 @@ impl Gemma4TextModel {
                         nkvh,
                         hd,
                         eps,
+                        true,
                         true,
                     )?;
                     layer_idx
@@ -1427,6 +1436,7 @@ impl Gemma4TextModel {
                 nkvh,
                 hd,
                 sliding_win,
+                true,
             )?;
 
             let o_desc = attn
@@ -1681,9 +1691,9 @@ impl Gemma4TextModel {
             cache.cuda_graph = None;
         }
 
-        sess.htod_f32(ptrs.h_ptr, inputs_embeds)?;
+        sess.htod_f32_pinned(ptrs.h_ptr, inputs_embeds, 0)?;
         if let (Some(t_ple), Some(tok_p)) = (token_ple, ptrs.ple_tok_ptr) {
-            sess.htod_f32(tok_p, t_ple)?;
+            sess.htod_f32_pinned(tok_p, t_ple, 1)?;
         }
         if let (Some(bids), Some(vp)) = (eff_vis_bids, ptrs.vis_bids_ptr) {
             sess.htod_i32(vp, bids)?;
@@ -1877,10 +1887,10 @@ impl Gemma4TextModel {
                 cache.cuda_graph = None;
             }
 
-            // Upload only this token's embedding, optional PLE, and 4-byte position scalar
-            sess.htod_f32(ptrs.h_ptr, inputs_embeds)?;
+            // Upload only this token's embedding, optional PLE, and 4-byte position scalar via pinned DMA
+            sess.htod_f32_pinned(ptrs.h_ptr, inputs_embeds, 0)?;
             if let (Some(t_ple), Some(tok_p)) = (token_ple, ptrs.ple_tok_ptr) {
-                sess.htod_f32(tok_p, t_ple)?;
+                sess.htod_f32_pinned(tok_p, t_ple, 1)?;
             }
             sess.htod_u32_scalar(step_pos_ptr, past_len as u32)?;
 
@@ -1896,9 +1906,8 @@ impl Gemma4TextModel {
                         cache,
                     )?;
                     sess.linear(h_ptr, lm_desc, logits_ptr, 1)?;
-                    if let Some(cap) = softcap {
-                        sess.softcap_inplace(logits_ptr, vocab, cap)?;
-                    }
+                    // `tanh(x / cap) * cap` is strictly monotonic for cap > 0, so argmax is identical without softcap.
+                    let _ = softcap;
                     sess.argmax_launch_only(logits_ptr, vocab, argmax_tmp_ptr, argmax_out_ptr)
                 })();
                 match cap_res {
@@ -1931,9 +1940,7 @@ impl Gemma4TextModel {
         let last_h_ptr = h_ptr + ((seq_len - 1) * hidden * 4) as u64;
         let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, vocab * 4)?;
         sess.linear(last_h_ptr, lm_desc, logits_ptr, 1)?;
-        if let Some(cap) = softcap {
-            sess.softcap_inplace(logits_ptr, vocab, cap)?;
-        }
+        let _ = softcap;
         sess.argmax_u32(logits_ptr, vocab)
     }
 

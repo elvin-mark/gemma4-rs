@@ -625,6 +625,7 @@ impl Gemma4MtpDrafter {
                 } else {
                     None
                 },
+                true,
             )?;
 
             let o_desc = layer
