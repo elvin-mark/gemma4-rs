@@ -1722,3 +1722,222 @@ fn prefix_cache_reuse_and_lru_interleaving_match_cold_generation() {
         .unwrap();
     assert_eq!(gen_a3, cold_a3);
 }
+
+#[test]
+fn multimodal_prefix_kv_reuse_matches_cold_generation() {
+    use gemma4_rs::model::{Gemma4Model, SamplingParams};
+    use std::path::Path;
+    let dir = Path::new("dummy_models/dummy_gemma4_e2b");
+    if !dir.exists() {
+        return;
+    }
+    let backend = Backend::new(DevicePreference::Cpu).unwrap();
+    let model = Gemma4Model::load(dir, backend).unwrap();
+    let vc = model.config.vision_config.as_ref().unwrap();
+
+    let make_rgb = |r: u8, g: u8, b: u8| {
+        let mut data = Vec::with_capacity(32 * 32 * 3);
+        for _ in 0..32 * 32 {
+            data.extend_from_slice(&[r, g, b]);
+        }
+        gemma4_rs::media::RgbImage {
+            width: 32,
+            height: 32,
+            data,
+        }
+    };
+    let img_a = gemma4_rs::media::preprocess_image(
+        &make_rgb(200, 50, 20),
+        vc.patch_size,
+        vc.pooling_kernel_size,
+        vc.default_output_length,
+    )
+    .unwrap();
+    let img_b = gemma4_rs::media::preprocess_image(
+        &make_rgb(10, 180, 240),
+        vc.patch_size,
+        vc.pooling_kernel_size,
+        vc.default_output_length,
+    )
+    .unwrap();
+
+    let kv_cache = model.new_cache();
+    let mut engine = gemma4_rs::server::ServerEngine {
+        model,
+        kv_cache,
+        cached_tokens: Vec::new(),
+        prefix_lru: gemma4_rs::model::text::PrefixCacheLru::new(2),
+        kv_cache_path: None,
+    };
+    let params = SamplingParams {
+        max_new_tokens: 4,
+        temperature: 0.0,
+        ..SamplingParams::default()
+    };
+
+    // Turn 1: prompt with img_a
+    let raw_t1 = vec![2u32, 10, 11, 12];
+    let turn1 = gemma4_rs::model::expand_multimodal_tokens(
+        &raw_t1,
+        &engine.model.config,
+        std::slice::from_ref(&img_a),
+        &[],
+    );
+    let keys_t1 = gemma4_rs::model::multimodal_cache_keys(
+        &turn1,
+        &engine.model.config,
+        std::slice::from_ref(&img_a),
+        &[],
+    );
+    let st1 = engine.prepare_prefix_with_keys(&turn1, &keys_t1);
+    assert_eq!(st1.reused_tokens, 0);
+    let gen_t1 = engine
+        .model
+        .generate_with_cache(
+            &turn1,
+            std::slice::from_ref(&img_a),
+            &[],
+            &params,
+            &mut engine.kv_cache,
+            &mut engine.cached_tokens,
+            |_| true,
+        )
+        .unwrap();
+
+    // Turn 2: same img_a + follow-up text -> must reuse entire Turn 1 (including image!)
+    let mut turn2 = turn1.clone();
+    turn2.extend_from_slice(&gen_t1);
+    turn2.extend_from_slice(&[20, 21, 22]);
+    let keys_t2 = gemma4_rs::model::multimodal_cache_keys(
+        &turn2,
+        &engine.model.config,
+        std::slice::from_ref(&img_a),
+        &[],
+    );
+    let st2 = engine.prepare_prefix_with_keys(&turn2, &keys_t2);
+    assert!(
+        st2.reused_tokens >= turn1.len(),
+        "expected Turn 2 to reuse Turn 1 multimodal prefix ({} tokens), got {st2:?}",
+        turn1.len()
+    );
+    let gen_t2 = engine
+        .model
+        .generate_with_cache(
+            &turn2,
+            std::slice::from_ref(&img_a),
+            &[],
+            &params,
+            &mut engine.kv_cache,
+            &mut engine.cached_tokens,
+            |_| true,
+        )
+        .unwrap();
+    let cold_t2 = engine
+        .model
+        .generate(&turn2, std::slice::from_ref(&img_a), &[], &params, |_| {})
+        .unwrap();
+    assert_eq!(gen_t2, cold_t2);
+
+    // Turn 3: different image img_b with identical token structure -> must NOT falsely reuse img_a!
+    let keys_t2_b = gemma4_rs::model::multimodal_cache_keys(
+        &turn2,
+        &engine.model.config,
+        std::slice::from_ref(&img_b),
+        &[],
+    );
+    let st_b = engine.prepare_prefix_with_keys(&turn2, &keys_t2_b);
+    assert!(
+        st_b.reused_tokens < turn1.len(),
+        "different image must not falsely match cached image prefix, got {st_b:?}"
+    );
+    let gen_t2_b = engine
+        .model
+        .generate_with_cache(
+            &turn2,
+            std::slice::from_ref(&img_b),
+            &[],
+            &params,
+            &mut engine.kv_cache,
+            &mut engine.cached_tokens,
+            |_| true,
+        )
+        .unwrap();
+    let cold_t2_b = engine
+        .model
+        .generate(&turn2, std::slice::from_ref(&img_b), &[], &params, |_| {})
+        .unwrap();
+    assert_eq!(gen_t2_b, cold_t2_b);
+}
+
+#[test]
+fn constrained_json_schema_generation_produces_valid_json() {
+    use gemma4_rs::model::{Gemma4Model, SamplingParams};
+    use std::path::Path;
+    let dir = Path::new("dummy_models/dummy_gemma4_e2b");
+    if !dir.exists() {
+        return;
+    }
+    let backend = Backend::new(DevicePreference::Cpu).unwrap();
+    let model = Gemma4Model::load(dir, backend).unwrap();
+    let tok = gemma4_rs::tokenizer::Tokenizer::from_dir(
+        dir,
+        model.config.text_config.bos_token_id,
+        model.config.eos_token_ids.clone(),
+        model.config.text_config.pad_token_id,
+    )
+    .unwrap();
+
+    let schema_val = gemma4_rs::formats::json::JsonValue::parse(
+        r#"{
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "n": { "type": "integer" }
+            },
+            "required": ["ok", "n"],
+            "additionalProperties": false
+        }"#,
+    )
+    .unwrap();
+    let compiled = gemma4_rs::model::constrained::CompiledSchema::from_json_schema(&schema_val).unwrap();
+    let vocab = gemma4_rs::model::constrained::VocabIndex::from_tokenizer(
+        &tok,
+        &model.config.eos_token_ids,
+    );
+    let mut dec = gemma4_rs::model::constrained::ConstrainedDecoder::new(&vocab, compiled, false);
+
+    let prompt_ids = vec![2u32, 10, 11];
+    let params = SamplingParams {
+        max_new_tokens: 32,
+        temperature: 0.0,
+        ..SamplingParams::default()
+    };
+    let mut cache = model.new_cache();
+    let mut cached_tokens = Vec::new();
+    let gen = model
+        .generate_with_cache_constrained(
+            &prompt_ids,
+            &[],
+            &[],
+            &params,
+            &mut cache,
+            &mut cached_tokens,
+            Some(&mut dec),
+            |_| true,
+        )
+        .unwrap();
+    let text = tok.decode(&gen, true);
+    // Even on a random-weight dummy model, every generated prefix must be valid under the schema,
+    // and if EOS was reached within 32 tokens, the full text must parse as a valid JSON object.
+    if gen.len() < params.max_new_tokens {
+        let parsed = gemma4_rs::formats::json::JsonValue::parse(&text)
+            .unwrap_or_else(|e| panic!("constrained output '{text}' is not valid JSON: {e}"));
+        assert!(parsed.get("ok").and_then(|v| v.as_bool()).is_some());
+        assert!(parsed.get("n").and_then(|v| v.as_f64()).is_some());
+    } else {
+        assert!(
+            text.trim_start().starts_with('{'),
+            "constrained output must start with '{{', got '{text}'"
+        );
+    }
+}

@@ -288,7 +288,7 @@ impl LineEditor {
             .map(|s| {
                 s.lines()
                     .filter(|l| !l.trim().is_empty())
-                    .map(|l| unescape_history_line(l))
+                    .map(unescape_history_line)
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();

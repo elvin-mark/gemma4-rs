@@ -15,7 +15,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 - **Zero external Rust crate dependencies** (`Cargo.toml` has an empty `[dependencies]` table). Everything is built from scratch in Rust:
   - JSON parser/serializer, Base64 decoder, zero-copy `mmap` **Safetensors** (`F32`/`BF16`/`F16`) and **GGUF v2/v3** (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) loaders with embedded GGUF tokenizer support (`gemma4`, `gemma-embedding2`, `clip` `mmproj`, and `gemma4-assistant` MTP)
   - HuggingFace `tokenizer.json` tokenizer & Gemma 4 chat template formatter
-  - Pure-Rust PNG (with RFC 1951 DEFLATE/zlib), BMP, and PPM image decoder + Gemma 4 aspect-ratio-preserving bicubic resizer & patchifier (`--image-tokens 70..1120`)
+  - Pure-Rust **JPEG** (baseline SOF0, extended SOF1, progressive SOF2), PNG (with RFC 1951 DEFLATE/zlib), BMP, and PPM image decoder + Gemma 4 aspect-ratio-preserving bicubic resizer & patchifier (`--image-tokens 70..1120`)
   - Pure-Rust WAV PCM decoder + radix-2 FFT + HTK Mel filterbank audio feature extractor
   - **CPU backend**: Persistent worker pool with runtime-dispatched **x86_64 AVX2 + FMA + F16C** (`Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` quantized GEMV/GEMM), **ARM64 NEON** SIMD (`dot_f32`, `axpy_f32`, `Q4_0`, `Q8_0`, `BF16` kernels for Apple Silicon & ARM servers), multi-threaded GQA attention, and scalar fallback
   - **GPU backends** (`--device auto` picks `CUDA → Metal → Vulkan → CPU`):
@@ -25,7 +25,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 - **Full Gemma 4 & EmbeddingGemma 2 fidelity**:
   - Per-Layer Embeddings (both token+projection PLE for E2B/E4B and projection-only PLE for EmbeddingGemma 2), cross-layer KV sharing, interleaved sliding-window (causal & symmetric bidirectional) & full attention, proportional & default RoPE, Q/K/V RMSNorm, `attention_k_eq_v`, double-wide MLP, Top-K MoE router & experts, `layer_scalar`, final logit softcapping, and **lossless MTP speculative decoding** (`--mtp`)
   - Full **Vision Tower** (2D axial RoPE, clippable linears, 4D CHW `mmproj` support, padding-patch compaction, spatial average pooling, optional standardization, `embed_vision`) and **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`)
-- **CLI (`generate`, `embed`, `chat`, `serve`, `verify`), Interactive REPL Chat, and OpenAI / `llama-server`-Compatible HTTP Server** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/props`) with full multimodal support (text, images, and audio), **coding-agent compatibility** (`pi`, `OpenCode`, Cline): native Gemma 4 tool calling, `<|think|>` / `reasoning_content` streaming, `stream_options.include_usage`, `stop` sequences, chunked HTTP request decoding, SSE keep-alive heartbeats, and **multi-turn prefix KV-cache reuse**.
+- **CLI (`generate`, `embed`, `chat`, `serve`, `verify`), Interactive REPL Chat, and OpenAI / `llama-server`-Compatible HTTP Server** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/props`) with full multimodal support (text, images, and audio), **structured outputs / JSON Schema constrained decoding** (`response_format`, `--json`, `--json-schema`), **coding-agent compatibility** (`pi`, `OpenCode`, Cline): native Gemma 4 tool calling, `<|think|>` / `reasoning_content` streaming, `stream_options.include_usage`, `stop` sequences, chunked HTTP request decoding, SSE keep-alive heartbeats, and **multi-turn text & multimodal prefix KV-cache reuse**.
 
 ## Project Layout
 
@@ -221,7 +221,8 @@ Supported endpoints (OpenAI & `llama-server` compatible):
   - Multimodal `image_url` (base64 `data:` URI) and `input_audio` (base64 WAV)
   - Native Gemma 4 **tool calling** (`tools`, `tool_choice`, `role: "tool"`, `tool_calls`, `finish_reason: "tool_calls"`)
   - Native **thinking / reasoning** (`enable_thinking`, `reasoning_effort`, `<|think|>` injection, and `reasoning_content` / `delta.reasoning_content` separation)
-  - `role: "developer"`, `top_k`, `stop` sequences, `stream_options.include_usage`, `Transfer-Encoding: chunked` request decoding, SSE `: keep-alive` heartbeats, and **multi-turn prefix KV-cache reuse**
+  - **Structured outputs** (`response_format`: `json_object` and `json_schema` with `properties`, `required`, `additionalProperties`, `enum`/`const`, `anyOf`/`oneOf`, `$ref`, and `items` constraints)
+  - `role: "developer"`, `top_k`, `stop` sequences, `stream_options.include_usage`, `Transfer-Encoding: chunked` request decoding, SSE `: keep-alive` heartbeats, and **multi-turn text & multimodal prefix KV-cache reuse**
 - `POST /v1/embeddings` (text, batched strings, multimodal content arrays, and `dimensions` for Matryoshka truncation, alias `/embeddings`)
 
 Works out of the box with coding agents such as **`pi`**, **`OpenCode`**, and **Cline** by pointing their custom OpenAI-compatible provider at `http://<host>:<port>/v1` (with `api: "openai-completions"`).

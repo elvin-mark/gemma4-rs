@@ -35,13 +35,15 @@ impl RgbImage {
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
             decode_png(bytes)
+        } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+            crate::media::jpeg::decode_jpeg(bytes)
         } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
             decode_bmp(bytes)
         } else if bytes.len() >= 2 && (&bytes[0..2] == b"P6" || &bytes[0..2] == b"P3") {
             decode_ppm(bytes)
         } else {
             Err(Error::Media(
-                "unsupported image format (supported: PNG, BMP, PPM)".into(),
+                "unsupported image format (supported: JPEG, PNG, BMP, PPM)".into(),
             ))
         }
     }

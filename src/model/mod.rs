@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod config;
+pub mod constrained;
 pub mod mtp;
 pub mod text;
 pub mod vision;
@@ -14,6 +15,7 @@ use crate::formats::safetensors::SafeTensors;
 use crate::media::{ProcessedAudio, ProcessedImage};
 use crate::model::audio::Gemma4AudioModel;
 use crate::model::config::Gemma4Config;
+use crate::model::constrained::ConstrainedDecoder;
 use crate::model::mtp::Gemma4MtpDrafter;
 use crate::model::text::{Gemma4TextModel, KvCache, KvSnapshot};
 use crate::model::vision::{Gemma4VisionModel, MultimodalEmbedder};
@@ -902,6 +904,35 @@ impl Gemma4Model {
         params: &SamplingParams,
         cache: &mut KvCache,
         cached_tokens: &mut Vec<u32>,
+        on_token: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.generate_with_cache_constrained(
+            prompt_ids,
+            images,
+            audios,
+            params,
+            cache,
+            cached_tokens,
+            None,
+            on_token,
+        )
+    }
+
+    /// Generate tokens reusing a persistent `KvCache` + `cached_tokens` prefix across turns,
+    /// with an optional JSON / JSON Schema `ConstrainedDecoder` for structured outputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_cache_constrained<F>(
+        &self,
+        prompt_ids: &[u32],
+        images: &[ProcessedImage],
+        audios: &[ProcessedAudio],
+        params: &SamplingParams,
+        cache: &mut KvCache,
+        cached_tokens: &mut Vec<u32>,
+        mut constrained: Option<&mut ConstrainedDecoder<'_>>,
         mut on_token: F,
     ) -> Result<Vec<u32>>
     where
@@ -912,56 +943,63 @@ impl Gemma4Model {
         }
         self.check_ctx_capacity(0, prompt_ids.len())?;
 
-        // Reuse the shared KV prefix only for pure-text prompts when sliding-window ring buffers are intact
-        let prefill_slice =
-            if images.is_empty() && audios.is_empty() && cache.seq_len == cached_tokens.len() {
-                let common = prompt_ids
-                    .iter()
-                    .zip(cached_tokens.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count()
-                    .min(prompt_ids.len().saturating_sub(1));
+        // Reuse the shared KV prefix for both pure-text and multimodal prompts (via content-hashed
+        // media cache keys) whenever sliding-window ring buffers remain intact.
+        let cache_keys = multimodal_cache_keys(prompt_ids, &self.config, images, audios);
+        let (prefill_slice, prefill_keys, rem_images, rem_audios) =
+            if cache.seq_len == cached_tokens.len() {
+                let (common, skip_imgs, skip_auds) = multimodal_common_prefix(
+                    prompt_ids,
+                    &cache_keys,
+                    cached_tokens,
+                    &self.config,
+                    images,
+                    audios,
+                );
                 if cache.try_truncate(common) {
                     cached_tokens.truncate(common);
-                    &prompt_ids[common..]
+                    (
+                        &prompt_ids[common..],
+                        &cache_keys[common..],
+                        &images[skip_imgs..],
+                        &audios[skip_auds..],
+                    )
                 } else {
                     cached_tokens.clear();
-                    prompt_ids
+                    (prompt_ids, cache_keys.as_slice(), images, audios)
                 }
             } else {
                 cache.clear();
                 cached_tokens.clear();
-                prompt_ids
+                (prompt_ids, cache_keys.as_slice(), images, audios)
             };
 
         let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut generated = Vec::new();
 
-        // Chunk long text prefills into 512-token slices to bound CUDA activation scratch VRAM
+        // Chunk long text-only suffix prefills into 512-token slices to bound CUDA activation scratch VRAM
         const PREFILL_CHUNK: usize = 512;
-        let final_prefill =
-            if images.is_empty() && audios.is_empty() && prefill_slice.len() > PREFILL_CHUNK {
+        let (final_prefill, final_prefill_keys) =
+            if rem_images.is_empty() && rem_audios.is_empty() && prefill_slice.len() > PREFILL_CHUNK
+            {
                 let mut offset = 0usize;
                 while prefill_slice.len() - offset > PREFILL_CHUNK {
                     let chunk = &prefill_slice[offset..offset + PREFILL_CHUNK];
+                    let chunk_keys = &prefill_keys[offset..offset + PREFILL_CHUNK];
                     self.prefill_hidden_only(chunk, cache)?;
-                    cached_tokens.extend_from_slice(chunk);
+                    cached_tokens.extend_from_slice(chunk_keys);
                     offset += PREFILL_CHUNK;
                 }
-                &prefill_slice[offset..]
+                (&prefill_slice[offset..], &prefill_keys[offset..])
             } else {
-                prefill_slice
+                (prefill_slice, prefill_keys)
             };
 
-        if params.temperature <= 0.0 {
+        // Fast unconstrained greedy path (uses on-GPU argmax + CUDA Graphs when available)
+        if params.temperature <= 0.0 && constrained.is_none() {
             let mut next_id =
-                self.forward_greedy_next_token(final_prefill, images, audios, cache)?;
-            if images.is_empty() && audios.is_empty() {
-                cached_tokens.extend_from_slice(final_prefill);
-            } else {
-                // Multimodal prefill: don't reuse prefix on next turn
-                cached_tokens.clear();
-            }
+                self.forward_greedy_next_token(final_prefill, rem_images, rem_audios, cache)?;
+            cached_tokens.extend_from_slice(final_prefill_keys);
 
             for step in 0..params.max_new_tokens {
                 if self.config.eos_token_ids.contains(&next_id) {
@@ -974,9 +1012,7 @@ impl Gemma4Model {
                 if step + 1 < params.max_new_tokens && cache.seq_len < self.max_ctx_len {
                     let prev = next_id;
                     next_id = self.forward_greedy_next_token(&[prev], &[], &[], cache)?;
-                    if !cached_tokens.is_empty() {
-                        cached_tokens.push(prev);
-                    }
+                    cached_tokens.push(prev);
                 } else {
                     break;
                 }
@@ -984,15 +1020,23 @@ impl Gemma4Model {
             return Ok(generated);
         }
 
-        let mut logits = self.forward(final_prefill, images, audios, cache, false)?;
-        if images.is_empty() && audios.is_empty() {
-            cached_tokens.extend_from_slice(final_prefill);
-        } else {
-            cached_tokens.clear();
-        }
+        let mut logits = self.forward(final_prefill, rem_images, rem_audios, cache, false)?;
+        cached_tokens.extend_from_slice(final_prefill_keys);
 
         for step in 0..params.max_new_tokens {
-            let next_id = sample_token(&mut logits, params, &mut rng_state);
+            let next_id = match constrained.as_deref_mut() {
+                Some(dec) => {
+                    let id = if params.temperature <= 0.0 {
+                        dec.pick_greedy(&logits)
+                    } else {
+                        dec.mask_logits(&mut logits);
+                        sample_token(&mut logits, params, &mut rng_state)
+                    };
+                    dec.accept_token(id);
+                    id
+                }
+                None => sample_token(&mut logits, params, &mut rng_state),
+            };
             if self.config.eos_token_ids.contains(&next_id) {
                 break;
             }
@@ -1002,9 +1046,7 @@ impl Gemma4Model {
             }
             if step + 1 < params.max_new_tokens && cache.seq_len < self.max_ctx_len {
                 logits = self.forward(&[next_id], &[], &[], cache, false)?;
-                if !cached_tokens.is_empty() {
-                    cached_tokens.push(next_id);
-                }
+                cached_tokens.push(next_id);
             } else {
                 break;
             }
@@ -1467,9 +1509,237 @@ fn sample_token(logits: &mut [f32], params: &SamplingParams, rng: &mut u64) -> u
     pairs.first().map(|&(idx, _)| idx as u32).unwrap_or(0)
 }
 
+/// Compute a deterministic 64-bit FNV-1a content hash for a `ProcessedImage`.
+pub fn hash_processed_image(img: &ProcessedImage) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&(img.max_patches as u64).to_le_bytes());
+    mix(&(img.patch_dim as u64).to_le_bytes());
+    mix(&(img.num_soft_tokens as u64).to_le_bytes());
+    for &p in &img.image_position_ids {
+        mix(&p.to_le_bytes());
+    }
+    for &v in &img.pixel_values {
+        mix(&v.to_bits().to_le_bytes());
+    }
+    h
+}
+
+/// Compute a deterministic 64-bit FNV-1a content hash for a `ProcessedAudio`.
+pub fn hash_processed_audio(aud: &ProcessedAudio) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&(aud.num_frames as u64).to_le_bytes());
+    mix(&(aud.num_mel_bins as u64).to_le_bytes());
+    mix(&(aud.num_soft_tokens as u64).to_le_bytes());
+    for &m in &aud.input_features_mask {
+        mix(&[u8::from(m)]);
+    }
+    for &v in &aud.input_features {
+        mix(&v.to_bits().to_le_bytes());
+    }
+    h
+}
+
+#[inline]
+fn media_token_key(tag_bits: u32, content_hash: u64, offset: usize) -> u32 {
+    let payload = match offset {
+        0 => (content_hash as u32) & 0x3FFF_FFFF,
+        1 => ((content_hash >> 30) as u32) & 0x3FFF_FFFF,
+        _ => {
+            let mut x = content_hash ^ ((offset as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+            x ^= x >> 33;
+            (x as u32) & 0x3FFF_FFFF
+        }
+    };
+    tag_bits | payload
+}
+
+/// Build content-addressed KV prefix cache keys for `input_ids` with optional images and audio.
+///
+/// Text tokens keep their exact `u32` vocab ID (`< 0x8000_0000`). Image and audio soft-token
+/// placeholders are replaced with high-bit-tagged hashes (`0x8000_0000` / `0xC000_0000`) derived
+/// from the actual image/audio content so two different images/audios of the same length never
+/// collide in the KV cache, while identical media across turns achieves 100% prefix reuse.
+pub fn multimodal_cache_keys(
+    input_ids: &[u32],
+    config: &Gemma4Config,
+    images: &[ProcessedImage],
+    audios: &[ProcessedAudio],
+) -> Vec<u32> {
+    if images.is_empty() && audios.is_empty() {
+        return input_ids.to_vec();
+    }
+    let img_hashes: Vec<u64> = images.iter().map(hash_processed_image).collect();
+    let aud_hashes: Vec<u64> = audios.iter().map(hash_processed_audio).collect();
+    let img_id = config.image_token_id;
+    let vid_id = config.video_token_id;
+    let aud_id = config.audio_token_id;
+
+    let mut keys = Vec::with_capacity(input_ids.len());
+    let mut img_idx = 0usize;
+    let mut img_tok_off = 0usize;
+    let mut aud_idx = 0usize;
+    let mut aud_tok_off = 0usize;
+
+    for &id in input_ids {
+        if (id == img_id || id == vid_id) && img_idx < images.len() {
+            keys.push(media_token_key(
+                0x8000_0000,
+                img_hashes[img_idx],
+                img_tok_off,
+            ));
+            img_tok_off += 1;
+            if img_tok_off >= images[img_idx].num_soft_tokens {
+                img_idx += 1;
+                img_tok_off = 0;
+            }
+        } else if id == aud_id && aud_idx < audios.len() {
+            keys.push(media_token_key(
+                0xC000_0000,
+                aud_hashes[aud_idx],
+                aud_tok_off,
+            ));
+            aud_tok_off += 1;
+            if aud_tok_off >= audios[aud_idx].num_soft_tokens {
+                aud_idx += 1;
+                aud_tok_off = 0;
+            }
+        } else {
+            keys.push(id);
+        }
+    }
+    keys
+}
+
+/// Align a common prefix length `common` so it never splits inside a single image or audio block.
+pub fn align_prefix_to_media_boundary(
+    prompt_ids: &[u32],
+    mut common: usize,
+    config: &Gemma4Config,
+) -> usize {
+    let is_mm = |id: u32| {
+        id == config.image_token_id || id == config.video_token_id || id == config.audio_token_id
+    };
+    if common > 0 && common < prompt_ids.len() && is_mm(prompt_ids[common]) {
+        while common > 0 && is_mm(prompt_ids[common - 1]) {
+            common -= 1;
+        }
+        if common > 0
+            && (prompt_ids[common - 1] == config.boi_token_id
+                || prompt_ids[common - 1] == config.boa_token_id)
+        {
+            common -= 1;
+        }
+    }
+    common
+}
+
+/// Compute the reusable common prefix length and how many complete images/audios lie within it.
+pub fn multimodal_common_prefix(
+    prompt_ids: &[u32],
+    cache_keys: &[u32],
+    cached_tokens: &[u32],
+    config: &Gemma4Config,
+    images: &[ProcessedImage],
+    audios: &[ProcessedAudio],
+) -> (usize, usize, usize) {
+    let raw_common = cache_keys
+        .iter()
+        .zip(cached_tokens.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(prompt_ids.len().saturating_sub(1));
+    let common = align_prefix_to_media_boundary(prompt_ids, raw_common, config);
+
+    let mut skip_imgs = 0usize;
+    let mut img_tok_off = 0usize;
+    let mut skip_auds = 0usize;
+    let mut aud_tok_off = 0usize;
+    for &id in &prompt_ids[..common] {
+        if (id == config.image_token_id || id == config.video_token_id) && skip_imgs < images.len()
+        {
+            img_tok_off += 1;
+            if img_tok_off >= images[skip_imgs].num_soft_tokens {
+                skip_imgs += 1;
+                img_tok_off = 0;
+            }
+        } else if id == config.audio_token_id && skip_auds < audios.len() {
+            aud_tok_off += 1;
+            if aud_tok_off >= audios[skip_auds].num_soft_tokens {
+                skip_auds += 1;
+                aud_tok_off = 0;
+            }
+        }
+    }
+    (common, skip_imgs, skip_auds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multimodal_cache_keys_distinguish_different_images_and_reuse_identical_ones() {
+        let mut cfg = Gemma4Config::from_json_str("{}").unwrap();
+        cfg.boi_token_id = 10;
+        cfg.image_token_id = 11;
+        cfg.eoi_token_id = 12;
+
+        let make_img = |val: f32| ProcessedImage {
+            pixel_values: vec![val; 16],
+            image_position_ids: vec![0, 0, 1, 0],
+            max_patches: 2,
+            patch_dim: 8,
+            num_soft_tokens: 3,
+        };
+        let img_a = make_img(0.25);
+        let img_b = make_img(0.75);
+
+        let turn1 = vec![2, 10, 11, 11, 11, 12, 100, 101];
+        let turn2 = vec![2, 10, 11, 11, 11, 12, 100, 101, 200, 201];
+
+        let keys_t1_a = multimodal_cache_keys(&turn1, &cfg, std::slice::from_ref(&img_a), &[]);
+        let keys_t2_a = multimodal_cache_keys(&turn2, &cfg, std::slice::from_ref(&img_a), &[]);
+        let keys_t2_b = multimodal_cache_keys(&turn2, &cfg, &[img_b], &[]);
+
+        // Same image on turn 2 reuses all 8 tokens of turn 1 and skips 1 image
+        let (common_a, skip_imgs_a, skip_auds_a) = multimodal_common_prefix(
+            &turn2,
+            &keys_t2_a,
+            &keys_t1_a,
+            &cfg,
+            std::slice::from_ref(&img_a),
+            &[],
+        );
+        assert_eq!(common_a, 8);
+        assert_eq!(skip_imgs_a, 1);
+        assert_eq!(skip_auds_a, 0);
+
+        // Different image on turn 2 only reuses [BOS, BOI] (aligned before image block) and skips 0 images
+        let (common_b, skip_imgs_b, _) = multimodal_common_prefix(
+            &turn2,
+            &keys_t2_b,
+            &keys_t1_a,
+            &cfg,
+            std::slice::from_ref(&img_a),
+            &[],
+        );
+        assert_eq!(common_b, 1);
+        assert_eq!(skip_imgs_b, 0);
+    }
 
     #[test]
     fn logits_to_probs_applies_top_k_and_top_p_filtering() {

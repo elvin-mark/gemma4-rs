@@ -209,7 +209,7 @@ fn print_help(style: Style) {
     println!("{}", style.bold("Chat REPL commands:"));
     let rows = [
         ("/help", "Show this help message"),
-        ("/image <path>", "Attach an image (PNG, BMP, PPM) to next turn"),
+        ("/image <path>", "Attach an image (JPEG, PNG, BMP, PPM) to next turn"),
         ("/audio <path>", "Attach a 16kHz WAV file to next turn"),
         ("/unattach", "Discard pending un-sent media attachments"),
         ("/undo", "Remove the last user/assistant exchange"),
@@ -720,16 +720,21 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
             expand_multimodal_tokens(&raw_ids, &model.config, &all_images, &all_audios)
         };
 
-        let reused_toks = if all_images.is_empty()
-            && all_audios.is_empty()
-            && cache.seq_len == cached_tokens.len()
-        {
-            let common = input_ids
-                .iter()
-                .zip(cached_tokens.iter())
-                .take_while(|(a, b)| a == b)
-                .count()
-                .min(input_ids.len().saturating_sub(1));
+        let reused_toks = if cache.seq_len == cached_tokens.len() {
+            let cache_keys = crate::model::multimodal_cache_keys(
+                &input_ids,
+                &model.config,
+                &all_images,
+                &all_audios,
+            );
+            let (common, _, _) = crate::model::multimodal_common_prefix(
+                &input_ids,
+                &cache_keys,
+                &cached_tokens,
+                &model.config,
+                &all_images,
+                &all_audios,
+            );
             if cache.can_truncate(common) {
                 common
             } else {
@@ -773,7 +778,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                                 if interactive {
                                     let _ = write!(h, "\r\x1b[2K");
                                 }
-                                let _ = write!(h, "{}\n", style.dim_italic("thought:"));
+                                let _ = writeln!(h, "{}", style.dim_italic("thought:"));
                             }
                             let _ = write!(h, "{}", style.dim_italic(&r));
                             let _ = h.flush();

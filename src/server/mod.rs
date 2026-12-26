@@ -33,8 +33,12 @@ use crate::media::{
     RgbImage,
 };
 use crate::model::config::Gemma4Config;
+use crate::model::constrained::{CompiledSchema, ConstrainedDecoder, ResponseFormat, VocabIndex};
 use crate::model::text::{KvCache, PrefixCacheLru};
-use crate::model::{expand_multimodal_tokens, Gemma4Model, SamplingParams};
+use crate::model::{
+    align_prefix_to_media_boundary, expand_multimodal_tokens, multimodal_cache_keys, Gemma4Model,
+    SamplingParams,
+};
 use crate::server::gemma4_tools::{
     format_gemma4_chat_prompt, ChatMessage, ChatToolCall, Gemma4StreamParser, StreamEvent,
 };
@@ -61,7 +65,24 @@ impl ServerEngine {
     /// Saves the outgoing live cache into the LRU before switching conversations so returning
     /// turns restore in milliseconds instead of re-prefilling.
     pub fn prepare_prefix_for(&mut self, prompt_ids: &[u32], has_media: bool) -> PrefixCacheStats {
-        if has_media || prompt_ids.len() <= 1 {
+        if has_media {
+            return PrefixCacheStats {
+                reused_tokens: 0,
+                prefill_tokens: prompt_ids.len(),
+                from_lru: false,
+            };
+        }
+        self.prepare_prefix_with_keys(prompt_ids, prompt_ids)
+    }
+
+    /// Select the best KV cache (live cache vs host-RAM prefix LRU) using content-addressed
+    /// `cache_keys` (supporting both pure-text and multimodal prompts).
+    pub fn prepare_prefix_with_keys(
+        &mut self,
+        prompt_ids: &[u32],
+        cache_keys: &[u32],
+    ) -> PrefixCacheStats {
+        if prompt_ids.len() <= 1 || cache_keys.len() != prompt_ids.len() {
             return PrefixCacheStats {
                 reused_tokens: 0,
                 prefill_tokens: prompt_ids.len(),
@@ -70,12 +91,13 @@ impl ServerEngine {
         }
         let max_common = prompt_ids.len().saturating_sub(1);
         let live_common = if self.kv_cache.seq_len == self.cached_tokens.len() {
-            let c = prompt_ids
+            let raw = cache_keys
                 .iter()
                 .zip(self.cached_tokens.iter())
                 .take_while(|(a, b)| a == b)
                 .count()
                 .min(max_common);
+            let c = align_prefix_to_media_boundary(prompt_ids, raw, &self.model.config);
             if self.kv_cache.can_truncate(c) {
                 c
             } else {
@@ -86,7 +108,9 @@ impl ServerEngine {
         };
 
         if self.prefix_lru.max_slots() > 0 {
-            if let Some((best_idx, lru_common)) = self.prefix_lru.find_best_match(prompt_ids) {
+            if let Some((best_idx, raw_lru_common)) = self.prefix_lru.find_best_match(cache_keys) {
+                let lru_common =
+                    align_prefix_to_media_boundary(prompt_ids, raw_lru_common, &self.model.config);
                 if lru_common > live_common {
                     // Touch and clone the winning LRU snapshot BEFORE inserting the outgoing live
                     // cache so `prefix_cache_slots == 1` (or a full LRU) never evicts the match.
@@ -160,6 +184,7 @@ pub struct ServerState {
     pub config: Gemma4Config,
     pub max_ctx_len: usize,
     pub tokenizer: Tokenizer,
+    pub vocab_index: VocabIndex,
     pub model_name: String,
     pub req_counter: AtomicU64,
 }
@@ -197,6 +222,7 @@ pub fn serve(
         }
     }
     let config = model.config.clone();
+    let vocab_index = VocabIndex::from_tokenizer(&tokenizer, &config.eos_token_ids);
     let state = Arc::new(ServerState {
         engine: Mutex::new(ServerEngine {
             model,
@@ -208,6 +234,7 @@ pub fn serve(
         config,
         max_ctx_len,
         tokenizer,
+        vocab_index,
         model_name,
         req_counter: AtomicU64::new(1),
     });
@@ -544,6 +571,40 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     }
 }
 
+fn parse_response_format(req: &JsonValue) -> std::result::Result<Option<CompiledSchema>, String> {
+    let Some(rf) = req.get("response_format") else {
+        return Ok(None);
+    };
+    if matches!(rf, JsonValue::Null) {
+        return Ok(None);
+    }
+    let rf_type = rf
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "response_format missing string 'type'".to_string())?;
+    let parsed = match rf_type {
+        "text" => return Ok(None),
+        "json_object" => ResponseFormat::JsonObject,
+        "json_schema" => {
+            let js = rf
+                .get("json_schema")
+                .ok_or_else(|| "response_format type 'json_schema' missing 'json_schema' object".to_string())?;
+            let schema = js
+                .get("schema")
+                .ok_or_else(|| "response_format.json_schema missing 'schema'".to_string())?;
+            ResponseFormat::JsonSchema(schema.clone())
+        }
+        other => {
+            return Err(format!(
+                "unsupported response_format type '{other}' (expected 'text', 'json_object', or 'json_schema')"
+            ))
+        }
+    };
+    CompiledSchema::from_response_format(&parsed)
+        .map(Some)
+        .map_err(|e| format!("invalid response_format schema: {e}"))
+}
+
 fn parse_stop_sequences(req: &JsonValue) -> Vec<String> {
     match req.get("stop") {
         Some(JsonValue::String(s)) if !s.is_empty() => vec![s.clone()],
@@ -625,6 +686,10 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         })
         .unwrap_or(true);
     let stop_sequences = parse_stop_sequences(&req);
+    let compiled_schema = match parse_response_format(&req) {
+        Ok(s) => s,
+        Err(msg) => return write_json_response(stream, 400, "Bad Request", &error_json(&msg)),
+    };
     let tools: Vec<JsonValue> = req
         .get("tools")
         .and_then(|v| v.as_array())
@@ -729,8 +794,9 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
     );
     let created = unix_timestamp();
 
+    let cache_keys = multimodal_cache_keys(&input_ids, cfg, &images, &audios);
     let mut engine = lock_engine(state);
-    let pstats = engine.prepare_prefix_for(&input_ids, !images.is_empty() || !audios.is_empty());
+    let pstats = engine.prepare_prefix_with_keys(&input_ids, &cache_keys);
     if pstats.reused_tokens > 0 {
         eprintln!(
             "[prefix-cache] reused {}/{} prompt tokens{} (prefill {} tok)",
@@ -833,14 +899,17 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             true
         };
 
+        let mut constrained = compiled_schema
+            .map(|schema| ConstrainedDecoder::new(&state.vocab_index, schema, enable_thinking));
         let mut stream_dec = state.tokenizer.stream_decoder(false);
-        let gen = model.generate_with_cache(
+        let gen = model.generate_with_cache_constrained(
             &input_ids,
             &images,
             &audios,
             &params,
             kv_cache,
             cached_tokens,
+            constrained.as_mut(),
             |tok_id| {
                 // Decode with `skip_special = false` so `<|channel>thought`, `<|tool_call>`, `<|"|>` are preserved
                 let piece = stream_dec.push(tok_id);
@@ -934,14 +1003,17 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             }
         };
 
+        let mut constrained = compiled_schema
+            .map(|schema| ConstrainedDecoder::new(&state.vocab_index, schema, enable_thinking));
         let mut stream_dec = state.tokenizer.stream_decoder(false);
-        let gen_ids = match model.generate_with_cache(
+        let gen_ids = match model.generate_with_cache_constrained(
             &input_ids,
             &images,
             &audios,
             &params,
             kv_cache,
             cached_tokens,
+            constrained.as_mut(),
             |tok_id| {
                 let piece = stream_dec.push(tok_id);
                 if !piece.is_empty() {

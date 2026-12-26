@@ -497,6 +497,20 @@ impl Tokenizer {
         }
     }
 
+    pub fn is_special(&self, id: u32) -> bool {
+        self.special_ids.get(&id).copied().unwrap_or(false)
+    }
+
+    pub fn raw_token_str(&self, id: u32) -> Option<&str> {
+        self.id_to_token.get(id as usize).map(String::as_str)
+    }
+
+    pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.append_token_bytes(id, true, &mut out);
+        out
+    }
+
     pub fn decode_token(&self, id: u32, skip_special: bool) -> String {
         let mut raw_bytes = Vec::new();
         self.append_token_bytes(id, skip_special, &mut raw_bytes);

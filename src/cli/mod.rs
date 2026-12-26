@@ -11,10 +11,12 @@ use std::time::Instant;
 use crate::backend::{Backend, DevicePreference};
 use crate::error::{Error, Result};
 use crate::formats::gguf::GgufFile;
+use crate::formats::json::JsonValue;
 use crate::media::{
     extract_audio_features, load_wav_16khz, preprocess_image, ProcessedAudio, ProcessedImage,
     RgbImage,
 };
+use crate::model::constrained::{CompiledSchema, ConstrainedDecoder, ResponseFormat, VocabIndex};
 use crate::model::{expand_multimodal_tokens, Gemma4Model, SamplingParams};
 use crate::server;
 use crate::tokenizer::{format_chat_prompt, Tokenizer};
@@ -69,9 +71,13 @@ COMMON OPTIONS:
   --seed <N>             RNG seed [default: 42]
 
 MULTIMODAL OPTIONS (generate / embed / chat):
-  --image <PATH>         Attach image (PNG, BMP, PPM); repeatable (generate/embed)
+  --image <PATH>         Attach image (JPEG, PNG, BMP, PPM); repeatable (generate/embed)
   --audio <PATH>         Attach WAV audio; repeatable (generate/embed)
   --image-tokens <N>     Max soft tokens per image (70..1120) [default: 280]
+
+STRUCTURED OUTPUT OPTIONS (generate):
+  --json                 Constrain output to a valid JSON object
+  --json-schema <SPEC>   Constrain output to a JSON Schema (inline JSON or path to .json file)
 
 EMBEDDING OPTIONS (embed):
   --dim <N>              Matryoshka output dimension (e.g. 768, 512, 256, 128)
@@ -162,6 +168,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let mut audio_paths: Vec<PathBuf> = Vec::new();
     let mut image_tokens: Option<usize> = None;
     let mut raw_prompt = false;
+    let mut response_format: Option<ResponseFormat> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -255,6 +262,24 @@ fn cmd_generate(args: &[String]) -> Result<()> {
             "--raw" => {
                 raw_prompt = true;
             }
+            "--json" => {
+                response_format = Some(ResponseFormat::JsonObject);
+            }
+            "--json-schema" => {
+                i += 1;
+                let spec = req_arg(args, i, "--json-schema")?;
+                let schema_text = if spec.trim_start().starts_with('{') {
+                    spec.to_string()
+                } else {
+                    std::fs::read_to_string(spec).map_err(|e| {
+                        Error::InvalidArg(format!("failed to read --json-schema '{spec}': {e}"))
+                    })?
+                };
+                let schema_val = JsonValue::parse(&schema_text).map_err(|e| {
+                    Error::InvalidArg(format!("invalid JSON in --json-schema: {e}"))
+                })?;
+                response_format = Some(ResponseFormat::JsonSchema(schema_val));
+            }
             other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
         }
         i += 1;
@@ -343,19 +368,32 @@ fn cmd_generate(args: &[String]) -> Result<()> {
         }
     }
 
+    let compiled_schema = match &response_format {
+        Some(rf) => Some(CompiledSchema::from_response_format(rf)?),
+        None => None,
+    };
+    let vocab_index = compiled_schema
+        .as_ref()
+        .map(|_| VocabIndex::from_tokenizer(&tok, &model.config.eos_token_ids));
+    let mut constrained = match (vocab_index.as_ref(), compiled_schema) {
+        (Some(vi), Some(sc)) => Some(ConstrainedDecoder::new(vi, sc, false)),
+        _ => None,
+    };
+
     let t0 = Instant::now();
     let mut first_tok_at: Option<Instant> = None;
     let stdout = io::stdout();
     let mut handle = stdout.lock();
     let mut stream_dec = tok.stream_decoder(true);
-    let gen = if kv_cache_path.is_some() {
-        model.generate_with_cache(
+    let gen = if kv_cache_path.is_some() || constrained.is_some() {
+        model.generate_with_cache_constrained(
             &input_ids,
             &images,
             &audios,
             &params,
             &mut cache,
             &mut cached_tokens,
+            constrained.as_mut(),
             |tok_id| {
                 if first_tok_at.is_none() {
                     first_tok_at = Some(Instant::now());
