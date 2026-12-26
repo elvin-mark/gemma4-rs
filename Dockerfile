@@ -82,6 +82,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libvulkan1 \
         mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/* \
-    && usermod -aG video gemma
+    && usermod -aG video,render gemma
 
 USER gemma

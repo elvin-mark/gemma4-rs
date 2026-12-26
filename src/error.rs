@@ -7,6 +7,7 @@ pub enum Error {
     Io(io::Error),
     Json(String),
     Safetensors(String),
+    Gguf(String),
     Config(String),
     Tokenizer(String),
     Media(String),
@@ -24,6 +25,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Json(msg) => write!(f, "JSON error: {msg}"),
             Error::Safetensors(msg) => write!(f, "Safetensors error: {msg}"),
+            Error::Gguf(msg) => write!(f, "GGUF error: {msg}"),
             Error::Config(msg) => write!(f, "Config error: {msg}"),
             Error::Tokenizer(msg) => write!(f, "Tokenizer error: {msg}"),
             Error::Media(msg) => write!(f, "Media error: {msg}"),
@@ -35,7 +37,14 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {

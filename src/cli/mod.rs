@@ -54,7 +54,7 @@ COMMON OPTIONS:
   --mmproj <PATH>        Optional multimodal projector GGUF (for GGUF vision/audio)
   --mtp <PATH>           Optional Gemma 4 MTP drafter GGUF (gemma4-assistant) for speculative decode
   --mtp-steps <N>        Draft tokens per speculative step [default: 4]
-  --device <MODE>        auto | cpu | gpu | cuda | vulkan [default: auto]
+  --device <MODE>        auto | cpu | gpu | cuda | metal | vulkan [default: auto]
   --ctx-size, -c <N>     Maximum context length [default: model max_position_embeddings]
   --kv-cache <PATH>      Load/save prefix KV cache snapshot on disk (generate/chat/serve)
   --prefix-cache-slots N Host-RAM prefix LRU slots for serve [default: 4]
@@ -697,6 +697,8 @@ fn cmd_chat(args: &[String]) -> Result<()> {
             all_images.clear();
             all_audios.clear();
             pending_media_tags.clear();
+            cache.clear();
+            cached_tokens.clear();
             println!("Conversation reset.");
             continue;
         }
@@ -950,7 +952,9 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             }
             "--max-patches" => {
                 i += 1;
-                max_patches = req_arg(args, i, "--max-patches")?.parse().unwrap_or(0);
+                max_patches = req_arg(args, i, "--max-patches")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --max-patches".into()))?;
             }
             "--audio-bin" => {
                 i += 1;
@@ -962,15 +966,21 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             }
             "--audio-frames" => {
                 i += 1;
-                audio_frames = req_arg(args, i, "--audio-frames")?.parse().unwrap_or(0);
+                audio_frames = req_arg(args, i, "--audio-frames")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --audio-frames".into()))?;
             }
             "--audio-bins" => {
                 i += 1;
-                audio_bins = req_arg(args, i, "--audio-bins")?.parse().unwrap_or(0);
+                audio_bins = req_arg(args, i, "--audio-bins")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --audio-bins".into()))?;
             }
             "--decode-steps" => {
                 i += 1;
-                decode_steps = req_arg(args, i, "--decode-steps")?.parse().unwrap_or(0);
+                decode_steps = req_arg(args, i, "--decode-steps")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --decode-steps".into()))?;
             }
             "--mtp" => {
                 i += 1;
@@ -982,7 +992,9 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             }
             "--mtp-gen-tokens" => {
                 i += 1;
-                mtp_gen_tokens = req_arg(args, i, "--mtp-gen-tokens")?.parse().unwrap_or(0);
+                mtp_gen_tokens = req_arg(args, i, "--mtp-gen-tokens")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --mtp-gen-tokens".into()))?;
             }
             other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
         }
@@ -1026,6 +1038,11 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             .iter()
             .map(|&c| i32::from_le_bytes(c))
             .collect();
+        if max_patches == 0 {
+            return Err(Error::InvalidArg(
+                "--max-patches must be > 0 when --image-bin is provided".into(),
+            ));
+        }
         let patch_dim = pixel_values.len() / max_patches;
         images.push(ProcessedImage {
             pixel_values,

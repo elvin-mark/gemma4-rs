@@ -1,10 +1,9 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::formats::json::JsonValue;
+use crate::formats::mmap::MmapFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
@@ -44,86 +43,6 @@ pub struct TensorInfo {
     pub dtype: DType,
     pub shape: Vec<usize>,
     pub data_offsets: (usize, usize),
-}
-
-/// Zero-copy memory-mapped read-only file.
-struct MmapFile {
-    ptr: *const u8,
-    len: usize,
-    _file: File,
-}
-
-// SAFETY: The mapped region is read-only and backed by an open File owned by this struct.
-unsafe impl Send for MmapFile {}
-unsafe impl Sync for MmapFile {}
-
-impl MmapFile {
-    fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
-        if len == 0 {
-            return Err(Error::Safetensors(format!(
-                "empty safetensors file: {}",
-                path.display()
-            )));
-        }
-
-        const PROT_READ: i32 = 1;
-        const MAP_PRIVATE: i32 = 2;
-
-        extern "C" {
-            fn mmap(
-                addr: *mut u8,
-                length: usize,
-                prot: i32,
-                flags: i32,
-                fd: i32,
-                offset: i64,
-            ) -> *mut u8;
-            fn munmap(addr: *mut u8, length: usize) -> i32;
-        }
-
-        // SAFETY: fd is a valid open file descriptor and len > 0.
-        let ptr = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                len,
-                PROT_READ,
-                MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr as isize == -1 {
-            return Err(Error::Safetensors(format!(
-                "mmap failed for {}",
-                path.display()
-            )));
-        }
-        let _ = munmap; // referenced in Drop
-        Ok(Self {
-            ptr: ptr as *const u8,
-            len,
-            _file: file,
-        })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: ptr is valid for self.len bytes for the lifetime of self.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-impl Drop for MmapFile {
-    fn drop(&mut self) {
-        extern "C" {
-            fn munmap(addr: *mut u8, length: usize) -> i32;
-        }
-        // SAFETY: ptr and len came directly from a successful mmap call.
-        unsafe {
-            munmap(self.ptr as *mut u8, self.len);
-        }
-    }
 }
 
 struct Shard {
@@ -383,5 +302,58 @@ pub fn f16_to_f32(h: u16) -> f32 {
     } else {
         let bits = sign | ((exp + 112) << 23) | (mant << 13);
         f32::from_bits(bits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_to_f32_handles_special_and_subnormal_values() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0xC000), -2.0);
+        assert!(f16_to_f32(0x7C00).is_infinite() && f16_to_f32(0x7C00) > 0.0);
+        assert!(f16_to_f32(0xFC00).is_infinite() && f16_to_f32(0xFC00) < 0.0);
+        assert!(f16_to_f32(0x7E00).is_nan());
+        // Smallest positive subnormal: 2^-24
+        assert!((f16_to_f32(0x0001) - 2.0f32.powi(-24)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_malformed_safetensors_and_path_traversal() {
+        let dir = std::env::temp_dir().join(format!("gemma4_st_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Header length overflow (u64::MAX)
+        let bad_hdr = dir.join("bad_hdr.safetensors");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        bytes.extend_from_slice(b"{}");
+        std::fs::write(&bad_hdr, &bytes).unwrap();
+        assert!(SafeTensors::load_files(&[bad_hdr]).is_err());
+
+        // 2. Shape * dtype mismatch with data_offsets
+        let bad_shape = dir.join("bad_shape.safetensors");
+        let hdr = br#"{"w":{"dtype":"F32","shape":[4,4],"data_offsets":[0,4]}}"#;
+        let mut sbytes = Vec::new();
+        sbytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        sbytes.extend_from_slice(hdr);
+        sbytes.extend_from_slice(&[0u8; 4]);
+        std::fs::write(&bad_shape, &sbytes).unwrap();
+        assert!(SafeTensors::load_files(&[bad_shape]).is_err());
+
+        // 3. Path traversal in model.safetensors.index.json
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"w":"../outside.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(SafeTensors::load_dir(&dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

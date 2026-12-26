@@ -803,4 +803,29 @@ mod tests {
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
         assert!(RgbImage::decode_bytes(&bmp).is_err());
     }
+
+    #[test]
+    fn decodes_valid_ppm_and_bmp() {
+        // P6 2x1 RGB
+        let p6 = b"P6\n2 1\n255\n\x10\x20\x30\x40\x50\x60";
+        let img = RgbImage::decode_bytes(p6).unwrap();
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.data, vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+
+        // P3 1x1 RGB
+        let p3 = b"P3\n# comment\n1 1 255 12 34 56\n";
+        let img3 = RgbImage::decode_bytes(p3).unwrap();
+        assert_eq!(img3.data, vec![12, 34, 56]);
+
+        // 24-bit 1x1 BMP (BGR order padded to 4-byte stride)
+        let mut bmp = vec![0u8; 58];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[54..57].copy_from_slice(&[99, 55, 11]); // B=99, G=55, R=11
+        let ibmp = RgbImage::decode_bytes(&bmp).unwrap();
+        assert_eq!(ibmp.data, vec![11, 55, 99]);
+    }
 }

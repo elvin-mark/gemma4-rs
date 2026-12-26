@@ -687,107 +687,14 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         match content_val {
             Some(JsonValue::String(s)) => text_parts.push_str(s),
             Some(JsonValue::Array(parts)) => {
-                for part in parts {
-                    let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    match ptype {
-                        "text" => {
-                            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                                text_parts.push_str(t);
-                            }
-                        }
-                        "image_url" => {
-                            let url = part
-                                .get("image_url")
-                                .and_then(|u| u.get("url").or(Some(u)))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let rgb = match load_image_from_url(url) {
-                                Ok(img) => img,
-                                Err(e) => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json(&format!("failed to load image_url: {e}")),
-                                    )
-                                }
-                            };
-                            let vc = match &cfg.vision_config {
-                                Some(vc) => vc,
-                                None => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json("loaded model does not support image input"),
-                                    )
-                                }
-                            };
-                            let processed = match preprocess_image(
-                                &rgb,
-                                vc.patch_size,
-                                vc.pooling_kernel_size,
-                                vc.default_output_length,
-                            ) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json(&format!("image preprocessing failed: {e}")),
-                                    )
-                                }
-                            };
-                            images.push(processed);
-                            text_parts.push_str("<|image|>");
-                        }
-                        "input_audio" => {
-                            let b64 = part
-                                .get("input_audio")
-                                .and_then(|a| a.get("data"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let ac = match &cfg.audio_config {
-                                Some(ac) => ac,
-                                None => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json("loaded model does not support audio input"),
-                                    )
-                                }
-                            };
-                            let wav_bytes = match base64::decode(b64) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json(&format!("invalid base64 audio: {e}")),
-                                    )
-                                }
-                            };
-                            let samples = match decode_wav_16khz(&wav_bytes) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json(&format!("invalid WAV audio: {e}")),
-                                    )
-                                }
-                            };
-                            let feat =
-                                extract_audio_features(&samples, ac.subsampling_conv_channels[0]);
-                            audios.push(feat);
-                            text_parts.push_str("<|audio|>");
-                        }
-                        _ => {}
-                    }
+                if let Err(msg) = parse_multimodal_parts(
+                    parts,
+                    cfg,
+                    &mut text_parts,
+                    &mut images,
+                    &mut audios,
+                ) {
+                    return write_json_response(stream, 400, "Bad Request", &error_json(&msg));
                 }
             }
             _ => {}
@@ -1380,108 +1287,10 @@ fn handle_embeddings(stream: &mut TcpStream, body: &[u8], state: &ServerState) -
         match item {
             JsonValue::String(s) => text.push_str(s),
             JsonValue::Array(parts) => {
-                for part in parts {
-                    let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    match ptype {
-                        "text" => {
-                            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                                text.push_str(t);
-                            }
-                        }
-                        "image_url" => {
-                            let url = part
-                                .get("image_url")
-                                .and_then(|u| u.get("url").or(Some(u)))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let rgb = match load_image_from_url(url) {
-                                Ok(img) => img,
-                                Err(e) => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json(&format!("failed to load image_url: {e}")),
-                                    )
-                                }
-                            };
-                            let vc = match &cfg.vision_config {
-                                Some(vc) => vc,
-                                None => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json("loaded model does not support image input"),
-                                    )
-                                }
-                            };
-                            let processed = match preprocess_image(
-                                &rgb,
-                                vc.patch_size,
-                                vc.pooling_kernel_size,
-                                vc.default_output_length,
-                            ) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json(&format!("image preprocessing failed: {e}")),
-                                    )
-                                }
-                            };
-                            images.push(processed);
-                            text.push_str("<|image|>");
-                        }
-                        "input_audio" => {
-                            let b64 = part
-                                .get("input_audio")
-                                .and_then(|a| a.get("data"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let ac = match &cfg.audio_config {
-                                Some(ac) => ac,
-                                None => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json("loaded model does not support audio input"),
-                                    )
-                                }
-                            };
-                            let wav_bytes = match base64::decode(b64) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json(&format!("invalid base64 audio: {e}")),
-                                    )
-                                }
-                            };
-                            let samples = match decode_wav_16khz(&wav_bytes) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    return write_json_response(
-                                        stream,
-                                        400,
-                                        "Bad Request",
-                                        &error_json(&format!("invalid WAV audio: {e}")),
-                                    )
-                                }
-                            };
-                            audios.push(extract_audio_features(
-                                &samples,
-                                ac.subsampling_conv_channels[0],
-                            ));
-                            text.push_str("<|audio|>");
-                        }
-                        _ => {}
-                    }
+                if let Err(msg) =
+                    parse_multimodal_parts(parts, cfg, &mut text, &mut images, &mut audios)
+                {
+                    return write_json_response(stream, 400, "Bad Request", &error_json(&msg));
                 }
             }
             _ => {
@@ -1548,6 +1357,71 @@ fn handle_embeddings(stream: &mut TcpStream, body: &[u8], state: &ServerState) -
     resp.insert("usage".into(), JsonValue::Object(usage));
 
     write_json_response(stream, 200, "OK", &JsonValue::Object(resp).to_json_string())
+}
+
+/// Parse an OpenAI multimodal content array (`text`, `image_url`, `input_audio`) shared by
+/// `/v1/chat/completions` and `/v1/embeddings`.
+fn parse_multimodal_parts(
+    parts: &[JsonValue],
+    cfg: &Gemma4Config,
+    text_out: &mut String,
+    images: &mut Vec<ProcessedImage>,
+    audios: &mut Vec<ProcessedAudio>,
+) -> std::result::Result<(), String> {
+    for part in parts {
+        let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ptype {
+            "text" => {
+                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    text_out.push_str(t);
+                }
+            }
+            "image_url" => {
+                let url = part
+                    .get("image_url")
+                    .and_then(|u| u.get("url").or(Some(u)))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let rgb =
+                    load_image_from_url(url).map_err(|e| format!("failed to load image_url: {e}"))?;
+                let vc = cfg
+                    .vision_config
+                    .as_ref()
+                    .ok_or_else(|| "loaded model does not support image input".to_string())?;
+                let processed = preprocess_image(
+                    &rgb,
+                    vc.patch_size,
+                    vc.pooling_kernel_size,
+                    vc.default_output_length,
+                )
+                .map_err(|e| format!("image preprocessing failed: {e}"))?;
+                images.push(processed);
+                text_out.push_str("<|image|>");
+            }
+            "input_audio" => {
+                let b64 = part
+                    .get("input_audio")
+                    .and_then(|a| a.get("data"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let ac = cfg
+                    .audio_config
+                    .as_ref()
+                    .ok_or_else(|| "loaded model does not support audio input".to_string())?;
+                let wav_bytes =
+                    base64::decode(b64).map_err(|e| format!("invalid base64 audio: {e}"))?;
+                let samples =
+                    decode_wav_16khz(&wav_bytes).map_err(|e| format!("invalid WAV audio: {e}"))?;
+                audios.push(extract_audio_features(
+                    &samples,
+                    ac.subsampling_conv_channels[0],
+                ));
+                text_out.push_str("<|audio|>");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn load_image_from_url(url: &str) -> Result<RgbImage> {

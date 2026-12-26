@@ -386,4 +386,31 @@ mod tests {
         wav.extend_from_slice(&[0u8; 4]);
         assert!(decode_wav_16khz(&wav).is_err());
     }
+
+    #[test]
+    fn decodes_wav_with_data_before_fmt_and_resamples() {
+        // Place `data` chunk before `fmt ` chunk at 32 kHz (2x downsample -> 16 kHz)
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&44u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        for s in [16384i16, 16384, -16384, -16384] {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&32_000u32.to_le_bytes()); // 32 kHz
+        wav.extend_from_slice(&64_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+
+        let samples = decode_wav_16khz(&wav).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert!((samples[0] - 0.5).abs() < 1e-3);
+        assert!((samples[1] - (-0.5)).abs() < 1e-3);
+    }
 }
