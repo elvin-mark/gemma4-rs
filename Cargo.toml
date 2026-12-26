@@ -1,6 +1,6 @@
 [package]
 name = "gemma4-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Zero-dependency pure-Rust multimodal inference engine for Google Gemma 4 (E2B, E4B, 26B-A4B) and EmbeddingGemma 2 with AVX2/NEON CPU, CUDA, Apple Metal, and Vulkan acceleration"
 
