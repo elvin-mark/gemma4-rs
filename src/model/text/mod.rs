@@ -1268,7 +1268,6 @@ impl Gemma4TextModel {
             } else {
                 attn.is_sliding
                     && cfg.use_bidirectional_attention.as_deref() == Some("vision")
-                    && past_len == 0
                     && ptrs.vis_bids_ptr.is_some()
             };
 
@@ -1891,7 +1890,6 @@ impl Gemma4TextModel {
         } else {
             attn.is_sliding
                 && self.config.use_bidirectional_attention.as_deref() == Some("vision")
-                && past_len == 0
                 && vision_block_ids.is_some()
         };
         let bidir_ids = if self.config.is_bidirectional_encoder {

@@ -956,7 +956,10 @@ impl Gemma4Model {
                     images,
                     audios,
                 );
-                if cache.try_truncate(common) {
+                let suffix_len = prompt_ids.len().saturating_sub(common);
+                let suffix_has_media = skip_imgs < images.len() || skip_auds < audios.len();
+                let batch_fits_ring = !suffix_has_media || cache.can_append_batch(common, suffix_len);
+                if batch_fits_ring && cache.try_truncate(common) {
                     cached_tokens.truncate(common);
                     (
                         &prompt_ids[common..],
@@ -965,6 +968,7 @@ impl Gemma4Model {
                         &audios[skip_auds..],
                     )
                 } else {
+                    cache.clear();
                     cached_tokens.clear();
                     (prompt_ids, cache_keys.as_slice(), images, audios)
                 }

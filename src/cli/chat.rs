@@ -504,7 +504,14 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                     removed += 1;
                 }
                 if history.last().is_some_and(|m| m.role == "user") {
-                    history.pop();
+                    if let Some(u) = history.pop() {
+                        let drop_imgs = u.content.matches("<|image|>").count();
+                        let drop_auds = u.content.matches("<|audio|>").count();
+                        let keep_imgs = all_images.len().saturating_sub(drop_imgs + pending_imgs);
+                        all_images.drain(keep_imgs..keep_imgs + drop_imgs.min(all_images.len() - keep_imgs));
+                        let keep_auds = all_audios.len().saturating_sub(drop_auds + pending_auds);
+                        all_audios.drain(keep_auds..keep_auds + drop_auds.min(all_audios.len() - keep_auds));
+                    }
                     removed += 1;
                 }
                 if removed > 0 {
@@ -683,6 +690,8 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                 continue;
             }
 
+            let turn_imgs = pending_imgs;
+            let turn_auds = pending_auds;
             let content = if pending_media_tags.is_empty() {
                 trimmed.to_string()
             } else {
@@ -692,32 +701,38 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                 pending_auds = 0;
                 s
             };
-            Some(content)
+            Some((content, turn_imgs, turn_auds))
         };
 
-        let new_user_content = user_content.clone();
-        if let Some(content) = user_content {
-            history.push(make_msg("user", content, None));
-        }
+        let (new_user_content, turn_new_imgs, turn_new_auds) = match user_content {
+            Some((content, ti, ta)) => {
+                history.push(make_msg("user", content.clone(), None));
+                (Some(content), ti, ta)
+            }
+            None => (None, 0, 0),
+        };
 
-        let input_ids = if all_images.is_empty()
-            && all_audios.is_empty()
-            && !session_tokens.is_empty()
-            && new_user_content.is_some()
-        {
+        let input_ids = if !session_tokens.is_empty() && new_user_content.is_some() {
             let content = new_user_content.as_deref().unwrap_or("");
             let delta = format!("<|turn>user\n{content}<turn|>\n<|turn>model\n");
-            session_tokens.extend(tok.encode(&delta, false));
+            let delta_raw = tok.encode(&delta, false);
+            let img_start = all_images.len().saturating_sub(turn_new_imgs);
+            let aud_start = all_audios.len().saturating_sub(turn_new_auds);
+            let delta_expanded = expand_multimodal_tokens(
+                &delta_raw,
+                &model.config,
+                &all_images[img_start..],
+                &all_audios[aud_start..],
+            );
+            session_tokens.extend_from_slice(&delta_expanded);
             session_tokens.clone()
         } else {
             let prompt = format_gemma4_chat_prompt(&history, &[], None, think_enabled);
             let raw_ids = tok.encode(&prompt, true);
-            if all_images.is_empty() && all_audios.is_empty() {
-                session_tokens = raw_ids.clone();
-            } else {
-                session_tokens.clear();
-            }
-            expand_multimodal_tokens(&raw_ids, &model.config, &all_images, &all_audios)
+            let expanded =
+                expand_multimodal_tokens(&raw_ids, &model.config, &all_images, &all_audios);
+            session_tokens = expanded.clone();
+            expanded
         };
 
         let reused_toks = if cache.seq_len == cached_tokens.len() {
@@ -727,7 +742,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                 &all_images,
                 &all_audios,
             );
-            let (common, _, _) = crate::model::multimodal_common_prefix(
+            let (common, skip_imgs, skip_auds) = crate::model::multimodal_common_prefix(
                 &input_ids,
                 &cache_keys,
                 &cached_tokens,
@@ -735,7 +750,10 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                 &all_images,
                 &all_audios,
             );
-            if cache.can_truncate(common) {
+            let suffix_has_media = skip_imgs < all_images.len() || skip_auds < all_audios.len();
+            let batch_fits = !suffix_has_media
+                || cache.can_append_batch(common, input_ids.len().saturating_sub(common));
+            if batch_fits && cache.can_truncate(common) {
                 common
             } else {
                 0
@@ -907,7 +925,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
         }
 
         if !reply.is_empty() || !reasoning.is_empty() {
-            if all_images.is_empty() && all_audios.is_empty() && !session_tokens.is_empty() {
+            if !session_tokens.is_empty() {
                 session_tokens.extend_from_slice(&gen);
                 session_tokens.extend(tok.encode("<turn|>\n", false));
             }

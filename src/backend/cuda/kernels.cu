@@ -1890,7 +1890,7 @@ __global__ void gqa_attn_f32(
         int qb = vis_bids[qi];
         for (unsigned int ki = w; ki < total_kv; ki += 4u) {
             bool causal = (ki <= q_pos);
-            bool same_block = (qb >= 0 && qb == vis_bids[ki]);
+            bool same_block = (qb >= 0 && ki >= past_len && qb == vis_bids[ki - past_len]);
             unsigned int dist = (q_pos >= ki) ? (q_pos - ki) : (ki - q_pos);
             bool in_win = (sliding_window == 0u) || (dist < sliding_window);
             if (!((causal || same_block) && in_win)) continue;

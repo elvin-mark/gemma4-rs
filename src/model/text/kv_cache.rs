@@ -164,6 +164,17 @@ impl KvCache {
             .all(|c| c.can_truncate(new_seq_len))
     }
 
+    /// Returns `true` if appending a single unchunked batch of `add_tokens` on top of `past_len`
+    /// will not wrap a sliding-window ring buffer over entries still needed by that batch.
+    pub fn can_append_batch(&self, past_len: usize, add_tokens: usize) -> bool {
+        if past_len == 0 {
+            return true;
+        }
+        self.layers.iter().flatten().all(|c| {
+            c.ring_cap == 0 || add_tokens <= c.ring_cap.saturating_sub(c.sliding_window)
+        })
+    }
+
     /// Truncate to `new_seq_len` if lossless; returns `false` (leaving cache cleared) if a
     /// sliding-window ring buffer already overwrote entries needed at `new_seq_len`.
     pub fn try_truncate(&mut self, new_seq_len: usize) -> bool {

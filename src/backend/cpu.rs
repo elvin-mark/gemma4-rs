@@ -2839,7 +2839,8 @@ pub fn causal_gqa_attention(
                 let bids = vision_block_ids.unwrap();
                 for ki in 0..total_kv {
                     let causal = ki <= q_pos;
-                    let same_block = bids[qi] >= 0 && bids[qi] == bids[ki];
+                    let same_block =
+                        bids[qi] >= 0 && ki >= past_len && bids[qi] == bids[ki - past_len];
                     let in_win = match sliding_window {
                         Some(w) => q_pos.abs_diff(ki) < w,
                         None => true,

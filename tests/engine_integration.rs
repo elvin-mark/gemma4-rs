@@ -1867,6 +1867,49 @@ fn multimodal_prefix_kv_reuse_matches_cold_generation() {
         .generate(&turn2, std::slice::from_ref(&img_b), &[], &params, |_| {})
         .unwrap();
     assert_eq!(gen_t2_b, cold_t2_b);
+
+    // Turn 4: keep img_b from Turn 3 AND append a second image img_a in the suffix ->
+    // must reuse all of Turn 3 (skipping img_b) and only encode/prefill img_a!
+    let suffix_raw = vec![30u32, 31, 32];
+    let suffix_exp = gemma4_rs::model::expand_multimodal_tokens(
+        &suffix_raw,
+        &engine.model.config,
+        std::slice::from_ref(&img_a),
+        &[],
+    );
+    let mut turn4 = turn2.clone();
+    turn4.extend_from_slice(&gen_t2_b);
+    turn4.extend_from_slice(&suffix_exp);
+    let two_imgs = vec![img_b.clone(), img_a.clone()];
+    let keys_t4 = gemma4_rs::model::multimodal_cache_keys(
+        &turn4,
+        &engine.model.config,
+        &two_imgs,
+        &[],
+    );
+    let st4 = engine.prepare_prefix_with_keys(&turn4, &keys_t4);
+    assert!(
+        st4.reused_tokens >= turn2.len(),
+        "expected Turn 4 to reuse Turn 3 multimodal prefix ({} tokens), got {st4:?}",
+        turn2.len()
+    );
+    let gen_t4 = engine
+        .model
+        .generate_with_cache(
+            &turn4,
+            &two_imgs,
+            &[],
+            &params,
+            &mut engine.kv_cache,
+            &mut engine.cached_tokens,
+            |_| true,
+        )
+        .unwrap();
+    let cold_t4 = engine
+        .model
+        .generate(&turn4, &two_imgs, &[], &params, |_| {})
+        .unwrap();
+    assert_eq!(gen_t4, cold_t4);
 }
 
 #[test]
