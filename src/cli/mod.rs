@@ -1,5 +1,9 @@
 //! Command-line interface: `generate`, interactive `chat` REPL, `serve`, and `verify`.
 
+pub mod chat;
+pub mod render;
+pub mod term;
+
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -25,7 +29,7 @@ pub fn run() -> Result<()> {
     match args[1].as_str() {
         "generate" => cmd_generate(&args[2..]),
         "embed" => cmd_embed(&args[2..]),
-        "chat" => cmd_chat(&args[2..]),
+        "chat" => chat::cmd_chat(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
         "-h" | "--help" | "help" => {
@@ -73,15 +77,28 @@ EMBEDDING OPTIONS (embed):
   --dim <N>              Matryoshka output dimension (e.g. 768, 512, 256, 128)
   --no-normalize         Skip L2 normalization of the pooled embedding vector
 
+CHAT OPTIONS:
+  --system <TEXT>        Initial system prompt
+  --think                Enable Gemma 4 reasoning/thought channel
+  --no-color             Disable ANSI colors in chat output
+
 CHAT REPL COMMANDS:
+  /help                  List all commands and shortcuts
   /image <PATH>          Attach an image to the next turn
   /audio <PATH>          Attach a WAV audio file to the next turn
-  /reset                 Clear conversation history
-  /quit                  Exit REPL"
+  /unattach              Discard pending media attachments
+  /undo | /retry         Pop last turn or regenerate last reply
+  /system [TEXT]         Show or update the system prompt
+  /set <KEY> <VAL>       Update sampling params or think mode live
+  /think [on|off]        Toggle reasoning/thought display
+  /status                Show context usage, media, and params
+  /save <PATH>           Export transcript (.md or .json)
+  /reset | /clear        Clear conversation history and KV cache
+  /quit | /exit          Exit REPL"
     );
 }
 
-fn parse_device(s: &str) -> Result<DevicePreference> {
+pub(crate) fn parse_device(s: &str) -> Result<DevicePreference> {
     match s.to_ascii_lowercase().as_str() {
         "cpu" => Ok(DevicePreference::Cpu),
         "gpu" => Ok(DevicePreference::Gpu),
@@ -93,7 +110,7 @@ fn parse_device(s: &str) -> Result<DevicePreference> {
     }
 }
 
-fn load_model_and_tokenizer(
+pub(crate) fn load_model_and_tokenizer(
     model_path: &Path,
     mmproj_path: Option<&Path>,
     mtp_path: Option<&Path>,
@@ -551,259 +568,6 @@ fn cmd_embed(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn cmd_chat(args: &[String]) -> Result<()> {
-    let mut model_dir: Option<PathBuf> = None;
-    let mut mmproj_path: Option<PathBuf> = None;
-    let mut mtp_path: Option<PathBuf> = None;
-    let mut device = DevicePreference::Auto;
-    let mut ctx_size: Option<usize> = None;
-    let mut kv_cache_path: Option<PathBuf> = None;
-    let mut params = SamplingParams::default();
-    let mut system_prompt: Option<String> = None;
-    let mut image_tokens: Option<usize> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--model" => {
-                i += 1;
-                model_dir = Some(PathBuf::from(req_arg(args, i, "--model")?));
-            }
-            "--mmproj" => {
-                i += 1;
-                mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
-            }
-            "--mtp" => {
-                i += 1;
-                mtp_path = Some(PathBuf::from(req_arg(args, i, "--mtp")?));
-            }
-            "--mtp-steps" => {
-                i += 1;
-                params.mtp_steps = req_arg(args, i, "--mtp-steps")?
-                    .parse()
-                    .map_err(|_| Error::InvalidArg("invalid --mtp-steps".into()))?;
-            }
-            "--device" => {
-                i += 1;
-                device = parse_device(req_arg(args, i, "--device")?)?;
-            }
-            "--ctx-size" | "-c" => {
-                i += 1;
-                ctx_size = Some(
-                    req_arg(args, i, "--ctx-size")?
-                        .parse()
-                        .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
-                );
-            }
-            "--kv-cache" => {
-                i += 1;
-                kv_cache_path = Some(PathBuf::from(req_arg(args, i, "--kv-cache")?));
-            }
-            "--max-tokens" => {
-                i += 1;
-                params.max_new_tokens = req_arg(args, i, "--max-tokens")?
-                    .parse()
-                    .map_err(|_| Error::InvalidArg("invalid --max-tokens".into()))?;
-            }
-            "--temperature" => {
-                i += 1;
-                params.temperature = req_arg(args, i, "--temperature")?
-                    .parse()
-                    .map_err(|_| Error::InvalidArg("invalid --temperature".into()))?;
-            }
-            "--system" => {
-                i += 1;
-                system_prompt = Some(req_arg(args, i, "--system")?.to_string());
-            }
-            "--image-tokens" => {
-                i += 1;
-                let n: usize = req_arg(args, i, "--image-tokens")?
-                    .parse()
-                    .map_err(|_| Error::InvalidArg("invalid --image-tokens".into()))?;
-                if n == 0 {
-                    return Err(Error::InvalidArg("--image-tokens must be > 0".into()));
-                }
-                image_tokens = Some(n);
-            }
-            other => return Err(Error::InvalidArg(format!("unknown option '{other}'"))),
-        }
-        i += 1;
-    }
-
-    let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
-    let (mut model, tok) = load_model_and_tokenizer(
-        &model_dir,
-        mmproj_path.as_deref(),
-        mtp_path.as_deref(),
-        device,
-    )?;
-    if let Some(c) = ctx_size {
-        model.set_ctx_size(c)?;
-    }
-
-    let mut history: Vec<(String, String)> = Vec::new();
-    if let Some(sys) = &system_prompt {
-        history.push(("system".into(), sys.clone()));
-    }
-    let mut cache = model.new_cache();
-    let mut cached_tokens = Vec::new();
-    if let Some(path) = &kv_cache_path {
-        if path.exists() {
-            match model.load_kv_cache(path, &mut cache) {
-                Ok(toks) => {
-                    eprintln!(
-                        "Loaded prefix KV cache from {} ({} tokens)",
-                        path.display(),
-                        toks.len()
-                    );
-                    cached_tokens = toks;
-                }
-                Err(e) => {
-                    eprintln!("Ignoring incompatible KV cache at {}: {e}", path.display());
-                    cache.clear();
-                }
-            }
-        }
-    }
-    let mut all_images: Vec<ProcessedImage> = Vec::new();
-    let mut all_audios: Vec<ProcessedAudio> = Vec::new();
-    let mut pending_media_tags = String::new();
-
-    println!(
-        "Gemma 4 Interactive Chat REPL. Commands: /image <path>, /audio <path>, /reset, /quit"
-    );
-    let stdin = io::stdin();
-    let mut line = String::new();
-
-    loop {
-        print!("\n>>> ");
-        io::stdout().flush()?;
-        line.clear();
-        if stdin.read_line(&mut line)? == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "/quit" || trimmed == "/exit" {
-            break;
-        }
-        if trimmed == "/reset" || trimmed == "/clear" {
-            history.clear();
-            if let Some(sys) = &system_prompt {
-                history.push(("system".into(), sys.clone()));
-            }
-            all_images.clear();
-            all_audios.clear();
-            pending_media_tags.clear();
-            cache.clear();
-            cached_tokens.clear();
-            println!("Conversation reset.");
-            continue;
-        }
-        if let Some(path) = trimmed.strip_prefix("/image ") {
-            let vc = match &model.config.vision_config {
-                Some(vc) => vc,
-                None => {
-                    println!("Model does not have a vision tower.");
-                    continue;
-                }
-            };
-            match RgbImage::load_file(Path::new(path.trim())).and_then(|rgb| {
-                preprocess_image(
-                    &rgb,
-                    vc.patch_size,
-                    vc.pooling_kernel_size,
-                    image_tokens.unwrap_or(vc.default_output_length),
-                )
-            }) {
-                Ok(img) => {
-                    println!("Attached image ({} soft tokens).", img.num_soft_tokens);
-                    all_images.push(img);
-                    pending_media_tags.push_str("<|image|>");
-                }
-                Err(e) => println!("Failed to load image: {e}"),
-            }
-            continue;
-        }
-        if let Some(path) = trimmed.strip_prefix("/audio ") {
-            let ac = match &model.config.audio_config {
-                Some(ac) => ac,
-                None => {
-                    println!("Model does not have an audio tower.");
-                    continue;
-                }
-            };
-            match load_wav_16khz(Path::new(path.trim())) {
-                Ok(wav) => {
-                    let aud = extract_audio_features(&wav, ac.subsampling_conv_channels[0]);
-                    println!("Attached audio ({} soft tokens).", aud.num_soft_tokens);
-                    all_audios.push(aud);
-                    pending_media_tags.push_str("<|audio|>");
-                }
-                Err(e) => println!("Failed to load audio: {e}"),
-            }
-            continue;
-        }
-
-        let user_content = if pending_media_tags.is_empty() {
-            trimmed.to_string()
-        } else {
-            let s = format!("{pending_media_tags}{trimmed}");
-            pending_media_tags.clear();
-            s
-        };
-        history.push(("user".into(), user_content));
-
-        let prompt = format_chat_prompt(&history);
-        let raw_ids = tok.encode(&prompt, true);
-        let input_ids = expand_multimodal_tokens(&raw_ids, &model.config, &all_images, &all_audios);
-
-        let mut reply = String::new();
-        let stdout = io::stdout();
-        let mut handle = stdout.lock();
-        let mut stream_dec = tok.stream_decoder(true);
-        let _ = model.generate_with_cache(
-            &input_ids,
-            &all_images,
-            &all_audios,
-            &params,
-            &mut cache,
-            &mut cached_tokens,
-            |tok_id| {
-                let s = stream_dec.push(tok_id);
-                if !s.is_empty() {
-                    reply.push_str(&s);
-                    let _ = write!(handle, "{s}");
-                    let _ = handle.flush();
-                }
-                true
-            },
-        )?;
-        let tail = stream_dec.finish();
-        if !tail.is_empty() {
-            reply.push_str(&tail);
-            let _ = write!(handle, "{tail}");
-            let _ = handle.flush();
-        }
-        writeln!(handle)?;
-        if let Some(path) = &kv_cache_path {
-            if cache.seq_len > 0 && cache.seq_len == cached_tokens.len() {
-                if let Err(e) = model.save_kv_cache(path, &cache, &cached_tokens) {
-                    eprintln!(
-                        "warning: failed to save KV cache to {}: {e}",
-                        path.display()
-                    );
-                }
-            }
-        }
-        history.push(("assistant".into(), reply));
-    }
-
-    Ok(())
-}
-
 fn cmd_serve(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
@@ -1151,7 +915,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn req_arg<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str> {
+pub(crate) fn req_arg<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str> {
     args.get(i)
         .map(|s| s.as_str())
         .ok_or_else(|| Error::InvalidArg(format!("missing value for {flag}")))
