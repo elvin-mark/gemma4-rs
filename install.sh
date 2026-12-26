@@ -16,6 +16,7 @@ set -eu
 REPO="${GEMMA4_REPO:-elvin-mark/gemma4-rs}"
 VERSION="${GEMMA4_VERSION:-latest}"
 REF="${GEMMA4_REF:-main}"
+REF_EXPLICIT="${GEMMA4_REF:+1}"
 INSTALL_DIR="${GEMMA4_INSTALL_DIR:-$HOME/.local/bin}"
 FROM_SOURCE="${GEMMA4_FROM_SOURCE:-0}"
 NO_RUSTUP="${GEMMA4_NO_RUSTUP:-0}"
@@ -80,6 +81,7 @@ parse_args() {
             --ref)
                 [ "$#" -ge 2 ] || die "$1 requires a git ref argument"
                 REF="$2"
+                REF_EXPLICIT=1
                 shift 2
                 ;;
             --repo)
@@ -284,6 +286,9 @@ main() {
         install_from_source
     else
         if ! try_install_prebuilt; then
+            if [ -z "$REF_EXPLICIT" ] && [ "$VERSION" != "latest" ]; then
+                REF="$VERSION"
+            fi
             info "No prebuilt release found for ${OS}/${ARCH}; building from source instead."
             install_from_source
         fi
@@ -294,7 +299,8 @@ main() {
     fi
 
     check_path
-    info "Done! Run '$BIN_NAME --help' to get started."
+    installed_ver="$("$INSTALL_DIR/$BIN_NAME" --version 2>/dev/null || printf '%s' "$BIN_NAME")"
+    info "Done! Installed ${installed_ver}. Run '$BIN_NAME --help' to get started."
 }
 
 main "$@"

@@ -34,6 +34,10 @@ pub fn run() -> Result<()> {
         "chat" => chat::cmd_chat(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
+        "-V" | "--version" | "version" => {
+            println!("gemma4 {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -88,6 +92,16 @@ CHAT OPTIONS:
   --think                Enable Gemma 4 reasoning/thought channel
   --no-color             Disable ANSI colors in chat output
 
+ENVIRONMENT VARIABLES:
+  GEMMA4_MODEL           Default value for --model
+  GEMMA4_MMPROJ          Default value for --mmproj
+  GEMMA4_MTP             Default value for --mtp
+  GEMMA4_DEVICE          Default value for --device
+
+GLOBAL FLAGS:
+  -V, --version          Print version information
+  -h, --help             Print help information
+
 CHAT REPL COMMANDS:
   /help                  List all commands and shortcuts
   /image <PATH>          Attach an image to the next turn
@@ -102,6 +116,19 @@ CHAT REPL COMMANDS:
   /reset | /clear        Clear conversation history and KV cache
   /quit | /exit          Exit REPL"
     );
+}
+
+pub(crate) fn env_path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn env_device(default: DevicePreference) -> Result<DevicePreference> {
+    match std::env::var("GEMMA4_DEVICE") {
+        Ok(val) if !val.trim().is_empty() => parse_device(val.trim()),
+        _ => Ok(default),
+    }
 }
 
 pub(crate) fn parse_device(s: &str) -> Result<DevicePreference> {
@@ -156,11 +183,11 @@ pub(crate) fn load_model_and_tokenizer(
 }
 
 fn cmd_generate(args: &[String]) -> Result<()> {
-    let mut model_dir: Option<PathBuf> = None;
-    let mut mmproj_path: Option<PathBuf> = None;
-    let mut mtp_path: Option<PathBuf> = None;
+    let mut model_dir: Option<PathBuf> = env_path("GEMMA4_MODEL");
+    let mut mmproj_path: Option<PathBuf> = env_path("GEMMA4_MMPROJ");
+    let mut mtp_path: Option<PathBuf> = env_path("GEMMA4_MTP");
     let mut prompt = String::new();
-    let mut device = DevicePreference::Auto;
+    let mut device = env_device(DevicePreference::Auto)?;
     let mut ctx_size: Option<usize> = None;
     let mut kv_cache_path: Option<PathBuf> = None;
     let mut params = SamplingParams::default();
@@ -468,10 +495,10 @@ fn cmd_generate(args: &[String]) -> Result<()> {
 }
 
 fn cmd_embed(args: &[String]) -> Result<()> {
-    let mut model_dir: Option<PathBuf> = None;
-    let mut mmproj_path: Option<PathBuf> = None;
+    let mut model_dir: Option<PathBuf> = env_path("GEMMA4_MODEL");
+    let mut mmproj_path: Option<PathBuf> = env_path("GEMMA4_MMPROJ");
     let mut prompt = String::new();
-    let mut device = DevicePreference::Auto;
+    let mut device = env_device(DevicePreference::Auto)?;
     let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut audio_paths: Vec<PathBuf> = Vec::new();
     let mut image_tokens: Option<usize> = None;
@@ -607,12 +634,12 @@ fn cmd_embed(args: &[String]) -> Result<()> {
 }
 
 fn cmd_serve(args: &[String]) -> Result<()> {
-    let mut model_dir: Option<PathBuf> = None;
-    let mut mmproj_path: Option<PathBuf> = None;
-    let mut mtp_path: Option<PathBuf> = None;
+    let mut model_dir: Option<PathBuf> = env_path("GEMMA4_MODEL");
+    let mut mmproj_path: Option<PathBuf> = env_path("GEMMA4_MMPROJ");
+    let mut mtp_path: Option<PathBuf> = env_path("GEMMA4_MTP");
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
-    let mut device = DevicePreference::Auto;
+    let mut device = env_device(DevicePreference::Auto)?;
     let mut ctx_size: Option<usize> = None;
     let mut kv_cache_path: Option<PathBuf> = None;
     let mut prefix_cache_slots: usize = 4;

@@ -40,10 +40,10 @@ struct ChatArgs {
 
 fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
     let mut cfg = ChatArgs {
-        model_dir: None,
-        mmproj_path: None,
-        mtp_path: None,
-        device: DevicePreference::Auto,
+        model_dir: crate::cli::env_path("GEMMA4_MODEL"),
+        mmproj_path: crate::cli::env_path("GEMMA4_MMPROJ"),
+        mtp_path: crate::cli::env_path("GEMMA4_MTP"),
+        device: crate::cli::env_device(DevicePreference::Auto)?,
         ctx_size: None,
         kv_cache_path: None,
         params: SamplingParams::default(),
