@@ -71,8 +71,11 @@ fn tokenizer_handles_special_tokens_and_chat_template() {
     assert_eq!(ids[0], 2); // <bos>
     assert_eq!(ids[1], 105); // <|turn>
     assert!(ids.contains(&106)); // <turn|>
-    assert!(ids.contains(&107)); // <|channel>
-    assert!(ids.contains(&108)); // <channel|>
+    assert!(!ids.contains(&107)); // non-thinking prompt omits <|channel>
+    assert!(!ids.contains(&108)); // non-thinking prompt omits <channel|>
+    let chan_ids = tok.encode("<|channel>hi<channel|>", false);
+    assert_eq!(chan_ids[0], 107); // <|channel>
+    assert_eq!(*chan_ids.last().unwrap(), 108); // <channel|>
     assert_eq!(tok.decode(&[3, 4], true), "hi");
 }
 

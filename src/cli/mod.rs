@@ -1,8 +1,10 @@
 //! Command-line interface: `generate`, interactive `chat` REPL, `serve`, and `verify`.
 
 pub mod chat;
+pub mod hub;
 pub mod render;
 pub mod term;
+pub mod update;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -34,6 +36,8 @@ pub fn run() -> Result<()> {
         "chat" => chat::cmd_chat(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
+        "pull" => hub::cmd_pull(&args[2..]),
+        "update" => update::cmd_update(&args[2..]),
         "-V" | "--version" | "version" => {
             println!("gemma4 {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -57,6 +61,8 @@ USAGE:
   gemma4 embed    --model <DIR> [--prompt <TEXT>] [--image <PATH>] [--audio <PATH>] [OPTIONS]
   gemma4 chat     --model <DIR> [OPTIONS]
   gemma4 serve    --model <DIR> [--host 127.0.0.1] [--port 8080] [OPTIONS]
+  gemma4 pull     <SPEC> [--quant Q4_K_M] [--no-mmproj] [--list]
+  gemma4 update   [--check] [--from-source] [--version TAG]
   gemma4 verify   --model <DIR> --input-ids <IDS> --out-logits <BIN> [OPTIONS]
 
 COMMON OPTIONS:
@@ -97,6 +103,8 @@ ENVIRONMENT VARIABLES:
   GEMMA4_MMPROJ          Default value for --mmproj
   GEMMA4_MTP             Default value for --mtp
   GEMMA4_DEVICE          Default value for --device
+  GEMMA4_CACHE_DIR       Override model cache directory [default: ~/.cache/gemma4/models]
+  HF_TOKEN               Optional HuggingFace token for gated repos
 
 GLOBAL FLAGS:
   -V, --version          Print version information
@@ -150,6 +158,8 @@ pub(crate) fn load_model_and_tokenizer(
     device: DevicePreference,
 ) -> Result<(Gemma4Model, Tokenizer)> {
     let t0 = Instant::now();
+    let resolved_path = hub::resolve_model_path(model_path)?;
+    let model_path = resolved_path.as_path();
     let backend = Backend::new(device)?;
     eprintln!("Backend: {}", backend.name());
     let is_gguf = model_path.is_file()
