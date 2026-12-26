@@ -169,7 +169,7 @@ pub fn extract_audio_features(waveform: &[f32], num_mel_bins: usize) -> Processe
         .map(|n| 0.5 - 0.5 * (2.0 * PI * n as f64 / frame_length as f64).cos())
         .collect();
 
-    // HTK Mel filter bank: [num_freq_bins, num_mel_bins]
+    // Sparse HTK Mel filter bank: one `(k_start, non_zero_weights)` per mel bin
     let num_freq_bins = fft_length / 2 + 1;
     let mel_filters = build_htk_mel_filter_bank(
         num_freq_bins,
@@ -178,6 +178,7 @@ pub fn extract_audio_features(waveform: &[f32], num_mel_bins: usize) -> Processe
         8000.0,
         sampling_rate as f64,
     );
+    let fft_plan = FftPlan::new(fft_length);
 
     let mut input_features = vec![0.0f32; num_frames * num_mel_bins];
     let mut input_features_mask = vec![false; num_frames];
@@ -202,15 +203,15 @@ pub fn extract_audio_features(waveform: &[f32], num_mel_bins: usize) -> Processe
             re[i] = 0.0;
             im[i] = 0.0;
         }
-        fft_radix2(&mut re, &mut im);
+        fft_plan.execute(&mut re, &mut im);
         for k in 0..num_freq_bins {
             mag[k] = (re[k] * re[k] + im[k] * im[k]).sqrt();
         }
         let row = &mut input_features[f * num_mel_bins..(f + 1) * num_mel_bins];
-        for m in 0..num_mel_bins {
+        for (m, (k_start, weights)) in mel_filters.iter().enumerate() {
             let mut sum = 0.0;
-            for k in 0..num_freq_bins {
-                sum += mag[k] * mel_filters[k * num_mel_bins + m];
+            for (offset, &w) in weights.iter().enumerate() {
+                sum += mag[k_start + offset] * w;
             }
             row[m] = (sum + mel_floor).ln() as f32;
         }
@@ -248,7 +249,7 @@ fn build_htk_mel_filter_bank(
     min_freq: f64,
     max_freq: f64,
     sampling_rate: f64,
-) -> Vec<f64> {
+) -> Vec<(usize, Vec<f64>)> {
     let mel_min = hertz_to_mel_htk(min_freq);
     let mel_max = hertz_to_mel_htk(max_freq);
     let n_pts = num_mel_filters + 2;
@@ -263,13 +264,15 @@ fn build_htk_mel_filter_bank(
         .map(|k| (sampling_rate / 2.0) * (k as f64) / ((num_freq_bins - 1) as f64))
         .collect();
 
-    let mut bank = vec![0.0f64; num_freq_bins * num_mel_filters];
+    let mut bank = Vec::with_capacity(num_mel_filters);
     for m in 0..num_mel_filters {
         let f_left = filter_freqs[m];
         let f_center = filter_freqs[m + 1];
         let f_right = filter_freqs[m + 2];
         let down_denom = f_center - f_left;
         let up_denom = f_right - f_center;
+        let mut k_start = None;
+        let mut weights = Vec::new();
         for (k, &f) in fft_freqs.iter().enumerate() {
             let down = if down_denom > 0.0 {
                 (f - f_left) / down_denom
@@ -281,59 +284,82 @@ fn build_htk_mel_filter_bank(
             } else {
                 0.0
             };
-            bank[k * num_mel_bins_or(num_mel_filters) + m] = down.min(up).max(0.0);
+            let w = down.min(up).max(0.0);
+            if w > 0.0 {
+                if k_start.is_none() {
+                    k_start = Some(k);
+                }
+                weights.push(w);
+            } else if k_start.is_some() {
+                break;
+            }
         }
+        bank.push((k_start.unwrap_or(0), weights));
     }
     bank
 }
 
-#[inline]
-fn num_mel_bins_or(n: usize) -> usize {
-    n
+/// Precomputed bit-reversal and twiddle factors for radix-2 FFT (reused across all audio frames).
+struct FftPlan {
+    bit_rev: Vec<(usize, usize)>,
+    stages: Vec<Vec<(f64, f64)>>,
 }
 
-fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    debug_assert!(n.is_power_of_two());
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
+impl FftPlan {
+    fn new(n: usize) -> Self {
+        debug_assert!(n.is_power_of_two());
+        let mut bit_rev = Vec::new();
+        let mut j = 0usize;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while (j & bit) != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
             j ^= bit;
-            bit >>= 1;
+            if i < j {
+                bit_rev.push((i, j));
+            }
         }
-        j ^= bit;
-        if i < j {
+        let mut stages = Vec::new();
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let ang_step = -2.0 * PI / (len as f64);
+            let twiddles: Vec<(f64, f64)> = (0..half)
+                .map(|k| {
+                    let ang = ang_step * (k as f64);
+                    (ang.cos(), ang.sin())
+                })
+                .collect();
+            stages.push(twiddles);
+            len <<= 1;
+        }
+        Self { bit_rev, stages }
+    }
+
+    fn execute(&self, re: &mut [f64], im: &mut [f64]) {
+        let n = re.len();
+        for &(i, j) in &self.bit_rev {
             re.swap(i, j);
             im.swap(i, j);
         }
-    }
-
-    let mut len = 2usize;
-    while len <= n {
-        let ang = -2.0 * PI / (len as f64);
-        let wlen_re = ang.cos();
-        let wlen_im = ang.sin();
-        let half = len / 2;
-        for i in (0..n).step_by(len) {
-            let mut w_re = 1.0;
-            let mut w_im = 0.0;
-            for k in 0..half {
-                let u_re = re[i + k];
-                let u_im = im[i + k];
-                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
-                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
-                re[i + k] = u_re + v_re;
-                im[i + k] = u_im + v_im;
-                re[i + k + half] = u_re - v_re;
-                im[i + k + half] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
+        for twiddles in &self.stages {
+            let half = twiddles.len();
+            let len = half * 2;
+            for i in (0..n).step_by(len) {
+                for (k, &(w_re, w_im)) in twiddles.iter().enumerate() {
+                    let u_re = re[i + k];
+                    let u_im = im[i + k];
+                    let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                    let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                    re[i + k] = u_re + v_re;
+                    im[i + k] = u_im + v_im;
+                    re[i + k + half] = u_re - v_re;
+                    im[i + k + half] = u_im - v_im;
+                }
             }
         }
-        len <<= 1;
     }
 }
 

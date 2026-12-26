@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -11,12 +12,41 @@ pub struct Tokenizer {
     id_to_token: Vec<String>,
     token_to_id: HashMap<String, u32>,
     special_tokens: Vec<(String, u32)>,
+    special_first_byte: [bool; 256],
     special_ids: HashMap<u32, bool>,
-    merges: HashMap<(String, String), usize>,
+    /// ID-keyed BPE merge table: `(left_id, right_id) -> (rank, merged_id)` for O(N log N) zero-alloc BPE.
+    merges: HashMap<(u32, u32), (usize, u32)>,
     use_metaspace: bool,
     pub bos_token_id: u32,
     pub eos_token_ids: Vec<u32>,
     pub pad_token_id: u32,
+}
+
+fn build_special_first_byte(special_tokens: &[(String, u32)]) -> [bool; 256] {
+    let mut table = [false; 256];
+    for (tok, _) in special_tokens {
+        if let Some(&b) = tok.as_bytes().first() {
+            table[b as usize] = true;
+        }
+    }
+    table
+}
+
+fn insert_bpe_merge(
+    merges: &mut HashMap<(u32, u32), (usize, u32)>,
+    token_to_id: &HashMap<String, u32>,
+    a: &str,
+    b: &str,
+    rank: usize,
+) {
+    if let (Some(&id_a), Some(&id_b)) = (token_to_id.get(a), token_to_id.get(b)) {
+        let mut combined = String::with_capacity(a.len() + b.len());
+        combined.push_str(a);
+        combined.push_str(b);
+        if let Some(&id_ab) = token_to_id.get(&combined) {
+            merges.entry((id_a, id_b)).or_insert((rank, id_ab));
+        }
+    }
 }
 
 impl Tokenizer {
@@ -62,16 +92,18 @@ impl Tokenizer {
             id_to_token.push(tok);
         }
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        let special_first_byte = build_special_first_byte(&special_tokens);
 
         let mut merges = HashMap::new();
         if let Some(m_arr) = gguf
             .get_meta("tokenizer.ggml.merges")
             .and_then(|v| v.as_array())
         {
+            merges.reserve(m_arr.len());
             for (rank, entry) in m_arr.iter().enumerate() {
                 if let Some(s) = entry.as_str() {
                     if let Some((a, b)) = s.split_once(' ') {
-                        merges.insert((a.to_string(), b.to_string()), rank);
+                        insert_bpe_merge(&mut merges, &token_to_id, a, b, rank);
                     }
                 }
             }
@@ -105,6 +137,7 @@ impl Tokenizer {
             id_to_token,
             token_to_id,
             special_tokens,
+            special_first_byte,
             special_ids,
             merges,
             use_metaspace,
@@ -192,17 +225,19 @@ impl Tokenizer {
             id_to_token[id as usize] = tok.clone();
         }
 
+        let special_first_byte = build_special_first_byte(&special_tokens);
         let mut merges = HashMap::new();
         if let Some(arr) = model.get("merges").and_then(|v| v.as_array()) {
+            merges.reserve(arr.len());
             for (rank, entry) in arr.iter().enumerate() {
                 if let Some(s) = entry.as_str() {
                     if let Some((a, b)) = s.split_once(' ') {
-                        merges.insert((a.to_string(), b.to_string()), rank);
+                        insert_bpe_merge(&mut merges, &token_to_id, a, b, rank);
                     }
                 } else if let Some(pair) = entry.as_array() {
                     if pair.len() == 2 {
                         if let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str()) {
-                            merges.insert((a.to_string(), b.to_string()), rank);
+                            insert_bpe_merge(&mut merges, &token_to_id, a, b, rank);
                         }
                     }
                 }
@@ -216,6 +251,7 @@ impl Tokenizer {
             id_to_token,
             token_to_id,
             special_tokens,
+            special_first_byte,
             special_ids,
             merges,
             use_metaspace,
@@ -252,10 +288,12 @@ impl Tokenizer {
         while pos < text.len() {
             let rest = &text[pos..];
             let mut matched = None;
-            for (tok, id) in &self.special_tokens {
-                if !tok.is_empty() && rest.starts_with(tok.as_str()) {
-                    matched = Some((tok.len(), *id));
-                    break;
+            if self.special_first_byte[rest.as_bytes()[0] as usize] {
+                for (tok, id) in &self.special_tokens {
+                    if !tok.is_empty() && rest.starts_with(tok.as_str()) {
+                        matched = Some((tok.len(), *id));
+                        break;
+                    }
                 }
             }
             if let Some((len, id)) = matched {
@@ -291,39 +329,100 @@ impl Tokenizer {
     }
 
     fn encode_bpe(&self, text: &str, out: &mut Vec<u32>) {
-        let mut symbols: Vec<String> = text.chars().map(|c| c.to_string()).collect();
-        if symbols.is_empty() {
-            return;
+        const NONE: usize = usize::MAX;
+        struct Node {
+            start: usize,
+            end: usize,
+            id: Option<u32>,
+            prev: usize,
+            next: usize,
+            alive: bool,
         }
 
-        loop {
-            let mut best_rank = usize::MAX;
-            let mut best_idx = None;
-            for i in 0..symbols.len().saturating_sub(1) {
-                let key = (symbols[i].clone(), symbols[i + 1].clone());
-                if let Some(&rank) = self.merges.get(&key) {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_idx = Some(i);
+        let mut nodes: Vec<Node> = Vec::with_capacity(text.len());
+        let mut char_buf = [0u8; 4];
+        for (byte_idx, ch) in text.char_indices() {
+            let s = ch.encode_utf8(&mut char_buf);
+            let id = self.token_to_id.get(s).copied();
+            let idx = nodes.len();
+            nodes.push(Node {
+                start: byte_idx,
+                end: byte_idx + ch.len_utf8(),
+                id,
+                prev: if idx == 0 { NONE } else { idx - 1 },
+                next: idx + 1,
+                alive: true,
+            });
+        }
+        if nodes.is_empty() {
+            return;
+        }
+        if let Some(last) = nodes.last_mut() {
+            last.next = NONE;
+        }
+
+        // Min-heap of (rank, left_idx, right_idx); ties break by leftmost position.
+        let mut heap: BinaryHeap<Reverse<(usize, usize, usize)>> =
+            BinaryHeap::with_capacity(nodes.len());
+        for i in 0..nodes.len() - 1 {
+            if let (Some(l_id), Some(r_id)) = (nodes[i].id, nodes[i + 1].id) {
+                if let Some(&(rank, _)) = self.merges.get(&(l_id, r_id)) {
+                    heap.push(Reverse((rank, i, i + 1)));
+                }
+            }
+        }
+
+        while let Some(Reverse((rank, l, r))) = heap.pop() {
+            if !nodes[l].alive || !nodes[r].alive || nodes[l].next != r {
+                continue;
+            }
+            let (Some(l_id), Some(r_id)) = (nodes[l].id, nodes[r].id) else {
+                continue;
+            };
+            let Some(&(cur_rank, merged_id)) = self.merges.get(&(l_id, r_id)) else {
+                continue;
+            };
+            if cur_rank != rank {
+                continue;
+            }
+
+            // Merge `r` into `l`.
+            let r_next = nodes[r].next;
+            nodes[l].id = Some(merged_id);
+            nodes[l].end = nodes[r].end;
+            nodes[l].next = r_next;
+            nodes[r].alive = false;
+            if r_next != NONE {
+                nodes[r_next].prev = l;
+            }
+
+            let l_prev = nodes[l].prev;
+            if l_prev != NONE {
+                if let Some(p_id) = nodes[l_prev].id {
+                    if let Some(&(prank, _)) = self.merges.get(&(p_id, merged_id)) {
+                        heap.push(Reverse((prank, l_prev, l)));
                     }
                 }
             }
-            match best_idx {
-                Some(i) => {
-                    let merged = format!("{}{}", symbols[i], symbols[i + 1]);
-                    symbols[i] = merged;
-                    symbols.remove(i + 1);
+            if r_next != NONE {
+                if let Some(n_id) = nodes[r_next].id {
+                    if let Some(&(nrank, _)) = self.merges.get(&(merged_id, n_id)) {
+                        heap.push(Reverse((nrank, l, r_next)));
+                    }
                 }
-                None => break,
             }
         }
 
-        for sym in symbols {
-            if let Some(&id) = self.token_to_id.get(&sym) {
+        let bytes = text.as_bytes();
+        let mut cur = 0usize;
+        while cur != NONE {
+            let node = &nodes[cur];
+            if let Some(id) = node.id {
                 out.push(id);
             } else {
-                self.encode_bytes_fallback(sym.as_bytes(), out);
+                self.encode_bytes_fallback(&bytes[node.start..node.end], out);
             }
+            cur = node.next;
         }
     }
 
@@ -517,5 +616,35 @@ mod tests {
 
         assert_eq!(streamed, " hié😀");
         assert_eq!(streamed, tok.decode(&ids, true));
+    }
+
+    #[test]
+    fn bpe_heap_respects_merge_ranks_and_leftmost_tie_breaking() {
+        let json = r#"{
+            "model": {
+                "vocab": {
+                    "<pad>": 0,
+                    "a": 1,
+                    "b": 2,
+                    "c": 3,
+                    "ab": 4,
+                    "bc": 5,
+                    "abc": 6,
+                    "aa": 7
+                },
+                "merges": [
+                    "a a",
+                    "b c",
+                    "a b",
+                    "a bc"
+                ]
+            },
+            "added_tokens": []
+        }"#;
+        let tok = Tokenizer::from_json_str(json, 0, vec![], 0).unwrap();
+        // "abc" merges "b"+"c" (rank 1) before "a"+"b" (rank 2), then "a"+"bc" -> "abc" (6)
+        assert_eq!(tok.encode("abc", false), vec![6]);
+        // "aaa" has two rank-0 "a"+"a" pairs; leftmost tie-breaking merges indices (0,1) -> [7, 1]
+        assert_eq!(tok.encode("aaa", false), vec![7, 1]);
     }
 }

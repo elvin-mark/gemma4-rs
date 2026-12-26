@@ -646,34 +646,49 @@ fn resize_bicubic(img: &RgbImage, target_h: usize, target_w: usize) -> RgbImage 
     if img.height == target_h && img.width == target_w {
         return img.clone();
     }
-    // Separable bicubic resize (horizontal then vertical)
+    // Separable bicubic resize (horizontal then vertical).
+    // Precompute horizontal weights so the horizontal pass runs row-major for sequential cache access.
     let mut tmp = vec![0.0f64; img.height * target_w * 3];
     let scale_x = img.width as f64 / target_w as f64;
+    let inv_scale_x = 1.0 / scale_x.max(1.0);
     let support_x = (2.0 * scale_x.max(1.0)).ceil() as isize;
+    let mut horiz_filters: Vec<(usize, Vec<f64>)> = Vec::with_capacity(target_w);
     for ox in 0..target_w {
         let center = (ox as f64 + 0.5) * scale_x - 0.5;
-        let inv_scale = 1.0 / scale_x.max(1.0);
         let left = (center.floor() as isize - support_x).max(0);
         let right = (center.ceil() as isize + support_x).min(img.width as isize - 1);
         let mut weights = Vec::with_capacity((right - left + 1) as usize);
         let mut wsum = 0.0;
         for ix in left..=right {
-            let w = cubic_weight((ix as f64 - center) * inv_scale);
-            weights.push((ix as usize, w));
+            let w = cubic_weight((ix as f64 - center) * inv_scale_x);
+            weights.push(w);
             wsum += w;
         }
-        for y in 0..img.height {
-            let mut acc = [0.0f64; 3];
-            for &(ix, w) in &weights {
-                let idx = (y * img.width + ix) * 3;
-                acc[0] += img.data[idx] as f64 * w;
-                acc[1] += img.data[idx + 1] as f64 * w;
-                acc[2] += img.data[idx + 2] as f64 * w;
+        if wsum != 0.0 {
+            let inv = 1.0 / wsum;
+            for w in &mut weights {
+                *w *= inv;
             }
-            let dst = (y * target_w + ox) * 3;
-            for c in 0..3 {
-                tmp[dst + c] = if wsum != 0.0 { acc[c] / wsum } else { 0.0 };
+        }
+        horiz_filters.push((left as usize, weights));
+    }
+    for y in 0..img.height {
+        let src_row = &img.data[y * img.width * 3..(y + 1) * img.width * 3];
+        let dst_row = &mut tmp[y * target_w * 3..(y + 1) * target_w * 3];
+        for (ox, (left, weights)) in horiz_filters.iter().enumerate() {
+            let mut acc0 = 0.0f64;
+            let mut acc1 = 0.0f64;
+            let mut acc2 = 0.0f64;
+            for (k, &w) in weights.iter().enumerate() {
+                let idx = (left + k) * 3;
+                acc0 += src_row[idx] as f64 * w;
+                acc1 += src_row[idx + 1] as f64 * w;
+                acc2 += src_row[idx + 2] as f64 * w;
             }
+            let dst = ox * 3;
+            dst_row[dst] = acc0;
+            dst_row[dst + 1] = acc1;
+            dst_row[dst + 2] = acc2;
         }
     }
 

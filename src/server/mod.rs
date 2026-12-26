@@ -32,6 +32,7 @@ use crate::media::{
     decode_wav_16khz, extract_audio_features, preprocess_image, ProcessedAudio, ProcessedImage,
     RgbImage,
 };
+use crate::model::config::Gemma4Config;
 use crate::model::text::{KvCache, PrefixCacheLru};
 use crate::model::{expand_multimodal_tokens, Gemma4Model, SamplingParams};
 use crate::server::gemma4_tools::{
@@ -156,6 +157,8 @@ impl ServerEngine {
 
 pub struct ServerState {
     pub engine: Mutex<ServerEngine>,
+    pub config: Gemma4Config,
+    pub max_ctx_len: usize,
     pub tokenizer: Tokenizer,
     pub model_name: String,
     pub req_counter: AtomicU64,
@@ -193,6 +196,7 @@ pub fn serve(
             }
         }
     }
+    let config = model.config.clone();
     let state = Arc::new(ServerState {
         engine: Mutex::new(ServerEngine {
             model,
@@ -201,6 +205,8 @@ pub fn serve(
             prefix_lru: PrefixCacheLru::new(prefix_cache_slots),
             kv_cache_path,
         }),
+        config,
+        max_ctx_len,
         tokenizer,
         model_name,
         req_counter: AtomicU64::new(1),
@@ -482,11 +488,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     match (method, path) {
         ("GET", "/health") => write_json_response(&mut stream, 200, "OK", r#"{"status":"ok"}"#),
         ("GET", "/props") => {
-            let ctx_len = state
-                .engine
-                .lock()
-                .map(|e| e.model.max_ctx_len)
-                .unwrap_or(131072);
+            let ctx_len = state.max_ctx_len;
             let mut gen = BTreeMap::new();
             gen.insert("n_ctx".into(), JsonValue::Number(ctx_len as f64));
             let mut root = BTreeMap::new();
@@ -629,9 +631,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         .map(|a| a.to_vec())
         .unwrap_or_default();
     let tool_choice = req.get("tool_choice");
-
-    let mut engine = lock_engine(state);
-    let cfg = engine.model.config.clone();
+    let cfg = &state.config;
 
     // Parse messages (system/developer/user/assistant/tool + multimodal image_url/input_audio + tool_calls)
     let mut chat_messages: Vec<ChatMessage> = Vec::with_capacity(messages_arr.len());
@@ -804,7 +804,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
 
     let prompt = format_gemma4_chat_prompt(&chat_messages, &tools, tool_choice, enable_thinking);
     let raw_ids = state.tokenizer.encode(&prompt, true);
-    let input_ids = expand_multimodal_tokens(&raw_ids, &cfg, &images, &audios);
+    let input_ids = expand_multimodal_tokens(&raw_ids, cfg, &images, &audios);
     let prompt_tokens = input_ids.len();
 
     let params = SamplingParams {
@@ -822,6 +822,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
     );
     let created = unix_timestamp();
 
+    let mut engine = lock_engine(state);
     let pstats = engine.prepare_prefix_for(&input_ids, !images.is_empty() || !audios.is_empty());
     if pstats.reused_tokens > 0 {
         eprintln!(
@@ -1364,14 +1365,14 @@ fn handle_embeddings(stream: &mut TcpStream, body: &[u8], state: &ServerState) -
         }
     };
 
-    let engine = lock_engine(state);
-    let model = &engine.model;
-    let cfg = &model.config;
+    let cfg = &state.config;
 
-    let mut data_arr = Vec::with_capacity(items.len());
+    // Preprocess media and tokenize all items BEFORE acquiring the engine mutex.
+    let mut prepared: Vec<(Vec<u32>, Vec<ProcessedImage>, Vec<ProcessedAudio>)> =
+        Vec::with_capacity(items.len());
     let mut total_prompt_tokens = 0usize;
 
-    for (idx, item) in items.iter().enumerate() {
+    for item in &items {
         let mut text = String::new();
         let mut images: Vec<ProcessedImage> = Vec::new();
         let mut audios: Vec<ProcessedAudio> = Vec::new();
@@ -1496,8 +1497,15 @@ fn handle_embeddings(stream: &mut TcpStream, body: &[u8], state: &ServerState) -
         let raw_ids = state.tokenizer.encode(&text, true);
         let input_ids = expand_multimodal_tokens(&raw_ids, cfg, &images, &audios);
         total_prompt_tokens += input_ids.len();
+        prepared.push((input_ids, images, audios));
+    }
 
-        let vec = match model.embed(&input_ids, &images, &audios, dimensions, normalize) {
+    let engine = lock_engine(state);
+    let model = &engine.model;
+    let mut data_arr = Vec::with_capacity(prepared.len());
+
+    for (idx, (input_ids, images, audios)) in prepared.iter().enumerate() {
+        let vec = match model.embed(input_ids, images, audios, dimensions, normalize) {
             Ok(v) => v,
             Err(e) => {
                 return write_json_response(

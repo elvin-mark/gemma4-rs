@@ -734,12 +734,12 @@ struct DecoderLayer {
 /// and dequantizes only the requested token rows on the fly (saving ~9–14 GB RAM on E2B/E4B).
 pub enum EmbeddingTable {
     F32 {
-        data: Vec<f32>,
+        data: std::sync::Arc<[f32]>,
         dim: usize,
     },
     Quantized {
         ggml_type: GgmlType,
-        data: Vec<u8>,
+        data: std::sync::Arc<[u8]>,
         cols: usize,
         sub_rows: usize,
         sub_row_bytes: usize,
@@ -749,7 +749,34 @@ pub enum EmbeddingTable {
 
 impl EmbeddingTable {
     pub fn from_f32(data: Vec<f32>, dim: usize) -> Self {
-        Self::F32 { data, dim }
+        Self::F32 {
+            data: std::sync::Arc::from(data),
+            dim,
+        }
+    }
+
+    /// Share the underlying embedding weights with a tied `lm_head` `WeightMatrix` without
+    /// duplicating hundreds of MB / GB of host RAM.
+    pub fn to_shared_weight_matrix(
+        &self,
+        out_features: usize,
+        in_features: usize,
+        backend: &Backend,
+    ) -> Result<WeightMatrix> {
+        match self {
+            Self::F32 { data, .. } => {
+                WeightMatrix::from_shared_f32(out_features, in_features, std::sync::Arc::clone(data), backend)
+            }
+            Self::Quantized {
+                ggml_type, data, ..
+            } => WeightMatrix::from_shared_quantized(
+                out_features,
+                in_features,
+                *ggml_type,
+                std::sync::Arc::clone(data),
+                backend,
+            ),
+        }
     }
 
     pub fn from_gguf(gguf: &GgufFile, name: &str, dim: usize) -> Result<Self> {
@@ -761,7 +788,10 @@ impl EmbeddingTable {
                 .iter()
                 .map(|&c| f32::from_le_bytes(c))
                 .collect();
-            return Ok(Self::F32 { data, dim });
+            return Ok(Self::F32 {
+                data: std::sync::Arc::from(data),
+                dim,
+            });
         }
         let cols = *info.dims.first().unwrap_or(&dim);
         let sub_rows = dim / cols;
@@ -769,7 +799,7 @@ impl EmbeddingTable {
         let sub_row_bytes = info.ggml_type.row_bytes(cols);
         Ok(Self::Quantized {
             ggml_type: info.ggml_type,
-            data: raw.to_vec(),
+            data: std::sync::Arc::from(raw),
             cols,
             sub_rows,
             sub_row_bytes,
@@ -809,7 +839,7 @@ impl EmbeddingTable {
 
     pub fn to_f32_vec(&self) -> Vec<f32> {
         match self {
-            Self::F32 { data, .. } => data.clone(),
+            Self::F32 { data, .. } => data.to_vec(),
             Self::Quantized {
                 data,
                 sub_rows,
@@ -2387,12 +2417,17 @@ impl Gemma4TextModel {
         let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, seq_len * vocab * 4)?;
         sess.linear(h_ptr, lm_desc, logits_ptr, seq_len)?;
 
-        // `tanh(x / cap) * cap` is strictly monotonic for cap > 0, so argmax is identical without softcap
-        let mut tokens = Vec::with_capacity(seq_len);
+        // `tanh(x / cap) * cap` is strictly monotonic for cap > 0, so argmax is identical without softcap.
+        // Launch all `seq_len` argmax kernels asynchronously on the stream, then read back in one batch.
+        let argmax_blocks = vocab.div_ceil(1024).clamp(1, 128);
+        let argmax_tmp_ptr = sess.ensure_slot(SCRATCH_ARGMAX_TMP, argmax_blocks * 8)?;
+        let argmax_out_ptr = sess.ensure_slot(SCRATCH_ARGMAX_OUT, (seq_len * 4).max(16))?;
         for t in 0..seq_len {
             let row_ptr = logits_ptr + (t * vocab * 4) as u64;
-            tokens.push(sess.argmax_u32(row_ptr, vocab)?);
+            let out_ptr = argmax_out_ptr + (t * 4) as u64;
+            sess.argmax_launch_only(row_ptr, vocab, argmax_tmp_ptr, out_ptr)?;
         }
+        let tokens = sess.dtoh_u32_vec(argmax_out_ptr, seq_len)?;
         let h_ret = sess.dtoh_f32(h_ptr, seq_len * hidden)?;
         Ok((tokens, h_ret))
     }

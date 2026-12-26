@@ -140,10 +140,9 @@ impl Gemma4Model {
             let (s, w) = st.load_f32("lm_head.weight")?;
             WeightMatrix::new(s[0], s[1], w, &backend)?
         } else if config.tie_word_embeddings {
-            WeightMatrix::new(
+            language_model.embed_tokens.to_shared_weight_matrix(
                 config.text_config.vocab_size,
                 config.text_config.hidden_size,
-                language_model.embed_tokens.to_f32_vec(),
                 &backend,
             )?
         } else {
@@ -271,12 +270,10 @@ impl Gemma4Model {
                 &backend,
             )?
         } else {
-            let (info, raw) = gguf.tensor_raw("token_embd.weight")?;
-            WeightMatrix::from_quantized(
+            let (info, _) = gguf.tensor_raw("token_embd.weight")?;
+            language_model.embed_tokens.to_shared_weight_matrix(
                 info.dims[1],
                 info.dims[0],
-                info.ggml_type,
-                raw.to_vec(),
                 &backend,
             )?
         };
@@ -793,6 +790,31 @@ impl Gemma4Model {
 
     /// Generate tokens autoregressively, invoking `on_token(token_id)` for each generated token.
     /// Automatically uses lossless MTP speculative decoding when an MTP drafter is attached.
+    /// Run hidden-state prefill only (no `lm_head` projection) for an intermediate chunk.
+    fn prefill_hidden_only(&self, chunk: &[u32], cache: &mut KvCache) -> Result<()> {
+        let (emb, ple, vis) = self.prepare_embeddings(chunk, &[], &[])?;
+        if let Backend::Cuda(cu) = &self.backend {
+            self.language_model.forward_cuda_prefill_only(
+                &emb,
+                ple.as_deref(),
+                vis.as_deref(),
+                chunk.len(),
+                cache,
+                cu,
+            )?;
+        } else {
+            let _ = self.language_model.forward(
+                &emb,
+                ple.as_deref(),
+                vis.as_deref(),
+                chunk.len(),
+                cache,
+                &self.backend,
+            );
+        }
+        Ok(())
+    }
+
     pub fn generate<F>(
         &self,
         prompt_ids: &[u32],
@@ -820,9 +842,20 @@ impl Gemma4Model {
         }
         self.check_ctx_capacity(0, prompt_ids.len())?;
 
+        const PREFILL_CHUNK: usize = 512;
+        let mut prefill_start = 0usize;
+        if images.is_empty() && audios.is_empty() && prompt_ids.len() > PREFILL_CHUNK {
+            while prompt_ids.len() - prefill_start > PREFILL_CHUNK {
+                let chunk = &prompt_ids[prefill_start..prefill_start + PREFILL_CHUNK];
+                self.prefill_hidden_only(chunk, &mut cache)?;
+                prefill_start += PREFILL_CHUNK;
+            }
+        }
+        let tail_prompt = &prompt_ids[prefill_start..];
+
         if params.temperature <= 0.0 {
             let mut next_id =
-                self.forward_greedy_next_token(prompt_ids, images, audios, &mut cache)?;
+                self.forward_greedy_next_token(tail_prompt, images, audios, &mut cache)?;
             for step in 0..params.max_new_tokens {
                 if self.config.eos_token_ids.contains(&next_id) {
                     break;
@@ -839,7 +872,7 @@ impl Gemma4Model {
         }
 
         // Prefill
-        let mut logits = self.forward(prompt_ids, images, audios, &mut cache, false)?;
+        let mut logits = self.forward(tail_prompt, images, audios, &mut cache, false)?;
 
         for step in 0..params.max_new_tokens {
             let next_id = sample_token(&mut logits, params, &mut rng_state);
@@ -916,26 +949,7 @@ impl Gemma4Model {
                 let mut offset = 0usize;
                 while prefill_slice.len() - offset > PREFILL_CHUNK {
                     let chunk = &prefill_slice[offset..offset + PREFILL_CHUNK];
-                    let (emb, ple, vis) = self.prepare_embeddings(chunk, &[], &[])?;
-                    if let Backend::Cuda(cu) = &self.backend {
-                        self.language_model.forward_cuda_prefill_only(
-                            &emb,
-                            ple.as_deref(),
-                            vis.as_deref(),
-                            chunk.len(),
-                            cache,
-                            cu,
-                        )?;
-                    } else {
-                        let _ = self.language_model.forward(
-                            &emb,
-                            ple.as_deref(),
-                            vis.as_deref(),
-                            chunk.len(),
-                            cache,
-                            &self.backend,
-                        );
-                    }
+                    self.prefill_hidden_only(chunk, cache)?;
                     cached_tokens.extend_from_slice(chunk);
                     offset += PREFILL_CHUNK;
                 }
@@ -1029,9 +1043,23 @@ impl Gemma4Model {
         let hidden = self.config.text_config.hidden_size;
         let vocab = self.config.text_config.vocab_size;
 
-        // 1. Target prefill
-        let (mut logits, mut h_state) =
-            self.forward_with_hidden(prompt_ids, images, audios, &mut cache, false)?;
+        // 1. Target prefill (chunked for long text-only prompts to bound scratch VRAM)
+        const PREFILL_CHUNK: usize = 512;
+        let mut prefill_start = 0usize;
+        if images.is_empty() && audios.is_empty() && prompt_ids.len() > PREFILL_CHUNK {
+            while prompt_ids.len() - prefill_start > PREFILL_CHUNK {
+                let chunk = &prompt_ids[prefill_start..prefill_start + PREFILL_CHUNK];
+                self.prefill_hidden_only(chunk, &mut cache)?;
+                prefill_start += PREFILL_CHUNK;
+            }
+        }
+        let (mut logits, mut h_state) = self.forward_with_hidden(
+            &prompt_ids[prefill_start..],
+            images,
+            audios,
+            &mut cache,
+            false,
+        )?;
         let mut cur_tok = sample_token(&mut logits, params, &mut rng_state);
         if self.config.eos_token_ids.contains(&cur_tok) {
             return Ok(generated);
@@ -1410,10 +1438,12 @@ fn sample_token(logits: &mut [f32], params: &SamplingParams, rng: &mut u64) -> u
     softmax_inplace(logits);
 
     let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
     if params.top_k > 0 && params.top_k < pairs.len() {
-        pairs.truncate(params.top_k);
+        let k = params.top_k;
+        pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(k);
     }
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     let mut cum = 0.0f32;
     let mut keep = pairs.len();

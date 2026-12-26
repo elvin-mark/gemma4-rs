@@ -32,8 +32,11 @@ pub enum Backend {
 
 /// Backing storage for a 2D weight matrix `[out_features, in_features]`.
 pub enum WeightStorage {
-    F32(Vec<f32>),
-    Quantized { ggml_type: GgmlType, data: Vec<u8> },
+    F32(Arc<[f32]>),
+    Quantized {
+        ggml_type: GgmlType,
+        data: Arc<[u8]>,
+    },
 }
 
 enum GpuWeightBuf {
@@ -161,6 +164,16 @@ impl WeightMatrix {
         data: Vec<f32>,
         backend: &Backend,
     ) -> Result<Self> {
+        Self::from_shared_f32(out_features, in_features, Arc::from(data), backend)
+    }
+
+    /// Construct a weight matrix backed by a shared `Arc<[f32]>` (e.g. tied `embed_tokens`/`lm_head`).
+    pub fn from_shared_f32(
+        out_features: usize,
+        in_features: usize,
+        data: Arc<[f32]>,
+        backend: &Backend,
+    ) -> Result<Self> {
         debug_assert_eq!(data.len(), out_features * in_features);
         let gpu_buf = match backend {
             Backend::Cuda(cu) => Some(GpuWeightBuf::Cuda {
@@ -192,6 +205,17 @@ impl WeightMatrix {
         raw: Vec<u8>,
         backend: &Backend,
     ) -> Result<Self> {
+        Self::from_shared_quantized(out_features, in_features, ggml_type, Arc::from(raw), backend)
+    }
+
+    /// Construct a quantized weight matrix backed by a shared `Arc<[u8]>` (e.g. tied `token_embd`/`lm_head`).
+    pub fn from_shared_quantized(
+        out_features: usize,
+        in_features: usize,
+        ggml_type: GgmlType,
+        raw: Arc<[u8]>,
+        backend: &Backend,
+    ) -> Result<Self> {
         if ggml_type == GgmlType::F32 {
             let data: Vec<f32> = raw
                 .as_chunks::<4>()
@@ -215,8 +239,8 @@ impl WeightMatrix {
             ))),
             Backend::Cpu { .. } => None,
         };
-        let host_data = if matches!(backend, Backend::Cuda(_) | Backend::Metal(_)) {
-            Vec::new()
+        let host_data: Arc<[u8]> = if matches!(backend, Backend::Cuda(_) | Backend::Metal(_)) {
+            Arc::from([])
         } else {
             raw
         };
@@ -263,11 +287,11 @@ impl WeightMatrix {
                         .iter()
                         .map(|&c| f32::from_le_bytes(c))
                         .collect();
-                    WeightStorage::F32(data)
+                    WeightStorage::F32(Arc::from(data))
                 } else {
                     WeightStorage::Quantized {
                         ggml_type,
-                        data: Vec::new(),
+                        data: Arc::from([]),
                     }
                 };
                 out.push(Self {
@@ -287,11 +311,11 @@ impl WeightMatrix {
                         .iter()
                         .map(|&c| f32::from_le_bytes(c))
                         .collect();
-                    WeightStorage::F32(data)
+                    WeightStorage::F32(Arc::from(data))
                 } else {
                     WeightStorage::Quantized {
                         ggml_type,
-                        data: Vec::new(),
+                        data: Arc::from([]),
                     }
                 };
                 out.push(Self {

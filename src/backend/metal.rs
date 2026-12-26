@@ -1587,8 +1587,10 @@ inline float dot_quant_simd(
             sum = fma(bs, d, fma(xs, m, sum));
         }
     } else if (qtype == 12u) {
+        // Parallelize all 32 simdgroup lanes across the 32-element inner sub-block (`l = tid`).
         uint nb = K >> 8;
-        for (uint b = tid; b < nb; b += 32u) {
+        uint l = tid;
+        for (uint b = 0u; b < nb; ++b) {
             device const uchar* blk = wrow + size_t(b) * 144u;
             float d = f16_bits_to_f32(read_u16(blk));
             float dmin = f16_bits_to_f32(read_u16(blk + 2u));
@@ -1602,23 +1604,18 @@ inline float dot_quant_simd(
                 get_scale_min_k4(is + 1, sc, s2, m2);
                 float d1 = d * float(s1), min1 = dmin * float(m1);
                 float d2 = d * float(s2), min2 = dmin * float(m2);
-                float b1 = 0.0f, x1 = 0.0f, b2 = 0.0f, x2 = 0.0f;
-                for (uint l = 0u; l < 32u; ++l) {
-                    uchar q = qs[g * 32u + l];
-                    float xl1 = xb[g * 64u + l];
-                    float xl2 = xb[g * 64u + 32u + l];
-                    b1 = fma(xl1, float(q & 0xFu), b1);
-                    x1 += xl1;
-                    b2 = fma(xl2, float(q >> 4), b2);
-                    x2 += xl2;
-                }
-                sum += d1 * b1 - min1 * x1 + d2 * b2 - min2 * x2;
+                uchar q = qs[g * 32u + l];
+                float xl1 = xb[g * 64u + l];
+                float xl2 = xb[g * 64u + 32u + l];
+                sum = fma(xl1, d1 * float(q & 0xFu) - min1, sum);
+                sum = fma(xl2, d2 * float(q >> 4)   - min2, sum);
                 is += 2;
             }
         }
     } else if (qtype == 13u) {
         uint nb = K >> 8;
-        for (uint b = tid; b < nb; b += 32u) {
+        uint l = tid;
+        for (uint b = 0u; b < nb; ++b) {
             device const uchar* blk = wrow + size_t(b) * 176u;
             float d = f16_bits_to_f32(read_u16(blk));
             float dmin = f16_bits_to_f32(read_u16(blk + 2u));
@@ -1626,6 +1623,7 @@ inline float dot_quant_simd(
             device const uchar* qh = blk + 16u;
             device const uchar* qs = blk + 48u;
             device const float* xb = xrow + size_t(b) * 256u;
+            uchar h = qh[l];
             int is = 0;
             uchar u1 = 1u, u2 = 2u;
             for (uint g = 0u; g < 4u; ++g) {
@@ -1634,20 +1632,13 @@ inline float dot_quant_simd(
                 get_scale_min_k4(is + 1, sc, s2, m2);
                 float d1 = d * float(s1), min1 = dmin * float(m1);
                 float d2 = d * float(s2), min2 = dmin * float(m2);
-                float b1 = 0.0f, x1 = 0.0f, b2 = 0.0f, x2 = 0.0f;
-                for (uint l = 0u; l < 32u; ++l) {
-                    uchar q = qs[g * 32u + l];
-                    uchar h = qh[l];
-                    int v1 = int(q & 0xFu) + ((h & u1) ? 16 : 0);
-                    int v2 = int(q >> 4)   + ((h & u2) ? 16 : 0);
-                    float xl1 = xb[g * 64u + l];
-                    float xl2 = xb[g * 64u + 32u + l];
-                    b1 = fma(xl1, float(v1), b1);
-                    x1 += xl1;
-                    b2 = fma(xl2, float(v2), b2);
-                    x2 += xl2;
-                }
-                sum += d1 * b1 - min1 * x1 + d2 * b2 - min2 * x2;
+                uchar q = qs[g * 32u + l];
+                int v1 = int(q & 0xFu) + ((h & u1) ? 16 : 0);
+                int v2 = int(q >> 4)   + ((h & u2) ? 16 : 0);
+                float xl1 = xb[g * 64u + l];
+                float xl2 = xb[g * 64u + 32u + l];
+                sum = fma(xl1, d1 * float(v1) - min1, sum);
+                sum = fma(xl2, d2 * float(v2) - min2, sum);
                 is += 2;
                 u1 <<= 2;
                 u2 <<= 2;
@@ -1655,7 +1646,9 @@ inline float dot_quant_simd(
         }
     } else if (qtype == 14u) {
         uint nb = K >> 8;
-        for (uint b = tid; b < nb; b += 32u) {
+        uint l = tid;
+        uint is = l >> 4;
+        for (uint b = 0u; b < nb; ++b) {
             device const uchar* blk = wrow + size_t(b) * 210u;
             device const uchar* ql = blk;
             device const uchar* qh = blk + 128u;
@@ -1667,18 +1660,15 @@ inline float dot_quant_simd(
                 uint qh_off = half_i * 32u;
                 uint sc_off = half_i * 8u;
                 uint y_off  = half_i * 128u;
-                for (uint l = 0u; l < 32u; ++l) {
-                    uint is = l >> 4;
-                    uchar qh_v = qh[qh_off + l];
-                    int q1 = int((ql[ql_off + l]       & 0xFu) | (((qh_v >> 0) & 3u) << 4)) - 32;
-                    int q2 = int((ql[ql_off + 32u + l] & 0xFu) | (((qh_v >> 2) & 3u) << 4)) - 32;
-                    int q3 = int((ql[ql_off + l]       >> 4)   | (((qh_v >> 4) & 3u) << 4)) - 32;
-                    int q4 = int((ql[ql_off + 32u + l] >> 4)   | (((qh_v >> 6) & 3u) << 4)) - 32;
-                    sum += d * (float(sc[sc_off + is + 0u]) * float(q1) * xb[y_off + l]
-                              + float(sc[sc_off + is + 2u]) * float(q2) * xb[y_off + 32u + l]
-                              + float(sc[sc_off + is + 4u]) * float(q3) * xb[y_off + 64u + l]
-                              + float(sc[sc_off + is + 6u]) * float(q4) * xb[y_off + 96u + l]);
-                }
+                uchar qh_v = qh[qh_off + l];
+                int q1 = int((ql[ql_off + l]       & 0xFu) | (((qh_v >> 0) & 3u) << 4)) - 32;
+                int q2 = int((ql[ql_off + 32u + l] & 0xFu) | (((qh_v >> 2) & 3u) << 4)) - 32;
+                int q3 = int((ql[ql_off + l]       >> 4)   | (((qh_v >> 4) & 3u) << 4)) - 32;
+                int q4 = int((ql[ql_off + 32u + l] >> 4)   | (((qh_v >> 6) & 3u) << 4)) - 32;
+                sum += d * (float(sc[sc_off + is + 0u]) * float(q1) * xb[y_off + l]
+                          + float(sc[sc_off + is + 2u]) * float(q2) * xb[y_off + 32u + l]
+                          + float(sc[sc_off + is + 4u]) * float(q3) * xb[y_off + 64u + l]
+                          + float(sc[sc_off + is + 6u]) * float(q4) * xb[y_off + 96u + l]);
             }
         }
     }

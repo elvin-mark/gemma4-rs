@@ -785,6 +785,28 @@ impl<'a> CudaSession<'a> {
         Ok(out)
     }
 
+    pub(crate) fn dtoh_u32_vec(&self, src: CUdeviceptr, len: usize) -> Result<Vec<u32>> {
+        let mut out = vec![0u32; len];
+        if len > 0 {
+            unsafe {
+                check_cu(
+                    (self.cu.fns.cuMemcpyDtoHAsync_v2)(
+                        out.as_mut_ptr() as *mut c_void,
+                        src,
+                        len * 4,
+                        self.stream(),
+                    ),
+                    "cuMemcpyDtoHAsync_v2(u32_vec)",
+                )?;
+                check_cu(
+                    (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                    "cuStreamSynchronize(dtoh_u32_vec)",
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn dtoh_u32_scalar(&self, src: CUdeviceptr) -> Result<u32> {
         if let Some(pinned) = &self.scratch.pinned {
             unsafe {

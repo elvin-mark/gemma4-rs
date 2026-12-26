@@ -163,17 +163,19 @@ void main() {
         }
     } else if (pc.qtype == 12u) {
         // Q4_K: 256 elems = 2B d + 2B dmin + 12B scales + 128B qs (144B)
+        // Parallelize across all 64 threads: 32 lanes (l) x 2 groups (sub) per super-block.
         uint nb = pc.K / 256u;
-        for (uint b = tid; b < nb; b += 64u) {
+        uint lane = tid & 31u;
+        uint sub = tid >> 5u;
+        for (uint b = 0u; b < nb; ++b) {
             uint boff = w_base + b * 144u;
             float d = f16_to_f32(read_u16(boff));
             float dmin = f16_to_f32(read_u16(boff + 2u));
             uint scales_off = boff + 4u;
             uint qs_off = boff + 16u;
             uint xb = x_base + b * 256u;
-            uint is_idx = 0u;
-            uint q_off = 0u;
-            for (uint j = 0u; j < 256u; j += 64u) {
+            for (uint g = sub; g < 4u; g += 2u) {
+                uint is_idx = g * 2u;
                 uint sc1, m1, sc2, m2;
                 get_scale_min_k4(is_idx, scales_off, sc1, m1);
                 get_scale_min_k4(is_idx + 1u, scales_off, sc2, m2);
@@ -181,19 +183,19 @@ void main() {
                 float min1 = dmin * float(m1);
                 float d2 = d * float(sc2);
                 float min2 = dmin * float(m2);
-                for (uint l = 0u; l < 32u; ++l) {
-                    uint q = read_u8(qs_off + q_off + l);
-                    sum = fma(X[xb + j + l], d1 * float(q & 0xFu) - min1, sum);
-                    sum = fma(X[xb + j + 32u + l], d2 * float(q >> 4u) - min2, sum);
-                }
-                q_off += 32u;
-                is_idx += 2u;
+                uint q = read_u8(qs_off + g * 32u + lane);
+                uint j = g * 64u;
+                sum = fma(X[xb + j + lane], d1 * float(q & 0xFu) - min1, sum);
+                sum = fma(X[xb + j + 32u + lane], d2 * float(q >> 4u) - min2, sum);
             }
         }
     } else if (pc.qtype == 13u) {
         // Q5_K: 256 elems = 2B d + 2B dmin + 12B scales + 32B qh + 128B qs (176B)
+        // Parallelize across all 64 threads: 32 lanes (l) x 2 groups (sub) per super-block.
         uint nb = pc.K / 256u;
-        for (uint b = tid; b < nb; b += 64u) {
+        uint lane = tid & 31u;
+        uint sub = tid >> 5u;
+        for (uint b = 0u; b < nb; ++b) {
             uint boff = w_base + b * 176u;
             float d = f16_to_f32(read_u16(boff));
             float dmin = f16_to_f32(read_u16(boff + 2u));
@@ -201,11 +203,9 @@ void main() {
             uint qh_off = boff + 16u;
             uint qs_off = boff + 48u;
             uint xb = x_base + b * 256u;
-            uint is_idx = 0u;
-            uint u1 = 1u;
-            uint u2 = 2u;
-            uint q_off = 0u;
-            for (uint j = 0u; j < 256u; j += 64u) {
+            uint qh = read_u8(qh_off + lane);
+            for (uint g = sub; g < 4u; g += 2u) {
+                uint is_idx = g * 2u;
                 uint sc1, m1, sc2, m2;
                 get_scale_min_k4(is_idx, scales_off, sc1, m1);
                 get_scale_min_k4(is_idx + 1u, scales_off, sc2, m2);
@@ -213,49 +213,42 @@ void main() {
                 float min1 = dmin * float(m1);
                 float d2 = d * float(sc2);
                 float min2 = dmin * float(m2);
-                for (uint l = 0u; l < 32u; ++l) {
-                    uint q = read_u8(qs_off + q_off + l);
-                    uint qh = read_u8(qh_off + l);
-                    uint h1 = ((qh & u1) != 0u) ? 16u : 0u;
-                    uint h2 = ((qh & u2) != 0u) ? 16u : 0u;
-                    sum = fma(X[xb + j + l], d1 * float((q & 0xFu) + h1) - min1, sum);
-                    sum = fma(X[xb + j + 32u + l], d2 * float((q >> 4u) + h2) - min2, sum);
-                }
-                q_off += 32u;
-                is_idx += 2u;
-                u1 <<= 2u;
-                u2 <<= 2u;
+                uint u1 = 1u << (g * 2u);
+                uint u2 = u1 << 1u;
+                uint q = read_u8(qs_off + g * 32u + lane);
+                uint h1 = ((qh & u1) != 0u) ? 16u : 0u;
+                uint h2 = ((qh & u2) != 0u) ? 16u : 0u;
+                uint j = g * 64u;
+                sum = fma(X[xb + j + lane], d1 * float((q & 0xFu) + h1) - min1, sum);
+                sum = fma(X[xb + j + 32u + lane], d2 * float((q >> 4u) + h2) - min2, sum);
             }
         }
     } else if (pc.qtype == 14u) {
         // Q6_K: 256 elems = 128B ql + 64B qh + 16B scales + 2B d (210B)
+        // Parallelize across all 64 threads: 32 lanes (l) x 2 halves (sub) per super-block.
         uint nb = pc.K / 256u;
-        for (uint b = tid; b < nb; b += 64u) {
+        uint lane = tid & 31u;
+        uint sub = tid >> 5u;
+        uint n = sub * 128u;
+        uint is_i = lane >> 4u;
+        for (uint b = 0u; b < nb; ++b) {
             uint boff = w_base + b * 210u;
-            uint ql_off = boff;
-            uint qh_off = boff + 128u;
-            uint sc_off = boff + 192u;
+            uint ql_s = boff + n / 2u;
+            uint qh_s = boff + 128u + n / 4u;
+            uint sc_s = boff + 192u + n / 16u;
             float d = f16_to_f32(read_u16(boff + 208u));
             uint xb = x_base + b * 256u;
-            for (uint n = 0u; n < 256u; n += 128u) {
-                uint ql_s = ql_off + n / 2u;
-                uint qh_s = qh_off + n / 4u;
-                uint sc_s = sc_off + n / 16u;
-                for (uint l = 0u; l < 32u; ++l) {
-                    uint is_i = l / 16u;
-                    uint qh_b = read_u8(qh_s + l);
-                    uint ql0 = read_u8(ql_s + l);
-                    uint ql32 = read_u8(ql_s + l + 32u);
-                    int q1 = int((ql0 & 0xFu) | ((qh_b & 3u) << 4u)) - 32;
-                    int q2 = int((ql32 & 0xFu) | (((qh_b >> 2u) & 3u) << 4u)) - 32;
-                    int q3 = int((ql0 >> 4u) | (((qh_b >> 4u) & 3u) << 4u)) - 32;
-                    int q4 = int((ql32 >> 4u) | (((qh_b >> 6u) & 3u) << 4u)) - 32;
-                    sum = fma(X[xb + n + l], d * float(read_i8(sc_s + is_i)) * float(q1), sum);
-                    sum = fma(X[xb + n + l + 32u], d * float(read_i8(sc_s + is_i + 2u)) * float(q2), sum);
-                    sum = fma(X[xb + n + l + 64u], d * float(read_i8(sc_s + is_i + 4u)) * float(q3), sum);
-                    sum = fma(X[xb + n + l + 96u], d * float(read_i8(sc_s + is_i + 6u)) * float(q4), sum);
-                }
-            }
+            uint qh_b = read_u8(qh_s + lane);
+            uint ql0 = read_u8(ql_s + lane);
+            uint ql32 = read_u8(ql_s + lane + 32u);
+            int q1 = int((ql0 & 0xFu) | ((qh_b & 3u) << 4u)) - 32;
+            int q2 = int((ql32 & 0xFu) | (((qh_b >> 2u) & 3u) << 4u)) - 32;
+            int q3 = int((ql0 >> 4u) | (((qh_b >> 4u) & 3u) << 4u)) - 32;
+            int q4 = int((ql32 >> 4u) | (((qh_b >> 6u) & 3u) << 4u)) - 32;
+            sum = fma(X[xb + n + lane], d * float(read_i8(sc_s + is_i)) * float(q1), sum);
+            sum = fma(X[xb + n + lane + 32u], d * float(read_i8(sc_s + is_i + 2u)) * float(q2), sum);
+            sum = fma(X[xb + n + lane + 64u], d * float(read_i8(sc_s + is_i + 4u)) * float(q3), sum);
+            sum = fma(X[xb + n + lane + 96u], d * float(read_i8(sc_s + is_i + 6u)) * float(q4), sum);
         }
     }
 

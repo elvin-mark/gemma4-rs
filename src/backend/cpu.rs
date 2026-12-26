@@ -24,10 +24,21 @@ struct PoolState {
 unsafe impl Send for PoolState {}
 unsafe impl Sync for PoolState {}
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct PoolShared {
-    generation: AtomicUsize,
-    next_task: AtomicUsize,
-    remaining: AtomicUsize,
+    generation: CachePadded<AtomicUsize>,
+    next_task: CachePadded<AtomicUsize>,
+    remaining: CachePadded<AtomicUsize>,
     state: Mutex<PoolState>,
     wake_cv: Condvar,
     done_lock: Mutex<()>,
@@ -84,9 +95,9 @@ impl CpuPool {
         let target_workers = max_threads.saturating_sub(1);
         let noop: &(dyn Fn(usize) + Sync) = &noop_task;
         let shared = Arc::new(PoolShared {
-            generation: AtomicUsize::new(0),
-            next_task: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(0),
+            generation: CachePadded(AtomicUsize::new(0)),
+            next_task: CachePadded(AtomicUsize::new(0)),
+            remaining: CachePadded(AtomicUsize::new(0)),
             state: Mutex::new(PoolState {
                 generation: 0,
                 func: noop as *const _,
