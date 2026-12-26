@@ -76,7 +76,7 @@ On `x86_64`, `cpu.rs` uses runtime CPUID detection (`avx2`, `fma`, `f16c`) witho
 `gemma4-rs` takes direct advantage of Gemma 4's built-in efficiency features:
 - **Zero-Copy Cross-Layer KV Sharing**: On `E2B` (20/35 layers) and `E4B` (18/42 layers), shared layers skip `k_proj`, `v_proj`, `k_norm`, `v_norm`, and KV-cache writes entirely, reading directly from the source layer's `LayerKvCache`. This cuts KV-cache memory by **~57% on E2B** and **~43% on E4B**.
 - **Sparse MoE Execution (`26B-A4B`)**: Only the `top_k_experts` (8 out of 128) selected by `Gemma4TextRouter` are evaluated per token, keeping active FLOPs at ~6.25% of total expert parameters.
-- **Last-Token-Only `lm_head`**: During prefill and decode (when `all_logits = false`), only the final token's hidden state is projected against the `262,144`-row vocabulary matrix, avoiding $O(\text{seq\_len} \times V \times d)$ wasted compute on prompt tokens.
+- **Last-Token-Only `lm_head`**: During prefill and decode (when `all_logits = false`), only the final token's hidden state is projected against the `262,144`-row vocabulary matrix, avoiding $O(\text{seq\textunderscore{}len} \times V \times d)$ wasted compute on prompt tokens.
 - **`attention_k_eq_v` (`26B-A4B`)**: Eliminates `v_proj` compute and weights on full-attention layers.
 
 - **Vision Padding-Patch Compaction**: Strips `(-1, -1)` padding patches before running the ViT encoder, cutting vision attention work by up to 2–3.5× on non-square images with bit-identical output.

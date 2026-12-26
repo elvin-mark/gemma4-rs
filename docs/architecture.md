@@ -190,7 +190,7 @@ sequenceDiagram
         D-->>T: Propose K draft tokens [d_1, ..., d_K] (--mtp-steps, default 4)
         T->>T: Verify [t_i, d_1, ..., d_K] in ONE parallel forward pass (m = K+1)
         Note over T: On CUDA: 8-token tiled GEMM + on-GPU greedy verify
-        T-->>K: Keep matching prefix (accepted + 1); truncate() on first mismatch
+        T-->>K: Keep matching prefix (accepted + 1), truncate() on first mismatch
     end
 ```
 Because verification checks exact greedy equivalence against the target model's logits at every position, output is **100% lossless** (token-for-token identical to standard autoregressive decoding).
