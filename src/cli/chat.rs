@@ -412,6 +412,9 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
     let mut pending_imgs: usize = 0;
     let mut pending_auds: usize = 0;
     let mut pending_media_tags = String::new();
+    // Exact token IDs of the active pure-text conversation so multi-turn KV prefix reuse
+    // never breaks due to BPE decode->re-encode drift (e.g. `\n`+`\n` merging into `\n\n`).
+    let mut session_tokens: Vec<u32> = Vec::new();
 
     if interactive {
         install_sigint_handler();
@@ -479,6 +482,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                 pending_media_tags.clear();
                 cache.clear();
                 cached_tokens.clear();
+                session_tokens.clear();
                 println!("{}", style.dim("Conversation reset."));
                 continue;
             }
@@ -504,6 +508,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                     removed += 1;
                 }
                 if removed > 0 {
+                    session_tokens.clear();
                     println!("{}", style.dim(&format!("Undid last turn ({removed} message(s)).")));
                 } else {
                     println!("{}", style.dim("Nothing to undo."));
@@ -515,6 +520,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                     history.pop();
                 }
                 if history.last().is_some_and(|m| m.role == "user") {
+                    session_tokens.clear();
                     retry_pending = true;
                     continue;
                 }
@@ -557,11 +563,17 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
             if let Some(arg) = trimmed.strip_prefix("/think ") {
                 match arg.trim().to_ascii_lowercase().as_str() {
                     "on" | "true" | "1" => {
-                        think_enabled = true;
+                        if !think_enabled {
+                            think_enabled = true;
+                            session_tokens.clear();
+                        }
                         println!("{}", style.dim("think = on"));
                     }
                     "off" | "false" | "0" => {
-                        think_enabled = false;
+                        if think_enabled {
+                            think_enabled = false;
+                            session_tokens.clear();
+                        }
                         println!("{}", style.dim("think = off"));
                     }
                     _ => println!("{}", style.red("Usage: /think [on|off]")),
@@ -578,6 +590,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
             if let Some(arg) = trimmed.strip_prefix("/system ") {
                 let text = arg.trim();
                 history.retain(|m| m.role != "system");
+                session_tokens.clear();
                 if text.is_empty() || text == "clear" {
                     system_prompt = None;
                     println!("{}", style.dim("System prompt cleared."));
@@ -589,8 +602,14 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                 continue;
             }
             if let Some(arg) = trimmed.strip_prefix("/set ") {
+                let prev_think = think_enabled;
                 match apply_set_command(arg, &mut params, &mut think_enabled) {
-                    Ok(msg) => println!("{}", style.dim(&msg)),
+                    Ok(msg) => {
+                        if think_enabled != prev_think {
+                            session_tokens.clear();
+                        }
+                        println!("{}", style.dim(&msg));
+                    }
                     Err(e) => println!("{}", style.red(&e)),
                 }
                 continue;
@@ -676,13 +695,50 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
             Some(content)
         };
 
+        let new_user_content = user_content.clone();
         if let Some(content) = user_content {
             history.push(make_msg("user", content, None));
         }
 
-        let prompt = format_gemma4_chat_prompt(&history, &[], None, think_enabled);
-        let raw_ids = tok.encode(&prompt, true);
-        let input_ids = expand_multimodal_tokens(&raw_ids, &model.config, &all_images, &all_audios);
+        let input_ids = if all_images.is_empty()
+            && all_audios.is_empty()
+            && !session_tokens.is_empty()
+            && new_user_content.is_some()
+        {
+            let content = new_user_content.as_deref().unwrap_or("");
+            let delta = format!("<|turn>user\n{content}<turn|>\n<|turn>model\n");
+            session_tokens.extend(tok.encode(&delta, false));
+            session_tokens.clone()
+        } else {
+            let prompt = format_gemma4_chat_prompt(&history, &[], None, think_enabled);
+            let raw_ids = tok.encode(&prompt, true);
+            if all_images.is_empty() && all_audios.is_empty() {
+                session_tokens = raw_ids.clone();
+            } else {
+                session_tokens.clear();
+            }
+            expand_multimodal_tokens(&raw_ids, &model.config, &all_images, &all_audios)
+        };
+
+        let reused_toks = if all_images.is_empty()
+            && all_audios.is_empty()
+            && cache.seq_len == cached_tokens.len()
+        {
+            let common = input_ids
+                .iter()
+                .zip(cached_tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(input_ids.len().saturating_sub(1));
+            if cache.can_truncate(common) {
+                common
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let prefill_new = input_ids.len().saturating_sub(reused_toks);
 
         clear_interrupt();
         let t0 = Instant::now();
@@ -798,12 +854,24 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                 let prefill_s = t1.duration_since(t0).as_secs_f64();
                 let decode_s = t1.elapsed().as_secs_f64();
                 let decode_toks = gen.len() - 1;
+                let prefill_label = if reused_toks > 0 {
+                    format!(
+                        "prefill {} new + {} cached ({:.1} t/s)",
+                        prefill_new,
+                        reused_toks,
+                        prefill_new as f64 / prefill_s.max(1e-6),
+                    )
+                } else {
+                    format!(
+                        "prefill {} tok ({:.1} t/s)",
+                        input_ids.len(),
+                        input_ids.len() as f64 / prefill_s.max(1e-6),
+                    )
+                };
                 eprintln!(
                     "{}",
                     style.dim(&format!(
-                        "  [prefill {} tok ({:.1} t/s) · decode {} tok ({:.1} t/s) · {:.2}s]",
-                        input_ids.len(),
-                        input_ids.len() as f64 / prefill_s.max(1e-6),
+                        "  [{prefill_label} · decode {} tok ({:.1} t/s) · {:.2}s]",
                         decode_toks,
                         decode_toks as f64 / decode_s.max(1e-6),
                         dt,
@@ -834,6 +902,10 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
         }
 
         if !reply.is_empty() || !reasoning.is_empty() {
+            if all_images.is_empty() && all_audios.is_empty() && !session_tokens.is_empty() {
+                session_tokens.extend_from_slice(&gen);
+                session_tokens.extend(tok.encode("<turn|>\n", false));
+            }
             history.push(make_msg(
                 "assistant",
                 reply,
@@ -843,6 +915,8 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                     Some(reasoning)
                 },
             ));
+        } else {
+            session_tokens.clear();
         }
     }
 
