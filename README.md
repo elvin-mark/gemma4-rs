@@ -59,6 +59,26 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 - [Inference Engine Internals](docs/engine-internals.md) (end-to-end pipeline & module walkthrough)
 - [Performance Engineering](docs/performance.md) (AVX2+FMA+F16C & ARM NEON CPU, CUDA Graphs & coalesced SMEM, Apple Metal, Vulkan shaders, benchmarks)
 
+## Install
+
+Install the `gemma4` CLI with a single command (Linux & macOS, `x86_64` & `arm64`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/elvin-mark/gemma4-rs/main/install.sh | sh
+```
+
+The installer checks for a prebuilt GitHub Release binary first and falls back to building from source (installing Rust via `rustup` if `cargo` isn't present). Since `gemma4-rs` has zero external Rust dependencies, source builds are fast and self-contained.
+
+Custom options can be passed via environment variables or flags (with `sh -s --`):
+
+```bash
+# Install into a custom directory and force a source build
+curl -fsSL https://raw.githubusercontent.com/elvin-mark/gemma4-rs/main/install.sh | sh -s -- --install-dir /usr/local/bin --from-source
+
+# Or using environment variables
+curl -fsSL https://raw.githubusercontent.com/elvin-mark/gemma4-rs/main/install.sh | GEMMA4_INSTALL_DIR="$HOME/.local/bin" GEMMA4_NO_RUSTUP=1 sh
+```
+
 ## Build
 
 Requires Rust 2021 toolchain. For Vulkan GPU compute shaders, `glslc` or `glslangValidator` is used at build time (automatically falls back to CPU if unavailable).
