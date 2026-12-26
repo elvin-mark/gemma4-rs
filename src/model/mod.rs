@@ -673,13 +673,8 @@ impl Gemma4Model {
             &self.backend,
         );
         let last = &hidden_out[(seq_len - 1) * hidden..seq_len * hidden];
-        let mut logits = self.backend.linear(last, &self.lm_head, None, 1);
-        if let Some(cap) = self.config.text_config.final_logit_softcapping {
-            for v in &mut logits {
-                *v = (*v / cap).tanh() * cap;
-            }
-        }
-        Ok(argmax(&logits))
+        // `tanh(x / cap) * cap` is strictly monotonic for cap > 0, so argmax is identical without softcap.
+        Ok(self.backend.argmax_linear(last, &self.lm_head))
     }
 
     /// True when this model is a bidirectional embedding model (e.g. `google/embeddinggemma-2`).

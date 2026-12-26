@@ -2,27 +2,62 @@
 //! and runtime-dispatched AVX2+FMA(+F16C) SIMD direct quantized GEMV/GEMM
 //! (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::formats::gguf::{dequantize_row, GgmlType};
 use crate::formats::safetensors::f16_to_f32;
 
+/// Detect physical CPU core count (avoiding SMT hyperthread contention on memory-bound GEMV),
+/// bounded by `available_parallelism()` so `taskset` / cgroup limits are always respected.
+pub fn default_cpu_threads() -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+            let mut cores = std::collections::HashSet::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if let Some(rest) = s.strip_prefix("cpu") {
+                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        let topo = entry.path().join("topology");
+                        if let (Ok(pkg), Ok(core)) = (
+                            std::fs::read_to_string(topo.join("physical_package_id")),
+                            std::fs::read_to_string(topo.join("core_id")),
+                        ) {
+                            cores.insert((pkg.trim().to_string(), core.trim().to_string()));
+                        }
+                    }
+                }
+            }
+            if !cores.is_empty() {
+                return cores.len().min(avail).max(1);
+            }
+        }
+    }
+    avail
+}
+
 // ============================================================================
-// Persistent Zero-Dependency Thread Pool (eliminates per-matmul OS thread spawns)
+// Persistent Zero-Dependency Thread Pool (lock-free & futex-free hot path)
 // ============================================================================
 
-struct PoolState {
-    generation: usize,
+#[derive(Clone, Copy)]
+struct PoolTask {
     func: *const (dyn Fn(usize) + Sync),
     num_tasks: usize,
     active_workers: usize,
 }
 
-// SAFETY: `PoolState.func` is only ever dereferenced by workers `0..active_workers`
-// for the exact `generation` in which the caller blocks until `remaining == 0`.
-unsafe impl Send for PoolState {}
-unsafe impl Sync for PoolState {}
+// SAFETY: `PoolTask.func` is written by the caller under `dispatch_lock` BEFORE
+// `generation.store(..., SeqCst)` and only dereferenced by workers `0..active_workers`
+// for that generation while `PoolWaitGuard` blocks until `remaining == 0`.
+unsafe impl Send for PoolTask {}
+unsafe impl Sync for PoolTask {}
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -39,12 +74,20 @@ struct PoolShared {
     generation: CachePadded<AtomicUsize>,
     next_task: CachePadded<AtomicUsize>,
     remaining: CachePadded<AtomicUsize>,
-    state: Mutex<PoolState>,
+    parked_workers: CachePadded<AtomicUsize>,
+    caller_parked: CachePadded<AtomicBool>,
+    has_panic: AtomicBool,
+    task: UnsafeCell<PoolTask>,
+    wake_lock: Mutex<()>,
     wake_cv: Condvar,
     done_lock: Mutex<()>,
     done_cv: Condvar,
     worker_panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
+
+// SAFETY: `task` is synchronized by `dispatch_lock` + `generation` (Release/Acquire/SeqCst)
+// and `remaining` (AcqRel) so no concurrent read/write ever occurs.
+unsafe impl Sync for PoolShared {}
 
 /// RAII guard that guarantees all active workers have finished dereferencing the caller's
 /// stack closure before `parallel_for` returns or unwinds on panic.
@@ -54,22 +97,24 @@ struct PoolWaitGuard<'a> {
 
 impl Drop for PoolWaitGuard<'_> {
     fn drop(&mut self) {
+        const CALLER_SPIN_ITERS: usize = 32_768;
         while self.shared.remaining.load(Ordering::Acquire) != 0 {
-            let mut spun = false;
-            for _ in 0..256 {
+            let mut done = false;
+            for _ in 0..CALLER_SPIN_ITERS {
                 std::hint::spin_loop();
                 if self.shared.remaining.load(Ordering::Acquire) == 0 {
-                    spun = true;
+                    done = true;
                     break;
                 }
             }
-            if !spun {
+            if !done {
                 let dg = self
                     .shared
                     .done_lock
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if self.shared.remaining.load(Ordering::Acquire) != 0 {
+                self.shared.caller_parked.store(true, Ordering::SeqCst);
+                if self.shared.remaining.load(Ordering::SeqCst) != 0 {
                     drop(
                         self.shared
                             .done_cv
@@ -77,6 +122,7 @@ impl Drop for PoolWaitGuard<'_> {
                             .unwrap_or_else(|e| e.into_inner()),
                     );
                 }
+                self.shared.caller_parked.store(false, Ordering::Release);
             }
         }
     }
@@ -98,12 +144,15 @@ impl CpuPool {
             generation: CachePadded(AtomicUsize::new(0)),
             next_task: CachePadded(AtomicUsize::new(0)),
             remaining: CachePadded(AtomicUsize::new(0)),
-            state: Mutex::new(PoolState {
-                generation: 0,
+            parked_workers: CachePadded(AtomicUsize::new(0)),
+            caller_parked: CachePadded(AtomicBool::new(false)),
+            has_panic: AtomicBool::new(false),
+            task: UnsafeCell::new(PoolTask {
                 func: noop as *const _,
                 num_tasks: 0,
                 active_workers: 0,
             }),
+            wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
             done_lock: Mutex::new(()),
             done_cv: Condvar::new(),
@@ -117,41 +166,49 @@ impl CpuPool {
             let res = std::thread::Builder::new()
                 .name(format!("gemma4-cpu-{worker_id}"))
                 .spawn(move || {
+                    const WORKER_SPIN_ITERS: usize = 32_768;
                     let mut seen_gen = 0usize;
                     loop {
-                        // Brief spin before parking so back-to-back matmuls wake in ~1 us
-                        if sh.generation.load(Ordering::Acquire) == seen_gen {
-                            for _ in 0..256 {
+                        let mut cur_gen = sh.generation.load(Ordering::Acquire);
+                        if cur_gen == seen_gen {
+                            for _ in 0..WORKER_SPIN_ITERS {
                                 std::hint::spin_loop();
-                                if sh.generation.load(Ordering::Acquire) != seen_gen {
+                                cur_gen = sh.generation.load(Ordering::Acquire);
+                                if cur_gen != seen_gen {
                                     break;
                                 }
                             }
                         }
-
-                        // Atomically claim the next generation together with its task snapshot.
-                        // Because `seen_gen` is updated to `guard.generation` under the same lock,
-                        // no worker can ever execute the same generation twice or miss a generation.
-                        let (func_ptr, num_tasks, active_workers) = {
-                            let mut guard = sh.state.lock().unwrap_or_else(|e| e.into_inner());
-                            while guard.generation == seen_gen {
+                        if cur_gen == seen_gen {
+                            let mut guard =
+                                sh.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            sh.parked_workers.fetch_add(1, Ordering::SeqCst);
+                            loop {
+                                cur_gen = sh.generation.load(Ordering::SeqCst);
+                                if cur_gen != seen_gen {
+                                    break;
+                                }
                                 guard = sh.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }
-                            seen_gen = guard.generation;
-                            (guard.func, guard.num_tasks, guard.active_workers)
-                        };
+                            sh.parked_workers.fetch_sub(1, Ordering::Release);
+                        }
+                        seen_gen = cur_gen;
 
-                        if worker_id < active_workers {
+                        // SAFETY: `task` was written before `generation.store(cur_gen, SeqCst)`
+                        // and remains immutable until all active workers decrement `remaining`.
+                        let task = unsafe { *sh.task.get() };
+
+                        if worker_id < task.active_workers {
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 loop {
                                     let idx = sh.next_task.fetch_add(1, Ordering::Relaxed);
-                                    if idx >= num_tasks {
+                                    if idx >= task.num_tasks {
                                         break;
                                     }
                                     // SAFETY: Caller holds `dispatch_lock` and `PoolWaitGuard`
                                     // blocks until `remaining == 0` even on unwind.
                                     unsafe {
-                                        (*func_ptr)(idx);
+                                        (*task.func)(idx);
                                     }
                                 }
                             }));
@@ -161,8 +218,11 @@ impl CpuPool {
                                 if slot.is_none() {
                                     *slot = Some(payload);
                                 }
+                                sh.has_panic.store(true, Ordering::Release);
                             }
-                            if sh.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            if sh.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+                                && sh.caller_parked.load(Ordering::SeqCst)
+                            {
                                 let _g = sh.done_lock.lock().unwrap_or_else(|e| e.into_inner());
                                 sh.done_cv.notify_one();
                             }
@@ -199,12 +259,13 @@ impl CpuPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        // Clear any leftover panic slot before launching the new generation.
-        *self
-            .shared
-            .worker_panic
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        if self.shared.has_panic.swap(false, Ordering::AcqRel) {
+            *self
+                .shared
+                .worker_panic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
 
         // Erase lifetime for the duration of this synchronized call only.
         let trait_obj: &(dyn Fn(usize) + Sync) = &f;
@@ -221,15 +282,23 @@ impl CpuPool {
             shared: &self.shared,
         };
 
-        // Atomically publish task snapshot + generation and wake parked workers
-        {
-            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let next_gen = st.generation + 1;
-            st.generation = next_gen;
-            st.func = func_ptr;
-            st.num_tasks = num_tasks;
-            st.active_workers = active_workers;
-            self.shared.generation.store(next_gen, Ordering::Release);
+        // Publish task snapshot lock-free; only touch wake_lock/wake_cv if any worker parked.
+        // SAFETY: Holding `dispatch_lock` and previous generation finished (`remaining == 0`).
+        unsafe {
+            *self.shared.task.get() = PoolTask {
+                func: func_ptr,
+                num_tasks,
+                active_workers,
+            };
+        }
+        let next_gen = self.shared.generation.load(Ordering::Relaxed) + 1;
+        self.shared.generation.store(next_gen, Ordering::SeqCst);
+        if self.shared.parked_workers.load(Ordering::SeqCst) > 0 {
+            let _g = self
+                .shared
+                .wake_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.shared.wake_cv.notify_all();
         }
 
@@ -245,26 +314,23 @@ impl CpuPool {
         // Wait for all active workers to finish before rethrowing any worker panic.
         drop(wait_guard);
 
-        if let Some(payload) = self
-            .shared
-            .worker_panic
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            std::panic::resume_unwind(payload);
+        if self.shared.has_panic.swap(false, Ordering::AcqRel) {
+            if let Some(payload) = self
+                .shared
+                .worker_panic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                std::panic::resume_unwind(payload);
+            }
         }
     }
 }
 
 fn global_pool() -> &'static CpuPool {
     static POOL: OnceLock<CpuPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let max_t = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        CpuPool::new(max_t)
-    })
+    POOL.get_or_init(|| CpuPool::new(default_cpu_threads()))
 }
 
 /// Run `f(task_idx)` for `0..num_tasks` across up to `threads` persistent worker threads.
@@ -498,6 +564,281 @@ pub fn matmul_nt_quantized(
     });
 
     out
+}
+
+/// Fused CPU `act(x * gate^T) * (x * up^T)` for quantized single-token (`m == 1`) MLP decode.
+/// Quantizes `x` once and runs gate, up, and GeGLU/SiLU in a single `parallel_for` dispatch,
+/// eliminating 1 barrier, 1 quantization, 2 intermediate heap allocations, and single-threaded GeGLU.
+#[allow(clippy::too_many_arguments)]
+pub fn mlp_gate_up_geglu_quantized(
+    x: &[f32],
+    gate_raw: &[u8],
+    up_raw: &[u8],
+    ggml_type: GgmlType,
+    inter: usize,
+    k: usize,
+    is_silu: bool,
+    num_threads: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; inter];
+    if inter == 0 || k == 0 {
+        return out;
+    }
+    let row_bytes = ggml_type.row_bytes(k);
+    let work = inter * k * 2;
+    let threads = if work >= 32_768 && num_threads > 1 {
+        num_threads.min(inter)
+    } else {
+        1
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let q_input: Option<QuantizedInputQ8> = if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
+        && k.is_multiple_of(32)
+        && matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0)
+    {
+        Some(quantize_inputs_q8_0(x, 1, k, ggml_type == GgmlType::Q4_0))
+    } else {
+        None
+    };
+
+    let num_chunks = if threads <= 1 {
+        1
+    } else {
+        (threads * 4).min(inter.div_ceil(16)).max(threads).min(inter)
+    };
+    let cols_per_chunk = inter.div_ceil(num_chunks);
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+
+    parallel_for(num_chunks, threads, |chunk_idx| {
+        let col_start = chunk_idx * cols_per_chunk;
+        if col_start >= inter {
+            return;
+        }
+        let col_end = (col_start + cols_per_chunk).min(inter);
+        let chunk_len = col_end - col_start;
+        let mut gate_buf = vec![0.0f32; chunk_len];
+        let mut up_buf = vec![0.0f32; chunk_len];
+        let g_base = &gate_raw[col_start * row_bytes..col_end * row_bytes];
+        let u_base = &up_raw[col_start * row_bytes..col_end * row_bytes];
+        unsafe {
+            let mut handled = false;
+            #[cfg(target_arch = "x86_64")]
+            if let Some(ref qi) = q_input {
+                match ggml_type {
+                    GgmlType::Q4_0 => {
+                        matvec_q4_0_q8_0_avx2_f16c(
+                            qi,
+                            g_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            gate_buf.as_mut_ptr(),
+                        );
+                        matvec_q4_0_q8_0_avx2_f16c(
+                            qi,
+                            u_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            up_buf.as_mut_ptr(),
+                        );
+                        handled = true;
+                    }
+                    GgmlType::Q8_0 => {
+                        matvec_q8_0_q8_0_avx2_f16c(
+                            qi,
+                            g_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            gate_buf.as_mut_ptr(),
+                        );
+                        matvec_q8_0_q8_0_avx2_f16c(
+                            qi,
+                            u_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            up_buf.as_mut_ptr(),
+                        );
+                        handled = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !handled {
+                matmul_nt_quantized_cols(
+                    x,
+                    g_base,
+                    ggml_type,
+                    row_bytes,
+                    1,
+                    chunk_len,
+                    k,
+                    0,
+                    chunk_len,
+                    gate_buf.as_mut_ptr(),
+                );
+                matmul_nt_quantized_cols(
+                    x,
+                    u_base,
+                    ggml_type,
+                    row_bytes,
+                    1,
+                    chunk_len,
+                    k,
+                    0,
+                    chunk_len,
+                    up_buf.as_mut_ptr(),
+                );
+            }
+            let ptr = out_ptr;
+            if is_silu {
+                for i in 0..chunk_len {
+                    *ptr.0.add(col_start + i) = silu(gate_buf[i]) * up_buf[i];
+                }
+            } else {
+                for i in 0..chunk_len {
+                    *ptr.0.add(col_start + i) = gelu_pytorch_tanh(gate_buf[i]) * up_buf[i];
+                }
+            }
+        }
+    });
+
+    out
+}
+
+/// Fused CPU `argmax(x * W^T)` for single-token greedy `lm_head` decode.
+/// Eliminates the 1 MB logits allocation/write and the second pass over 262K vocab entries.
+pub fn argmax_matvec_quantized(
+    x: &[f32],
+    b_raw: &[u8],
+    ggml_type: GgmlType,
+    n: usize,
+    k: usize,
+    num_threads: usize,
+) -> u32 {
+    if n == 0 || k == 0 {
+        return 0;
+    }
+    let row_bytes = ggml_type.row_bytes(k);
+    let threads = if n * k >= 32_768 && num_threads > 1 {
+        num_threads.min(n)
+    } else {
+        1
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let q_input: Option<QuantizedInputQ8> = if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
+        && k.is_multiple_of(32)
+        && matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0)
+    {
+        Some(quantize_inputs_q8_0(x, 1, k, ggml_type == GgmlType::Q4_0))
+    } else {
+        None
+    };
+
+    let num_chunks = if threads <= 1 {
+        1
+    } else {
+        (threads * 4).min(n.div_ceil(256)).max(threads).min(n)
+    };
+    #[derive(Clone, Copy)]
+    struct SyncBestPtr(*mut (f32, u32));
+    unsafe impl Send for SyncBestPtr {}
+    unsafe impl Sync for SyncBestPtr {}
+
+    let cols_per_chunk = n.div_ceil(num_chunks);
+    let mut chunk_best = vec![(f32::NEG_INFINITY, 0u32); num_chunks];
+    let best_ptr = SyncBestPtr(chunk_best.as_mut_ptr());
+
+    parallel_for(num_chunks, threads, |chunk_idx| {
+        let col_start = chunk_idx * cols_per_chunk;
+        if col_start >= n {
+            return;
+        }
+        let col_end = (col_start + cols_per_chunk).min(n);
+        let mut local_best_val = f32::NEG_INFINITY;
+        let mut local_best_idx = col_start as u32;
+        let mut tile_buf = [0.0f32; 256];
+        let mut cur = col_start;
+        while cur < col_end {
+            let tile_len = (col_end - cur).min(256);
+            let w_tile = &b_raw[cur * row_bytes..(cur + tile_len) * row_bytes];
+            unsafe {
+                let mut handled = false;
+                #[cfg(target_arch = "x86_64")]
+                if let Some(ref qi) = q_input {
+                    match ggml_type {
+                        GgmlType::Q4_0 => {
+                            matvec_q4_0_q8_0_avx2_f16c(
+                                qi,
+                                w_tile,
+                                row_bytes,
+                                0,
+                                tile_len,
+                                tile_buf.as_mut_ptr(),
+                            );
+                            handled = true;
+                        }
+                        GgmlType::Q8_0 => {
+                            matvec_q8_0_q8_0_avx2_f16c(
+                                qi,
+                                w_tile,
+                                row_bytes,
+                                0,
+                                tile_len,
+                                tile_buf.as_mut_ptr(),
+                            );
+                            handled = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !handled {
+                    matmul_nt_quantized_cols(
+                        x,
+                        w_tile,
+                        ggml_type,
+                        row_bytes,
+                        1,
+                        tile_len,
+                        k,
+                        0,
+                        tile_len,
+                        tile_buf.as_mut_ptr(),
+                    );
+                }
+            }
+            for (i, &v) in tile_buf[..tile_len].iter().enumerate() {
+                if v > local_best_val {
+                    local_best_val = v;
+                    local_best_idx = (cur + i) as u32;
+                }
+            }
+            cur += tile_len;
+        }
+        let bp = best_ptr;
+        // SAFETY: Each `chunk_idx` writes its own disjoint slot in `chunk_best`.
+        unsafe {
+            *bp.0.add(chunk_idx) = (local_best_val, local_best_idx);
+        }
+    });
+
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_idx = 0u32;
+    for &(v, idx) in &chunk_best {
+        if v > best_val || (v == best_val && idx < best_idx) {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    best_idx
 }
 
 #[allow(clippy::too_many_arguments)]

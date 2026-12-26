@@ -343,9 +343,7 @@ impl WeightMatrix {
 
 impl Backend {
     pub fn new(pref: DevicePreference) -> Result<Self> {
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
+        let num_threads = cpu::default_cpu_threads();
         match pref {
             DevicePreference::Cpu => Ok(Backend::Cpu { num_threads }),
             DevicePreference::Cuda => Ok(Backend::Cuda(Arc::new(CudaBackend::new()?))),
@@ -667,10 +665,66 @@ impl Backend {
                 }
             }
         }
+        if let Backend::Cpu { num_threads } = self {
+            if m == 1 {
+                if let (
+                    WeightStorage::Quantized {
+                        ggml_type: gqt,
+                        data: gd,
+                    },
+                    WeightStorage::Quantized {
+                        ggml_type: uqt,
+                        data: ud,
+                    },
+                ) = (&gate_w.storage, &up_w.storage)
+                {
+                    if gqt == uqt {
+                        let gated = cpu::mlp_gate_up_geglu_quantized(
+                            x,
+                            gd,
+                            ud,
+                            *gqt,
+                            gate_w.out_features,
+                            gate_w.in_features,
+                            is_silu,
+                            *num_threads,
+                        );
+                        return self.linear(&gated, down_w, None, 1);
+                    }
+                }
+            }
+        }
         let gate = self.linear(x, gate_w, None, m);
         let up = self.linear(x, up_w, None, m);
         let gated = self.geglu(&gate, &up, is_silu);
         self.linear(&gated, down_w, None, m)
+    }
+
+    /// Fused `argmax(x * w^T)` for single-token greedy decode (`m == 1`).
+    /// On quantized CPU weights, avoids allocating and scanning the full `[vocab]` logits buffer.
+    pub fn argmax_linear(&self, x: &[f32], w: &WeightMatrix) -> u32 {
+        if let Backend::Cpu { num_threads } = self {
+            if let WeightStorage::Quantized { ggml_type, data } = &w.storage {
+                return cpu::argmax_matvec_quantized(
+                    x,
+                    data,
+                    *ggml_type,
+                    w.out_features,
+                    w.in_features,
+                    *num_threads,
+                );
+            }
+        }
+        let logits = self.linear(x, w, None, 1);
+        let mut best_idx = 0u32;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = i as u32;
+            }
+        }
+        best_idx
     }
 
     /// Fused MoE top-K expert block for a single token (`x_tok: [hidden]`).
