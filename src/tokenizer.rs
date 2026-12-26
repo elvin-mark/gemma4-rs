@@ -577,7 +577,7 @@ pub fn format_chat_prompt(messages: &[(String, String)]) -> String {
         };
         prompt.push_str(&format!("<|turn>{gemma_role}\n{content}<turn|>\n"));
     }
-    prompt.push_str("<|turn>model\n<|channel>thought\n<channel|>");
+    prompt.push_str("<|turn>model\n");
     prompt
 }
 

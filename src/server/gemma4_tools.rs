@@ -237,11 +237,7 @@ pub fn format_gemma4_chat_prompt(
         }
     }
 
-    if enable_thinking {
-        prompt.push_str("<|turn>model\n");
-    } else {
-        prompt.push_str("<|turn>model\n<|channel>thought\n<channel|>");
-    }
+    prompt.push_str("<|turn>model\n");
     prompt
 }
 
@@ -896,6 +892,23 @@ mod tests {
         );
         assert!(prompt.contains("<|tool_response>response:read_file{result:<|\"|>[package]\nname = \"gemma4-rs\"<|\"|>}<tool_response|>"));
         assert!(prompt.ends_with("<|turn>model\n"));
+
+        // Non-thinking mode must omit `<|think|>` and end cleanly with `<|turn>model\n`
+        // (matching the official Gemma 4 canonical chat template).
+        let no_think = format_gemma4_chat_prompt(
+            &[ChatMessage {
+                role: "user".into(),
+                content: "hello".into(),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: vec![],
+            }],
+            &[],
+            None,
+            false,
+        );
+        assert_eq!(no_think, "<|turn>user\nhello<turn|>\n<|turn>model\n");
     }
 
     #[test]
