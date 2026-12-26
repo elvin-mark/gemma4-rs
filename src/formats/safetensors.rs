@@ -149,10 +149,25 @@ impl SafeTensors {
                 .get("weight_map")
                 .and_then(|v| v.as_object())
                 .ok_or_else(|| Error::Safetensors("missing weight_map in index.json".into()))?;
-            let mut shard_files: Vec<PathBuf> = weight_map
-                .values()
-                .filter_map(|v| v.as_str().map(|s| dir.join(s)))
-                .collect();
+            let mut shard_files: Vec<PathBuf> = Vec::new();
+            for v in weight_map.values() {
+                if let Some(s) = v.as_str() {
+                    let rel = Path::new(s);
+                    if rel.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    }) {
+                        return Err(Error::Safetensors(format!(
+                            "unsafe shard path in index.json: {s}"
+                        )));
+                    }
+                    shard_files.push(dir.join(rel));
+                }
+            }
             shard_files.sort();
             shard_files.dedup();
             return Self::load_files(&shard_files);
@@ -190,8 +205,11 @@ impl SafeTensors {
                     "file too small for header length".into(),
                 ));
             }
-            let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-            let data_start = 8 + header_len;
+            let header_len = usize::try_from(u64::from_le_bytes(bytes[0..8].try_into().unwrap()))
+                .map_err(|_| Error::Safetensors("header_len overflow".into()))?;
+            let data_start = 8usize
+                .checked_add(header_len)
+                .ok_or_else(|| Error::Safetensors("header_len exceeds file size".into()))?;
             if data_start > bytes.len() {
                 return Err(Error::Safetensors("header_len exceeds file size".into()));
             }
@@ -239,9 +257,23 @@ impl SafeTensors {
                 let end = offsets[1]
                     .as_usize()
                     .ok_or_else(|| Error::Safetensors(format!("invalid end offset for {name}")))?;
-                if data_start + end > bytes.len() || start > end {
+                let end_abs = data_start.checked_add(end).ok_or_else(|| {
+                    Error::Safetensors(format!("data_offsets overflow for {name}"))
+                })?;
+                if end_abs > bytes.len() || start > end {
                     return Err(Error::Safetensors(format!(
                         "out-of-bounds data_offsets for {name}"
+                    )));
+                }
+                let expected_bytes = shape
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .and_then(|numel| numel.checked_mul(dtype.byte_size()))
+                    .ok_or_else(|| Error::Safetensors(format!("shape byte_size overflow for {name}")))?;
+                if end - start != expected_bytes {
+                    return Err(Error::Safetensors(format!(
+                        "tensor {name} byte size {} does not match shape*dtype {expected_bytes}",
+                        end - start
                     )));
                 }
                 tensors.insert(

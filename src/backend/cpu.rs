@@ -32,6 +32,43 @@ struct PoolShared {
     wake_cv: Condvar,
     done_lock: Mutex<()>,
     done_cv: Condvar,
+    worker_panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+/// RAII guard that guarantees all active workers have finished dereferencing the caller's
+/// stack closure before `parallel_for` returns or unwinds on panic.
+struct PoolWaitGuard<'a> {
+    shared: &'a PoolShared,
+}
+
+impl Drop for PoolWaitGuard<'_> {
+    fn drop(&mut self) {
+        while self.shared.remaining.load(Ordering::Acquire) != 0 {
+            let mut spun = false;
+            for _ in 0..256 {
+                std::hint::spin_loop();
+                if self.shared.remaining.load(Ordering::Acquire) == 0 {
+                    spun = true;
+                    break;
+                }
+            }
+            if !spun {
+                let dg = self
+                    .shared
+                    .done_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if self.shared.remaining.load(Ordering::Acquire) != 0 {
+                    drop(
+                        self.shared
+                            .done_cv
+                            .wait(dg)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                }
+            }
+        }
+    }
 }
 
 struct CpuPool {
@@ -44,7 +81,7 @@ fn noop_task(_: usize) {}
 
 impl CpuPool {
     fn new(max_threads: usize) -> Self {
-        let num_workers = max_threads.saturating_sub(1);
+        let target_workers = max_threads.saturating_sub(1);
         let noop: &(dyn Fn(usize) + Sync) = &noop_task;
         let shared = Arc::new(PoolShared {
             generation: AtomicUsize::new(0),
@@ -59,11 +96,14 @@ impl CpuPool {
             wake_cv: Condvar::new(),
             done_lock: Mutex::new(()),
             done_cv: Condvar::new(),
+            worker_panic: Mutex::new(None),
         });
 
-        for worker_id in 0..num_workers {
+        let mut spawned_workers = 0usize;
+        for _ in 0..target_workers {
+            let worker_id = spawned_workers;
             let sh = Arc::clone(&shared);
-            let _ = std::thread::Builder::new()
+            let res = std::thread::Builder::new()
                 .name(format!("gemma4-cpu-{worker_id}"))
                 .spawn(move || {
                     let mut seen_gen = 0usize;
@@ -82,36 +122,49 @@ impl CpuPool {
                         // Because `seen_gen` is updated to `guard.generation` under the same lock,
                         // no worker can ever execute the same generation twice or miss a generation.
                         let (func_ptr, num_tasks, active_workers) = {
-                            let mut guard = sh.state.lock().unwrap();
+                            let mut guard = sh.state.lock().unwrap_or_else(|e| e.into_inner());
                             while guard.generation == seen_gen {
-                                guard = sh.wake_cv.wait(guard).unwrap();
+                                guard = sh.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }
                             seen_gen = guard.generation;
                             (guard.func, guard.num_tasks, guard.active_workers)
                         };
 
                         if worker_id < active_workers {
-                            loop {
-                                let idx = sh.next_task.fetch_add(1, Ordering::Relaxed);
-                                if idx >= num_tasks {
-                                    break;
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                loop {
+                                    let idx = sh.next_task.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= num_tasks {
+                                        break;
+                                    }
+                                    // SAFETY: Caller holds `dispatch_lock` and `PoolWaitGuard`
+                                    // blocks until `remaining == 0` even on unwind.
+                                    unsafe {
+                                        (*func_ptr)(idx);
+                                    }
                                 }
-                                // SAFETY: Caller holds `dispatch_lock` and blocks until `remaining == 0`.
-                                unsafe {
-                                    (*func_ptr)(idx);
+                            }));
+                            if let Err(payload) = res {
+                                let mut slot =
+                                    sh.worker_panic.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(payload);
                                 }
                             }
                             if sh.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                let _g = sh.done_lock.lock().unwrap();
+                                let _g = sh.done_lock.lock().unwrap_or_else(|e| e.into_inner());
                                 sh.done_cv.notify_one();
                             }
                         }
                     }
                 });
+            if res.is_ok() {
+                spawned_workers += 1;
+            }
         }
 
         Self {
-            num_workers,
+            num_workers: spawned_workers,
             shared,
             dispatch_lock: Mutex::new(()),
         }
@@ -130,7 +183,17 @@ impl CpuPool {
         }
 
         let active_workers = use_threads - 1;
-        let _dispatch = self.dispatch_lock.lock().unwrap();
+        let _dispatch = self
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Clear any leftover panic slot before launching the new generation.
+        *self
+            .shared
+            .worker_panic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         // Erase lifetime for the duration of this synchronized call only.
         let trait_obj: &(dyn Fn(usize) + Sync) = &f;
@@ -141,9 +204,15 @@ impl CpuPool {
             .remaining
             .store(active_workers, Ordering::Release);
 
+        // Guard MUST be constructed before publishing the work so any panic on the caller
+        // thread still waits for all active workers to finish before `f` is dropped.
+        let wait_guard = PoolWaitGuard {
+            shared: &self.shared,
+        };
+
         // Atomically publish task snapshot + generation and wake parked workers
         {
-            let mut st = self.shared.state.lock().unwrap();
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let next_gen = st.generation + 1;
             st.generation = next_gen;
             st.func = func_ptr;
@@ -162,22 +231,17 @@ impl CpuPool {
             f(idx);
         }
 
-        // Wait for all active workers to finish
-        while self.shared.remaining.load(Ordering::Acquire) != 0 {
-            let mut spun = false;
-            for _ in 0..256 {
-                std::hint::spin_loop();
-                if self.shared.remaining.load(Ordering::Acquire) == 0 {
-                    spun = true;
-                    break;
-                }
-            }
-            if !spun {
-                let dg = self.shared.done_lock.lock().unwrap();
-                if self.shared.remaining.load(Ordering::Acquire) != 0 {
-                    drop(self.shared.done_cv.wait(dg).unwrap());
-                }
-            }
+        // Wait for all active workers to finish before rethrowing any worker panic.
+        drop(wait_guard);
+
+        if let Some(payload) = self
+            .shared
+            .worker_panic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            std::panic::resume_unwind(payload);
         }
     }
 }
@@ -1998,10 +2062,18 @@ unsafe fn matvec_nt_avx2(x: &[f32], w: &[f32], out: &mut [f32], n: usize, k: usi
     }
 }
 
+#[cfg(target_arch = "x86")]
+use std::arch::x86::__m256 as ArchM256;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::__m256 as ArchM256;
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+unsafe fn hsum256_ps(v: ArchM256) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
     let hi = _mm256_extractf128_ps(v, 1);
     let lo = _mm256_castps256_ps128(v);
@@ -2184,13 +2256,13 @@ unsafe fn matvec_bf16_neon(
     let x_ptr = x.as_ptr();
     let k8 = k & !7;
     for col in col_start..col_end {
-        let w = b_raw.as_ptr().add(col * row_bytes) as *const u16;
+        let w_u8 = b_raw.as_ptr().add(col * row_bytes);
         let mut acc0 = vdupq_n_f32(0.0);
         let mut acc1 = vdupq_n_f32(0.0);
         let mut i = 0;
         while i < k8 {
-            let u0 = vld1_u16(w.add(i));
-            let u1 = vld1_u16(w.add(i + 4));
+            let u0 = vreinterpret_u16_u8(vld1_u8(w_u8.add(i * 2)));
+            let u1 = vreinterpret_u16_u8(vld1_u8(w_u8.add((i + 4) * 2)));
             let f0 = vreinterpretq_f32_u32(vshll_n_u16(u0, 16));
             let f1 = vreinterpretq_f32_u32(vshll_n_u16(u1, 16));
             acc0 = vfmaq_f32(acc0, f0, vld1q_f32(x_ptr.add(i)));
@@ -2199,7 +2271,8 @@ unsafe fn matvec_bf16_neon(
         }
         let mut s = vaddvq_f32(vaddq_f32(acc0, acc1));
         while i < k {
-            s += bf16_to_f32(*w.add(i)) * *x_ptr.add(i);
+            let bits = u16::from_le_bytes([*w_u8.add(i * 2), *w_u8.add(i * 2 + 1)]);
+            s += f32::from_bits((bits as u32) << 16) * *x_ptr.add(i);
             i += 1;
         }
         *out_ptr.add(col) = s;
@@ -2209,6 +2282,9 @@ unsafe fn matvec_bf16_neon(
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
     let n = a.len();
     let n8 = n & !7;
@@ -2257,6 +2333,9 @@ pub fn axpy_f32(dst: &mut [f32], src: &[f32], scale: f32) {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn axpy_f32_avx2(dst: &mut [f32], src: &[f32], scale: f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
     let n = dst.len();
     let n8 = n & !7;
@@ -2743,5 +2822,27 @@ mod tests {
             });
             assert_eq!(sum.load(Ordering::SeqCst), tasks * (tasks + 1) / 2);
         }
+    }
+
+    #[test]
+    fn thread_pool_recovers_cleanly_from_panics() {
+        // Trigger a panic inside a task (may run on caller or worker thread) and verify
+        // no UAF/deadlock occurs and subsequent parallel_for calls succeed.
+        for panic_idx in [0usize, 1, 7] {
+            let res = std::panic::catch_unwind(|| {
+                parallel_for(16, 4, |i| {
+                    if i == panic_idx {
+                        panic!("intentional test panic at {i}");
+                    }
+                });
+            });
+            assert!(res.is_err());
+        }
+
+        let sum = AtomicUsize::new(0);
+        parallel_for(32, 4, |i| {
+            sum.fetch_add(i + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::SeqCst), 32 * 33 / 2);
     }
 }

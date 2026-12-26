@@ -42,7 +42,24 @@ struct ObjcFns {
     objc_getClass: unsafe extern "C" fn(*const c_char) -> Class,
     sel_registerName: unsafe extern "C" fn(*const c_char) -> Sel,
     objc_msgSend: *const c_void,
+    objc_autoreleasePoolPush: unsafe extern "C" fn() -> *mut c_void,
+    objc_autoreleasePoolPop: unsafe extern "C" fn(*mut c_void),
     mtl_create_default_device: unsafe extern "C" fn() -> Id,
+}
+
+/// RAII Objective-C autorelease pool guard so autoreleased `MTLCommandBuffer` /
+/// `MTLComputeCommandEncoder` objects are drained after every Metal dispatch.
+struct AutoreleasePoolGuard<'a> {
+    fns: &'a ObjcFns,
+    pool: *mut c_void,
+}
+
+impl Drop for AutoreleasePoolGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            (self.fns.objc_autoreleasePoolPop)(self.pool);
+        }
+    }
 }
 
 unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Result<T> {
@@ -87,6 +104,8 @@ impl ObjcFns {
             objc_getClass: load_sym(objc, "objc_getClass")?,
             sel_registerName: load_sym(objc, "sel_registerName")?,
             objc_msgSend: msg_send_ptr,
+            objc_autoreleasePoolPush: load_sym(objc, "objc_autoreleasePoolPush")?,
+            objc_autoreleasePoolPop: load_sym(objc, "objc_autoreleasePoolPop")?,
             mtl_create_default_device: load_sym(metal, "MTLCreateSystemDefaultDevice")?,
         })
     }
@@ -106,6 +125,12 @@ impl ObjcFns {
     #[inline]
     unsafe fn msg0(&self, obj: Id, sel: Sel) -> Id {
         let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(self.objc_msgSend);
+        f(obj, sel)
+    }
+
+    #[inline]
+    unsafe fn msg0_usize(&self, obj: Id, sel: Sel) -> usize {
+        let f: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(self.objc_msgSend);
         f(obj, sel)
     }
 
@@ -436,6 +461,18 @@ impl MetalBackend {
 
             let pso_matmul_f32 = make_pso("matmul_f32")?;
             let pso_matvec_f32 = make_pso("matvec_f32")?;
+            let simd_width = fns.msg0_usize(pso_matvec_f32, fns.sel("threadExecutionWidth"));
+            if simd_width != 32 {
+                fns.release(pso_matvec_f32);
+                fns.release(pso_matmul_f32);
+                fns.release(library);
+                fns.release(queue);
+                fns.release(device);
+                fns.msg0_void(pool, fns.sel("drain"));
+                return Err(Error::Backend(format!(
+                    "Metal GPU threadExecutionWidth={simd_width} != 32 is not supported by simdgroup_sum kernels"
+                )));
+            }
             let pso_matvec_quant = make_pso("matvec_quant")?;
             let pso_matvec_q4_0_batch = make_pso("matvec_q4_0_batch")?;
             let pso_matvec_q8_0_batch = make_pso("matvec_q8_0_batch")?;
@@ -578,7 +615,12 @@ impl MetalBackend {
         Ok(slot.as_ref().unwrap())
     }
 
-    unsafe fn begin_cmd(&self) -> Result<(Id, Id)> {
+    unsafe fn begin_cmd(&self) -> Result<(AutoreleasePoolGuard<'_>, Id, Id)> {
+        let pool = (self.handle.fns.objc_autoreleasePoolPush)();
+        let guard = AutoreleasePoolGuard {
+            fns: &self.handle.fns,
+            pool,
+        };
         let cmd = self.handle.fns.msg0(self.handle.queue, self.sel_cmd_buf);
         if cmd.is_null() {
             return Err(Error::Backend("Metal commandBuffer failed".into()));
@@ -587,7 +629,7 @@ impl MetalBackend {
         if enc.is_null() {
             return Err(Error::Backend("Metal computeCommandEncoder failed".into()));
         }
-        Ok((cmd, enc))
+        Ok((guard, cmd, enc))
     }
 
     unsafe fn finish_cmd(&self, cmd: Id, enc: Id) {
@@ -612,7 +654,7 @@ impl MetalBackend {
         let y_buf = self.ensure_scratch(s1, m * n * 4)?;
         unsafe {
             ptr::copy_nonoverlapping(x.as_ptr() as *const u8, x_buf.contents_mut(), x.len() * 4);
-            let (cmd, enc) = self.begin_cmd()?;
+            let (_pool, cmd, enc) = self.begin_cmd()?;
             let dims = [m as u32, n as u32, k as u32, 0u32];
             if m == 1 {
                 self.handle
@@ -702,13 +744,14 @@ impl MetalBackend {
         qtype_id: u32,
         row_bytes: usize,
     ) -> Result<Vec<f32>> {
+        validate_metal_qtype(qtype_id)?;
         let mut sc = self.scratch.lock().unwrap();
         let [s0, s1, ..] = &mut sc.slots;
         let x_buf = self.ensure_scratch(s0, x.len() * 4)?;
         let y_buf = self.ensure_scratch(s1, m * n * 4)?;
         unsafe {
             ptr::copy_nonoverlapping(x.as_ptr() as *const u8, x_buf.contents_mut(), x.len() * 4);
-            let (cmd, enc) = self.begin_cmd()?;
+            let (_pool, cmd, enc) = self.begin_cmd()?;
             let params = [
                 m as u32,
                 n as u32,
@@ -815,6 +858,8 @@ impl MetalBackend {
         hidden: usize,
         is_silu: bool,
     ) -> Result<Vec<f32>> {
+        validate_metal_qtype(gate_qtype)?;
+        validate_metal_qtype(down_qtype)?;
         let mut sc = self.scratch.lock().unwrap();
         let [s0, s1, s2, ..] = &mut sc.slots;
         let x_buf = self.ensure_scratch(s0, x.len() * 4)?;
@@ -822,7 +867,7 @@ impl MetalBackend {
         let out_buf = self.ensure_scratch(s2, m * hidden * 4)?;
         unsafe {
             ptr::copy_nonoverlapping(x.as_ptr() as *const u8, x_buf.contents_mut(), x.len() * 4);
-            let (cmd, enc) = self.begin_cmd()?;
+            let (_pool, cmd, enc) = self.begin_cmd()?;
 
             // 1. Fused gate + up + GeGLU/SwiGLU
             let p1 = [
@@ -1015,6 +1060,8 @@ impl MetalBackend {
         moe_inter: usize,
         is_silu: bool,
     ) -> Result<Vec<f32>> {
+        validate_metal_qtype(gu_qtype)?;
+        validate_metal_qtype(dn_qtype)?;
         let top_k = expert_ids.len();
         let mut sc = self.scratch.lock().unwrap();
         let [s0, s1, s2, s3, s4, ..] = &mut sc.slots;
@@ -1040,7 +1087,7 @@ impl MetalBackend {
                 top_k * 4,
             );
 
-            let (cmd, enc) = self.begin_cmd()?;
+            let (_pool, cmd, enc) = self.begin_cmd()?;
 
             #[repr(C)]
             struct MoeParams {
@@ -1187,7 +1234,7 @@ impl MetalBackend {
                     w.len() * 4,
                 );
             }
-            let (cmd, enc) = self.begin_cmd()?;
+            let (_pool, cmd, enc) = self.begin_cmd()?;
             #[repr(C)]
             struct RmsParams {
                 rows: u32,
@@ -1255,7 +1302,7 @@ impl MetalBackend {
         unsafe {
             ptr::copy_nonoverlapping(gate.as_ptr() as *const u8, g_buf.contents_mut(), len * 4);
             ptr::copy_nonoverlapping(up.as_ptr() as *const u8, u_buf.contents_mut(), len * 4);
-            let (cmd, enc) = self.begin_cmd()?;
+            let (_pool, cmd, enc) = self.begin_cmd()?;
             let p = [len as u32, if is_silu { 1u32 } else { 0u32 }];
             self.handle
                 .fns
@@ -1330,7 +1377,7 @@ impl MetalBackend {
             ptr::copy_nonoverlapping(k.as_ptr() as *const u8, k_buf.contents_mut(), k.len() * 4);
             ptr::copy_nonoverlapping(v.as_ptr() as *const u8, v_buf.contents_mut(), v.len() * 4);
             ptr::copy_nonoverlapping(pad_u8.as_ptr(), p_buf.contents_mut(), pad_u8.len());
-            let (cmd, enc) = self.begin_cmd()?;
+            let (_pool, cmd, enc) = self.begin_cmd()?;
             let params = [
                 num_patches as u32,
                 num_heads as u32,
@@ -1385,6 +1432,15 @@ impl MetalBackend {
             );
             Ok(out)
         }
+    }
+}
+
+fn validate_metal_qtype(qtype_id: u32) -> Result<()> {
+    match qtype_id {
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 => Ok(()),
+        _ => Err(Error::Backend(format!(
+            "unsupported GGML quantization type id {qtype_id} for Metal backend"
+        ))),
     }
 }
 

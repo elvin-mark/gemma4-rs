@@ -32,30 +32,51 @@ pub fn decode_wav_16khz(bytes: &[u8]) -> Result<Vec<f32>> {
     }
     let mut pos = 12usize;
     let mut audio_format = 1u16;
+    let mut has_fmt = false;
     let mut num_channels = 1u16;
     let mut sample_rate = 16_000u32;
     let mut bits_per_sample = 16u16;
     let mut data_slice: Option<&[u8]> = None;
 
-    while pos + 8 <= bytes.len() {
+    while pos.checked_add(8).is_some_and(|end| end <= bytes.len()) {
         let id = &bytes[pos..pos + 4];
         let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let start = pos + 8;
-        let end = (start + size).min(bytes.len());
+        let end = start.saturating_add(size).min(bytes.len());
         if id == b"fmt " && end - start >= 16 {
             audio_format = u16::from_le_bytes(bytes[start..start + 2].try_into().unwrap());
             num_channels = u16::from_le_bytes(bytes[start + 2..start + 4].try_into().unwrap());
             sample_rate = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap());
             bits_per_sample = u16::from_le_bytes(bytes[start + 14..start + 16].try_into().unwrap());
+            has_fmt = true;
+            if data_slice.is_some() {
+                break;
+            }
         } else if id == b"data" {
             data_slice = Some(&bytes[start..end]);
+            if has_fmt {
+                break;
+            }
+        }
+        let Some(next_pos) = start.checked_add(size).and_then(|v| v.checked_add(size & 1)) else {
+            break;
+        };
+        if next_pos <= pos {
             break;
         }
-        pos = start + size + (size & 1);
+        pos = next_pos;
     }
 
+    if !has_fmt {
+        return Err(Error::Media("missing WAV fmt chunk".into()));
+    }
+    if num_channels == 0 || sample_rate == 0 {
+        return Err(Error::Media(format!(
+            "invalid WAV parameters: channels={num_channels}, sample_rate={sample_rate}"
+        )));
+    }
     let raw = data_slice.ok_or_else(|| Error::Media("missing WAV data chunk".into()))?;
-    let ch = num_channels.max(1) as usize;
+    let ch = num_channels as usize;
     let mut mono = Vec::new();
 
     match (audio_format, bits_per_sample) {
@@ -313,5 +334,30 @@ fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
             }
         }
         len <<= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_sample_rate_wav() {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&0u32.to_le_bytes()); // sample_rate = 0 (malformed)
+        wav.extend_from_slice(&0u32.to_le_bytes()); // byte_rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block_align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits_per_sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 4]);
+        assert!(decode_wav_16khz(&wav).is_err());
     }
 }

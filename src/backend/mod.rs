@@ -403,7 +403,7 @@ impl Backend {
                     }),
                 (
                     Some(GpuWeightBuf::Cuda { buf, byte_offset }),
-                    WeightStorage::Quantized { ggml_type, .. },
+                    WeightStorage::Quantized { ggml_type, data },
                 ) => cu
                     .matmul_nt_quantized_resident(
                         x,
@@ -416,6 +416,11 @@ impl Backend {
                         k,
                     )
                     .unwrap_or_else(|e| {
+                        if data.is_empty() {
+                            panic!(
+                                "CUDA quantized linear ({ggml_type:?} {m}x{n}x{k}) failed: {e} (host copy was released, cannot fall back to CPU)"
+                            );
+                        }
                         eprintln!("[CUDA fallback {ggml_type:?} {m}x{n}x{k}]: {e}");
                         fallback_cpu(4)
                     }),
@@ -430,7 +435,7 @@ impl Backend {
                     }),
                 (
                     Some(GpuWeightBuf::Metal { buf, byte_offset }),
-                    WeightStorage::Quantized { ggml_type, .. },
+                    WeightStorage::Quantized { ggml_type, data },
                 ) => mt
                     .matmul_nt_quantized_resident(
                         x,
@@ -443,6 +448,11 @@ impl Backend {
                         ggml_type.row_bytes(k),
                     )
                     .unwrap_or_else(|e| {
+                        if data.is_empty() {
+                            panic!(
+                                "Metal quantized linear ({ggml_type:?} {m}x{n}x{k}) failed: {e} (host copy was released, cannot fall back to CPU)"
+                            );
+                        }
                         eprintln!("[Metal fallback {ggml_type:?} {m}x{n}x{k}]: {e}");
                         fallback_cpu(4)
                     }),

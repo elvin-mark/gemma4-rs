@@ -1247,7 +1247,45 @@ fn logits_to_probs(logits: &mut [f32], params: &SamplingParams) -> Vec<f32> {
         *v *= inv_t;
     }
     softmax_inplace(logits);
-    logits.to_vec()
+
+    let need_top_k = params.top_k > 0 && params.top_k < logits.len();
+    let need_top_p = params.top_p > 0.0 && params.top_p < 1.0;
+    if !need_top_k && !need_top_p {
+        return logits.to_vec();
+    }
+
+    let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+    if need_top_k {
+        let k = params.top_k;
+        pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(k);
+    }
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    if need_top_p {
+        let mut cum = 0.0f32;
+        let mut keep = pairs.len();
+        for (i, &(_, p)) in pairs.iter().enumerate() {
+            cum += p;
+            if cum >= params.top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        pairs.truncate(keep);
+    }
+
+    let total: f32 = pairs.iter().map(|(_, p)| *p).sum();
+    let mut probs = vec![0.0f32; logits.len()];
+    if total > 0.0 {
+        let inv_total = 1.0 / total;
+        for &(idx, p) in &pairs {
+            probs[idx] = p * inv_total;
+        }
+    } else if let Some(&(idx, _)) = pairs.first() {
+        probs[idx] = 1.0;
+    }
+    probs
 }
 
 fn sample_from_probs(probs: &[f32], rng: &mut u64) -> u32 {
@@ -1402,4 +1440,27 @@ fn sample_token(logits: &mut [f32], params: &SamplingParams, rng: &mut u64) -> u
         }
     }
     pairs.first().map(|&(idx, _)| idx as u32).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logits_to_probs_applies_top_k_and_top_p_filtering() {
+        let mut logits = vec![10.0f32, 9.0, 1.0, 0.0, -5.0];
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 2,
+            top_p: 0.99,
+            ..SamplingParams::default()
+        };
+        let probs = logits_to_probs(&mut logits, &params);
+        assert!(probs[0] > 0.0 && probs[1] > 0.0);
+        assert_eq!(probs[2], 0.0);
+        assert_eq!(probs[3], 0.0);
+        assert_eq!(probs[4], 0.0);
+        let sum: f32 = probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+    }
 }

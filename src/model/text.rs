@@ -144,7 +144,9 @@ impl LayerKvCache {
 pub struct KvCache {
     pub layers: Vec<Option<LayerKvCache>>,
     pub seq_len: usize,
-    pub(crate) cuda_graph: Option<CudaGraphExec>,
+    /// Captured CUDA Graph + the `CudaScratch::generation` at capture time so any scratch
+    /// reallocation invalidates the graph before replay.
+    pub(crate) cuda_graph: Option<(CudaGraphExec, u64)>,
 }
 
 impl KvCache {
@@ -1412,7 +1414,15 @@ impl Gemma4TextModel {
                 cu,
             ) {
                 Ok(out) => return out,
-                Err(e) => eprintln!("[CUDA fallback text_decoder]: {e}"),
+                Err(e) => {
+                    if cache.seq_len > 0 {
+                        panic!(
+                            "CUDA text_decoder failed with active GPU KV cache (seq_len={}): {e}",
+                            cache.seq_len
+                        );
+                    }
+                    eprintln!("[CUDA fallback text_decoder]: {e}");
+                }
             }
         }
         let cfg = &self.config;
@@ -2431,8 +2441,16 @@ impl Gemma4TextModel {
             let argmax_blocks = vocab.div_ceil(1024).clamp(1, 128);
             let argmax_tmp_ptr = sess.ensure_slot(SCRATCH_ARGMAX_TMP, argmax_blocks * 8)?;
             let argmax_out_ptr = sess.ensure_slot(SCRATCH_ARGMAX_OUT, 16)?;
+            // Ensure SCRATCH_XQ8 also covers lm_head's input dimension before stream capture.
+            let _ = sess.ensure_slot(SCRATCH_XQ8, lm_desc.in_features.div_ceil(32) * 40)?;
 
-            if any_kv_realloc {
+            let scratch_gen = sess.scratch_generation();
+            if any_kv_realloc
+                || cache
+                    .cuda_graph
+                    .as_ref()
+                    .is_some_and(|(_, gen)| *gen != scratch_gen)
+            {
                 cache.cuda_graph = None;
             }
 
@@ -2461,7 +2479,8 @@ impl Gemma4TextModel {
                 })();
                 match cap_res {
                     Ok(()) => {
-                        cache.cuda_graph = Some(sess.end_capture_and_instantiate()?);
+                        let graph = sess.end_capture_and_instantiate()?;
+                        cache.cuda_graph = Some((graph, sess.scratch_generation()));
                     }
                     Err(e) => {
                         let _ = sess.end_capture_and_instantiate();
@@ -2470,7 +2489,7 @@ impl Gemma4TextModel {
                 }
             }
 
-            sess.launch_graph(cache.cuda_graph.as_ref().unwrap())?;
+            sess.launch_graph(&cache.cuda_graph.as_ref().unwrap().0)?;
             for kv in cache.layers.iter_mut().flatten() {
                 kv.seq_len = past_len + 1;
             }

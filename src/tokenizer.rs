@@ -177,7 +177,17 @@ impl Tokenizer {
         // Longest special tokens first for greedy splitting.
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
-        let mut id_to_token = vec![String::new(); max_id + 1];
+        const MAX_VOCAB_ID: usize = 4 * 1024 * 1024;
+        if max_id > MAX_VOCAB_ID {
+            return Err(Error::Tokenizer(format!(
+                "tokenizer max token id {max_id} exceeds limit of {MAX_VOCAB_ID}"
+            )));
+        }
+        let mut id_to_token = if token_to_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![String::new(); max_id + 1]
+        };
         for (tok, &id) in &token_to_id {
             id_to_token[id as usize] = tok.clone();
         }
@@ -359,47 +369,101 @@ impl Tokenizer {
         }
     }
 
-    pub fn decode_token(&self, id: u32, skip_special: bool) -> String {
-        if skip_special && self.special_ids.get(&id).copied().unwrap_or(false) {
-            return String::new();
+    /// Create a stateful incremental decoder that buffers incomplete multi-byte UTF-8
+    /// `<0xXX>` byte-fallback sequences across streaming tokens.
+    pub fn stream_decoder(&self, skip_special: bool) -> StreamDecoder<'_> {
+        StreamDecoder {
+            tokenizer: self,
+            skip_special,
+            pending: Vec::new(),
         }
-        let tok = match self.id_to_token.get(id as usize) {
-            Some(t) => t.as_str(),
-            None => return String::new(),
-        };
-        if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
-            if let Ok(byte) = u8::from_str_radix(&tok[3..5], 16) {
-                return (byte as char).to_string();
+    }
+
+    fn append_token_bytes(&self, id: u32, skip_special: bool, dst: &mut Vec<u8>) {
+        if skip_special && self.special_ids.get(&id).copied().unwrap_or(false) {
+            return;
+        }
+        if let Some(tok) = self.id_to_token.get(id as usize) {
+            if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+                if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
+                    dst.push(b);
+                    return;
+                }
+            }
+            if self.use_metaspace {
+                dst.extend_from_slice(tok.replace('▁', " ").as_bytes());
+            } else {
+                dst.extend_from_slice(tok.as_bytes());
             }
         }
-        if self.use_metaspace {
-            tok.replace('▁', " ")
-        } else {
-            tok.to_string()
-        }
+    }
+
+    pub fn decode_token(&self, id: u32, skip_special: bool) -> String {
+        let mut raw_bytes = Vec::new();
+        self.append_token_bytes(id, skip_special, &mut raw_bytes);
+        String::from_utf8_lossy(&raw_bytes).into_owned()
     }
 
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
         let mut raw_bytes: Vec<u8> = Vec::new();
         for &id in ids {
-            if skip_special && self.special_ids.get(&id).copied().unwrap_or(false) {
-                continue;
-            }
-            if let Some(tok) = self.id_to_token.get(id as usize) {
-                if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
-                    if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
-                        raw_bytes.push(b);
-                        continue;
-                    }
+            self.append_token_bytes(id, skip_special, &mut raw_bytes);
+        }
+        String::from_utf8_lossy(&raw_bytes).into_owned()
+    }
+}
+
+/// Stateful incremental token decoder for UTF-8-safe streaming of `<0xXX>` byte-fallback tokens.
+pub struct StreamDecoder<'a> {
+    tokenizer: &'a Tokenizer,
+    skip_special: bool,
+    pending: Vec<u8>,
+}
+
+impl StreamDecoder<'_> {
+    pub fn push(&mut self, id: u32) -> String {
+        self.tokenizer
+            .append_token_bytes(id, self.skip_special, &mut self.pending);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
                 }
-                if self.use_metaspace {
-                    raw_bytes.extend_from_slice(tok.replace('▁', " ").as_bytes());
-                } else {
-                    raw_bytes.extend_from_slice(tok.as_bytes());
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        // SAFETY: `from_utf8` guarantees `..valid_len` is valid UTF-8.
+                        out.push_str(unsafe {
+                            std::str::from_utf8_unchecked(&self.pending[..valid_len])
+                        });
+                        self.pending.drain(..valid_len);
+                    }
+                    match e.error_len() {
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..bad_len);
+                        }
+                        None => {
+                            // Incomplete multi-byte UTF-8 sequence; wait for the next token.
+                            break;
+                        }
+                    }
                 }
             }
         }
-        String::from_utf8_lossy(&raw_bytes).into_owned()
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
     }
 }
 
@@ -416,4 +480,42 @@ pub fn format_chat_prompt(messages: &[(String, String)]) -> String {
     }
     prompt.push_str("<|turn>model\n<|channel>thought\n<channel|>");
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_decoder_handles_multibyte_utf8_byte_fallback_tokens() {
+        // Minimal tokenizer.json with <0xXX> byte fallback tokens for "é" (C3 A9) and "😀" (F0 9F 98 80)
+        let json = r#"{
+            "model": {
+                "vocab": {
+                    "<pad>": 0,
+                    "▁hi": 1,
+                    "<0xC3>": 2,
+                    "<0xA9>": 3,
+                    "<0xF0>": 4,
+                    "<0x9F>": 5,
+                    "<0x98>": 6,
+                    "<0x80>": 7
+                },
+                "merges": []
+            },
+            "added_tokens": []
+        }"#;
+        let tok = Tokenizer::from_json_str(json, 0, vec![], 0).unwrap();
+        let ids = [1u32, 2, 3, 4, 5, 6, 7];
+
+        let mut sd = tok.stream_decoder(true);
+        let mut streamed = String::new();
+        for &id in &ids {
+            streamed.push_str(&sd.push(id));
+        }
+        streamed.push_str(&sd.finish());
+
+        assert_eq!(streamed, " hié😀");
+        assert_eq!(streamed, tok.decode(&ids, true));
+    }
 }

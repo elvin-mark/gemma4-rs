@@ -325,10 +325,9 @@ const PINNED_OFF_STEP_POS: usize = 124 * 1024; // 4 bytes
 const PINNED_OFF_ARGMAX: usize = 124 * 1024 + 8; // 4 bytes
 
 struct CudaPinnedStaging {
+    handle: Arc<CudaContextHandle>,
     ptr: *mut u8,
     free_fn: unsafe extern "C" fn(*mut c_void) -> CUresult,
-    set_ctx_fn: unsafe extern "C" fn(CUcontext) -> CUresult,
-    ctx: CUcontext,
 }
 
 unsafe impl Send for CudaPinnedStaging {}
@@ -336,7 +335,7 @@ unsafe impl Send for CudaPinnedStaging {}
 impl Drop for CudaPinnedStaging {
     fn drop(&mut self) {
         unsafe {
-            let _ = (self.set_ctx_fn)(self.ctx);
+            let _ = (self.handle.set_ctx_fn)(self.handle.ctx);
             let _ = (self.free_fn)(self.ptr as *mut c_void);
         }
     }
@@ -345,6 +344,9 @@ impl Drop for CudaPinnedStaging {
 struct CudaScratch {
     slots: [Option<CudaBuffer>; NUM_SCRATCH_SLOTS],
     pinned: Option<CudaPinnedStaging>,
+    /// Monotonically incremented whenever any scratch slot is allocated or reallocated,
+    /// so cached CUDA Graphs can detect stale device pointers and re-capture safely.
+    generation: u64,
 }
 
 impl CudaScratch {
@@ -352,6 +354,7 @@ impl CudaScratch {
         Self {
             slots: std::array::from_fn(|_| None),
             pinned,
+            generation: 0,
         }
     }
 }
@@ -384,6 +387,7 @@ pub struct CudaBackend {
     fns: CudaFns,
     handle: Arc<CudaContextHandle>,
     device_name: String,
+    has_dp4a: bool,
     fn_matmul: CUfunction,
     fn_matvec: CUfunction,
     fn_matvec_quant: CUfunction,
@@ -439,6 +443,8 @@ pub(crate) struct CudaSession<'a> {
     /// so back-to-back projections sharing the same input (e.g. Q/K/V) skip re-quantization.
     xq8_src_ptr: CUdeviceptr,
     xq8_src_k: usize,
+    /// True while stream capture is active; prevents illegal `cuMemAlloc_v2` calls during capture.
+    capturing: bool,
 }
 
 impl<'a> CudaSession<'a> {
@@ -502,7 +508,10 @@ impl<'a> CudaSession<'a> {
     }
 
     #[inline]
-    fn supports_dp4a_qtype(qtype_id: u32, k: usize) -> bool {
+    fn supports_dp4a_qtype(&self, qtype_id: u32, k: usize) -> bool {
+        if !self.cu.has_dp4a {
+            return false;
+        }
         match qtype_id {
             2 | 8 => k.is_multiple_of(32),
             12..=14 => k.is_multiple_of(256),
@@ -510,13 +519,31 @@ impl<'a> CudaSession<'a> {
         }
     }
 
+    pub(crate) fn scratch_generation(&self) -> u64 {
+        self.scratch.generation
+    }
+
     pub(crate) fn ensure_slot(
         &mut self,
         slot_idx: usize,
         need_bytes: usize,
     ) -> Result<CUdeviceptr> {
-        self.cu
-            .ensure_scratch(&mut self.scratch.slots[slot_idx], need_bytes)
+        let needs_realloc = match &self.scratch.slots[slot_idx] {
+            Some(b) => b.capacity_bytes < need_bytes,
+            None => true,
+        };
+        if needs_realloc && self.capturing {
+            return Err(Error::Backend(format!(
+                "CUDA scratch slot {slot_idx} needs reallocation ({need_bytes} bytes) during stream capture"
+            )));
+        }
+        let (ptr, reallocated) = self
+            .cu
+            .ensure_scratch(&mut self.scratch.slots[slot_idx], need_bytes)?;
+        if reallocated {
+            self.scratch.generation = self.scratch.generation.wrapping_add(1);
+        }
+        Ok(ptr)
     }
 
     pub(crate) fn slot_ptr(&self, slot_idx: usize) -> Option<CUdeviceptr> {
@@ -546,6 +573,11 @@ impl<'a> CudaSession<'a> {
                     (self.cu.fns.cuMemAlloc_v2)(&mut dptr, cap),
                     &format!("cuMemAlloc_v2(kv {:.2} MB)", cap as f64 / (1024.0 * 1024.0)),
                 )?;
+                let new_buf = CudaBuffer {
+                    handle: Arc::clone(&self.cu.handle),
+                    ptr: dptr,
+                    capacity_bytes: cap,
+                };
                 if let Some(old_buf) = slot.as_ref() {
                     if old_bytes > 0 {
                         check_cu(
@@ -553,16 +585,12 @@ impl<'a> CudaSession<'a> {
                             "cuStreamSynchronize(kv_grow)",
                         )?;
                         check_cu(
-                            (self.cu.fns.cuMemcpyDtoD_v2)(dptr, old_buf.ptr, old_bytes),
+                            (self.cu.fns.cuMemcpyDtoD_v2)(new_buf.ptr, old_buf.ptr, old_bytes),
                             "cuMemcpyDtoD_v2(kv_grow)",
                         )?;
                     }
                 }
-                *slot = Some(CudaBuffer {
-                    handle: Arc::clone(&self.cu.handle),
-                    ptr: dptr,
-                    capacity_bytes: cap,
-                });
+                *slot = Some(new_buf);
             }
         }
         Ok((slot.as_ref().unwrap().ptr, realloc))
@@ -661,15 +689,15 @@ impl<'a> CudaSession<'a> {
                 );
             }
         }
+        // Non-pinned fallback: use synchronous copy so `&val` on the stack cannot be read after return.
         unsafe {
             check_cu(
-                (self.cu.fns.cuMemcpyHtoDAsync_v2)(
-                    dst,
-                    &val as *const u32 as *const c_void,
-                    4,
-                    self.stream(),
-                ),
-                "cuMemcpyHtoDAsync_v2(u32)",
+                (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                "cuStreamSynchronize(u32)",
+            )?;
+            check_cu(
+                (self.cu.fns.cuMemcpyHtoD_v2)(dst, &val as *const u32 as *const c_void, 4),
+                "cuMemcpyHtoD_v2(u32)",
             )
         }
     }
@@ -801,7 +829,7 @@ impl<'a> CudaSession<'a> {
         self.invalidate_xq8_if(y_ptr);
         if m == 1 {
             if let Some((qtype_id, row_bytes)) = w.quant {
-                if Self::supports_dp4a_qtype(qtype_id, w.in_features) {
+                if self.supports_dp4a_qtype(qtype_id, w.in_features) {
                     let xq_ptr = self.ensure_xq8(x_ptr, w.in_features)?;
                     let mut xq_arg = xq_ptr;
                     let mut w_arg = w.buf.ptr + w.byte_offset as u64;
@@ -867,7 +895,7 @@ impl<'a> CudaSession<'a> {
         self.invalidate_xq8_if(out_ptr);
         if gate_w.quant == up_w.quant {
             let (qtype_id, row_bytes) = gate_w.quant.unwrap_or((0u32, gate_w.in_features * 4));
-            if m == 1 && Self::supports_dp4a_qtype(qtype_id, gate_w.in_features) {
+            if m == 1 && self.supports_dp4a_qtype(qtype_id, gate_w.in_features) {
                 let xq_ptr = self.ensure_xq8(x_ptr, gate_w.in_features)?;
                 let mut xq_arg = xq_ptr;
                 let mut wg_arg = gate_w.buf.ptr + gate_w.byte_offset as u64;
@@ -1163,11 +1191,14 @@ impl<'a> CudaSession<'a> {
             check_cu(
                 f(self.stream(), CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
                 "cuStreamBeginCapture_v2",
-            )
+            )?;
         }
+        self.capturing = true;
+        Ok(())
     }
 
-    pub(crate) fn end_capture_and_instantiate(&self) -> Result<CudaGraphExec> {
+    pub(crate) fn end_capture_and_instantiate(&mut self) -> Result<CudaGraphExec> {
+        self.capturing = false;
         let f_end = self
             .cu
             .fns
@@ -1762,7 +1793,7 @@ impl<'a> CudaSession<'a> {
         self.invalidate_xq8_if(act_ptr);
         self.invalidate_xq8_if(out_ptr);
 
-        if seq_len == 1 && Self::supports_dp4a_qtype(gu_qtype, hidden) {
+        if seq_len == 1 && self.supports_dp4a_qtype(gu_qtype, hidden) {
             let mut xq_arg = self.ensure_xq8(x_ptr, hidden)?;
             let mut p1: [*mut c_void; 11] = [
                 &mut xq_arg as *mut _ as *mut c_void,
@@ -1843,7 +1874,7 @@ impl<'a> CudaSession<'a> {
         let mut drb_u = dn_row_bytes as u32;
         let mut dstride_u = dn_expert_stride as u64;
 
-        if seq_len == 1 && Self::supports_dp4a_qtype(dn_qtype, moe_inter) {
+        if seq_len == 1 && self.supports_dp4a_qtype(dn_qtype, moe_inter) {
             let mut act_q_arg = self.ensure_xq8(act_ptr, top_k * moe_inter)?;
             let mut p2: [*mut c_void; 11] = [
                 &mut act_q_arg as *mut _ as *mut c_void,
@@ -2166,25 +2197,6 @@ impl CudaBackend {
             let fn_argmax_stage2 = get_fn("argmax_stage2_f32")?;
             let fn_concat_two = get_fn("concat_two_f32")?;
 
-            let pinned = if let (Some(alloc_fn), Some(free_fn)) =
-                (fns.cuMemHostAlloc, fns.cuMemFreeHost)
-            {
-                let mut hptr: *mut c_void = ptr::null_mut();
-                if (alloc_fn)(&mut hptr, PINNED_STAGING_BYTES, 0) == CUDA_SUCCESS && !hptr.is_null()
-                {
-                    Some(CudaPinnedStaging {
-                        ptr: hptr as *mut u8,
-                        free_fn,
-                        set_ctx_fn: fns.cuCtxSetCurrent,
-                        ctx,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
             let handle = Arc::new(CudaContextHandle {
                 ctx,
                 module,
@@ -2196,10 +2208,29 @@ impl CudaBackend {
                 destroy_ctx_fn: fns.cuCtxDestroy_v2,
             });
 
+            let pinned = if let (Some(alloc_fn), Some(free_fn)) =
+                (fns.cuMemHostAlloc, fns.cuMemFreeHost)
+            {
+                let mut hptr: *mut c_void = ptr::null_mut();
+                if (alloc_fn)(&mut hptr, PINNED_STAGING_BYTES, 0) == CUDA_SUCCESS && !hptr.is_null()
+                {
+                    Some(CudaPinnedStaging {
+                        handle: Arc::clone(&handle),
+                        ptr: hptr as *mut u8,
+                        free_fn,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             Ok(Self {
                 fns,
                 handle,
                 device_name: format!("{device_name} sm_{cc_major}{cc_minor}"),
+                has_dp4a: cc_major > 6 || (cc_major == 6 && cc_minor >= 1),
                 fn_matmul,
                 fn_matvec,
                 fn_matvec_quant,
@@ -2271,6 +2302,7 @@ impl CudaBackend {
             scratch,
             xq8_src_ptr: 0,
             xq8_src_k: 0,
+            capturing: false,
         })
     }
 
@@ -2286,17 +2318,18 @@ impl CudaBackend {
                 (self.fns.cuMemAlloc_v2)(&mut dptr, bytes),
                 &format!("cuMemAlloc_v2({:.2} MB)", bytes as f64 / (1024.0 * 1024.0)),
             )?;
-            if !raw.is_empty() {
-                check_cu(
-                    (self.fns.cuMemcpyHtoD_v2)(dptr, raw.as_ptr() as *const c_void, raw.len()),
-                    "cuMemcpyHtoD_v2",
-                )?;
-            }
-            Ok(CudaBuffer {
+            let buf = CudaBuffer {
                 handle: Arc::clone(&self.handle),
                 ptr: dptr,
                 capacity_bytes: bytes,
-            })
+            };
+            if !raw.is_empty() {
+                check_cu(
+                    (self.fns.cuMemcpyHtoD_v2)(buf.ptr, raw.as_ptr() as *const c_void, raw.len()),
+                    "cuMemcpyHtoD_v2",
+                )?;
+            }
+            Ok(buf)
         }
     }
 
@@ -2310,7 +2343,7 @@ impl CudaBackend {
         &self,
         slot: &mut Option<CudaBuffer>,
         need_bytes: usize,
-    ) -> Result<CUdeviceptr> {
+    ) -> Result<(CUdeviceptr, bool)> {
         let realloc = match slot {
             Some(b) => b.capacity_bytes < need_bytes,
             None => true,
@@ -2327,7 +2360,7 @@ impl CudaBackend {
                 });
             }
         }
-        Ok(slot.as_ref().unwrap().ptr)
+        Ok((slot.as_ref().unwrap().ptr, realloc))
     }
 
     /// Internal device-to-device linear launch (no host sync/copy).
@@ -2346,6 +2379,7 @@ impl CudaBackend {
         let mut k_u = w.in_features as u32;
 
         if let Some((qtype_id, row_bytes)) = w.quant {
+            validate_cuda_qtype(qtype_id)?;
             let mut qt_u = qtype_id;
             let mut rb_u = row_bytes as u32;
             // 128-bit coalesced SMEM-staged exact-f32 GEMV for single-token Q4_0 / Q8_0
@@ -2913,6 +2947,15 @@ impl Drop for CudaBackend {
     }
 }
 
+fn validate_cuda_qtype(qtype_id: u32) -> Result<()> {
+    match qtype_id {
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 => Ok(()),
+        _ => Err(Error::Backend(format!(
+            "unsupported GGML quantization type id {qtype_id} for CUDA backend"
+        ))),
+    }
+}
+
 fn check_cu(res: CUresult, name: &str) -> Result<()> {
     if res == CUDA_SUCCESS {
         Ok(())
@@ -2991,15 +3034,33 @@ __device__ __forceinline__ unsigned short f32_to_f16(float f) {
 }
 
 __device__ __forceinline__ int dp4a_s32(int a, int b, int c) {
+#if __CUDA_ARCH__ >= 610
     int res;
     asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
     return res;
+#else
+    int s = c;
+    s += (int)(signed char)(a & 0xFF) * (int)(signed char)(b & 0xFF);
+    s += (int)(signed char)((a >> 8) & 0xFF) * (int)(signed char)((b >> 8) & 0xFF);
+    s += (int)(signed char)((a >> 16) & 0xFF) * (int)(signed char)((b >> 16) & 0xFF);
+    s += (int)(signed char)((a >> 24) & 0xFF) * (int)(signed char)((b >> 24) & 0xFF);
+    return s;
+#endif
 }
 
 __device__ __forceinline__ int dp4a_u32_s32(unsigned int a, int b, int c) {
+#if __CUDA_ARCH__ >= 610
     int res;
     asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
     return res;
+#else
+    int s = c;
+    s += (int)(a & 0xFFu) * (int)(signed char)(b & 0xFF);
+    s += (int)((a >> 8) & 0xFFu) * (int)(signed char)((b >> 8) & 0xFF);
+    s += (int)((a >> 16) & 0xFFu) * (int)(signed char)((b >> 16) & 0xFF);
+    s += (int)((a >> 24) & 0xFFu) * (int)(signed char)((b >> 24) & 0xFF);
+    return s;
+#endif
 }
 
 __device__ __forceinline__ unsigned int read_u32_2b(const unsigned char* p) {

@@ -283,7 +283,17 @@ impl Gemma4MtpDrafter {
                 cu,
             ) {
                 Ok(out) => return out,
-                Err(e) => eprintln!("[CUDA fallback mtp]: {e}"),
+                Err(e) => {
+                    let gpu_only_kv = target_cache
+                        .layers
+                        .iter()
+                        .flatten()
+                        .any(|kv| kv.seq_len > 0 && kv.k.is_empty());
+                    if gpu_only_kv {
+                        panic!("CUDA MTP drafter failed with GPU-resident target KV cache: {e}");
+                    }
+                    eprintln!("[CUDA fallback mtp]: {e}");
+                }
             }
         }
 
@@ -442,27 +452,51 @@ impl Gemma4MtpDrafter {
         backend: &Backend,
     ) -> (u32, Vec<f32>) {
         if let Backend::Cuda(cu) = backend {
-            match self.forward_cuda_core(target_embd_scaled, h_in, pos_start, 1, target_cache, cu) {
-                Ok((mut sess, logits_ptr, hnext_ptr)) => {
-                    let vocab = self.lm_head.out_features;
-                    let d_t = self.target_hidden_size;
-                    if let (Ok(tok), Ok(h_next)) = (
-                        sess.argmax_u32(logits_ptr, vocab),
-                        sess.dtoh_f32(hnext_ptr, d_t),
-                    ) {
-                        return (tok, h_next);
+            let cuda_res = (|| -> Result<(u32, Vec<f32>)> {
+                let (mut sess, logits_ptr, hnext_ptr) = self.forward_cuda_core(
+                    target_embd_scaled,
+                    h_in,
+                    pos_start,
+                    1,
+                    target_cache,
+                    cu,
+                )?;
+                let vocab = self.lm_head.out_features;
+                let d_t = self.target_hidden_size;
+                let tok = sess.argmax_u32(logits_ptr, vocab)?;
+                let h_next = sess.dtoh_f32(hnext_ptr, d_t)?;
+                Ok((tok, h_next))
+            })();
+            match cuda_res {
+                Ok(out) => return out,
+                Err(e) => {
+                    let gpu_only_kv = target_cache
+                        .layers
+                        .iter()
+                        .flatten()
+                        .any(|kv| kv.seq_len > 0 && kv.k.is_empty());
+                    if gpu_only_kv {
+                        panic!(
+                            "CUDA MTP greedy drafter failed with GPU-resident target KV cache: {e}"
+                        );
                     }
+                    eprintln!("[CUDA fallback mtp_greedy]: {e}");
                 }
-                Err(e) => eprintln!("[CUDA fallback mtp_greedy]: {e}"),
             }
         }
+        let cpu_fallback = Backend::Cpu { num_threads: 4 };
+        let eff_backend = if matches!(backend, Backend::Cuda(_)) {
+            &cpu_fallback
+        } else {
+            backend
+        };
         let (logits, h_next) = self.forward(
             target_embd_scaled,
             h_in,
             pos_start,
             1,
             target_cache,
-            backend,
+            eff_backend,
         );
         let mut best_i = 0u32;
         let mut best_v = f32::NEG_INFINITY;

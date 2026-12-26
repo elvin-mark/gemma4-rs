@@ -13,10 +13,17 @@ pub mod gemma4_tools;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_HTTP_HEADER_LINE: usize = 16 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::error::{Error, Result};
 use crate::formats::base64;
@@ -78,33 +85,31 @@ impl ServerEngine {
         };
 
         if self.prefix_lru.max_slots() > 0 {
-            if let Some((_, lru_common)) = self.prefix_lru.find_best_match(prompt_ids) {
+            if let Some((best_idx, lru_common)) = self.prefix_lru.find_best_match(prompt_ids) {
                 if lru_common > live_common {
-                    // Save outgoing live cache before overwriting it
+                    // Touch and clone the winning LRU snapshot BEFORE inserting the outgoing live
+                    // cache so `prefix_cache_slots == 1` (or a full LRU) never evicts the match.
+                    let winning_snap = self.prefix_lru.touch(best_idx).clone();
                     if self.kv_cache.seq_len >= 16
                         && self.kv_cache.seq_len == self.cached_tokens.len()
                     {
-                        if let Ok(snap) = self
+                        if let Ok(outgoing) = self
                             .model
                             .capture_kv_snapshot(&self.kv_cache, &self.cached_tokens)
                         {
-                            self.prefix_lru.insert(snap);
+                            self.prefix_lru.insert(outgoing);
                         }
                     }
-                    // Re-lookup after possible insert/evict and restore best matching entry
-                    if let Some((idx, restored_common)) =
-                        self.prefix_lru.find_best_match(prompt_ids)
+                    if let Ok(toks) = self
+                        .model
+                        .restore_kv_snapshot(&winning_snap, &mut self.kv_cache)
                     {
-                        let snap = self.prefix_lru.touch(idx).clone();
-                        if let Ok(toks) = self.model.restore_kv_snapshot(&snap, &mut self.kv_cache)
-                        {
-                            self.cached_tokens = toks;
-                            return PrefixCacheStats {
-                                reused_tokens: restored_common,
-                                prefill_tokens: prompt_ids.len() - restored_common,
-                                from_lru: true,
-                            };
-                        }
+                        self.cached_tokens = toks;
+                        return PrefixCacheStats {
+                            reused_tokens: lru_common,
+                            prefill_tokens: prompt_ids.len() - lru_common,
+                            from_lru: true,
+                        };
                     }
                 }
             }
@@ -208,15 +213,42 @@ pub fn serve(
         "  Endpoints: GET /health, GET /props, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/embeddings"
     );
 
+    let active_connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                let prev = active_connections.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_CONNECTIONS {
+                    active_connections.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let _ = write_json_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &error_json("too many concurrent connections"),
+                    );
+                    continue;
+                }
                 let st = Arc::clone(&state);
-                std::thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, &st) {
-                        eprintln!("connection error: {e}");
-                    }
-                });
+                let active = Arc::clone(&active_connections);
+                let spawn_res = std::thread::Builder::new()
+                    .name("gemma4-http".into())
+                    .spawn(move || {
+                        struct ConnGuard(Arc<AtomicUsize>);
+                        impl Drop for ConnGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _guard = ConnGuard(active);
+                        if let Err(e) = handle_connection(stream, &st) {
+                            eprintln!("connection error: {e}");
+                        }
+                    });
+                if let Err(e) = spawn_res {
+                    active_connections.fetch_sub(1, Ordering::AcqRel);
+                    eprintln!("thread spawn error: {e}");
+                }
             }
             Err(e) => eprintln!("accept error: {e}"),
         }
@@ -231,42 +263,91 @@ fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` request body.
+/// Lock the shared engine mutex, recovering cleanly from poisoning by resetting KV state.
+fn lock_engine(state: &ServerState) -> MutexGuard<'_, ServerEngine> {
+    state.engine.lock().unwrap_or_else(|poisoned| {
+        eprintln!("warning: recovering poisoned engine mutex; clearing KV cache");
+        let mut guard = poisoned.into_inner();
+        guard.kv_cache.clear();
+        guard.cached_tokens.clear();
+        guard
+    })
+}
+
+/// Read a single `\n`-terminated line up to `max_bytes` to prevent unbounded header allocations.
+fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(Error::Server(format!(
+            "HTTP line exceeds maximum length of {max_bytes} bytes"
+        )));
+    }
+    let s = String::from_utf8(buf)
+        .map_err(|_| Error::Server("HTTP header line is not valid UTF-8".into()))?;
+    Ok(Some(s))
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` request body with strict size & framing checks.
 pub fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        if reader.read_line(&mut size_line)? == 0 {
-            break;
-        }
+        let Some(size_line) = read_line_limited(reader, MAX_HTTP_HEADER_LINE)? else {
+            return Err(Error::Server(
+                "unexpected EOF while reading chunked request body".into(),
+            ));
+        };
         let hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(hex, 16)
             .map_err(|_| Error::Server(format!("invalid chunk size '{hex}'")))?;
         if chunk_size == 0 {
-            // Drain trailing CRLF / optional trailer headers until empty line
-            loop {
-                let mut trailer = String::new();
-                if reader.read_line(&mut trailer)? == 0 || trailer.trim().is_empty() {
+            // Drain trailing CRLF / optional trailer headers until empty line (bounded)
+            for _ in 0..=MAX_HTTP_HEADERS {
+                let Some(trailer) = read_line_limited(reader, MAX_HTTP_HEADER_LINE)? else {
+                    break;
+                };
+                if trailer.trim().is_empty() {
                     break;
                 }
             }
             break;
         }
+        let new_len = out
+            .len()
+            .checked_add(chunk_size)
+            .ok_or_else(|| Error::Server("chunked body size overflow".into()))?;
+        if new_len > MAX_HTTP_BODY_BYTES {
+            return Err(Error::Server(format!(
+                "request body exceeds maximum size of {MAX_HTTP_BODY_BYTES} bytes"
+            )));
+        }
         let start = out.len();
-        out.resize(start + chunk_size, 0);
-        reader.read_exact(&mut out[start..start + chunk_size])?;
+        out.resize(new_len, 0);
+        reader.read_exact(&mut out[start..new_len])?;
         let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
+        reader.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(Error::Server("missing CRLF after chunk data".into()));
+        }
     }
     Ok(out)
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
+    let _ = stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
+
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let request_line = match read_line_limited(&mut reader, MAX_HTTP_HEADER_LINE) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            return write_json_response(&mut stream, 400, "Bad Request", &error_json(&e.to_string()));
+        }
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return write_json_response(
@@ -279,18 +360,59 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     let method = parts[0];
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
+        let line = match read_line_limited(&mut reader, MAX_HTTP_HEADER_LINE) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) => {
+                return write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &error_json(&e.to_string()),
+                );
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return write_json_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &error_json("too many HTTP headers"),
+            );
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                let parsed = match v.trim().parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return write_json_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &error_json("invalid Content-Length header"),
+                        );
+                    }
+                };
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return write_json_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &error_json("conflicting Content-Length headers"),
+                        );
+                    }
+                }
+                content_length = Some(parsed);
             } else if k.eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
             {
@@ -299,14 +421,52 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
         }
     }
 
+    if is_chunked && content_length.is_some() {
+        return write_json_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            &error_json("Transfer-Encoding and Content-Length cannot both be set"),
+        );
+    }
+
     let body = if is_chunked {
-        read_chunked_body(&mut reader)?
-    } else {
-        let mut b = vec![0u8; content_length];
-        if content_length > 0 {
-            reader.read_exact(&mut b)?;
+        match read_chunked_body(&mut reader) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = e.to_string();
+                let (code, status) = if msg.contains("maximum size") {
+                    (413, "Payload Too Large")
+                } else {
+                    (400, "Bad Request")
+                };
+                return write_json_response(&mut stream, code, status, &error_json(&msg));
+            }
+        }
+    } else if let Some(cl) = content_length {
+        if cl > MAX_HTTP_BODY_BYTES {
+            return write_json_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                &error_json(&format!(
+                    "Content-Length exceeds maximum size of {MAX_HTTP_BODY_BYTES} bytes"
+                )),
+            );
+        }
+        let mut b = Vec::with_capacity(cl.min(64 * 1024));
+        reader.by_ref().take(cl as u64).read_to_end(&mut b)?;
+        if b.len() != cl {
+            return write_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &error_json("unexpected EOF while reading request body"),
+            );
         }
         b
+    } else {
+        Vec::new()
     };
 
     if method == "OPTIONS" {
@@ -470,7 +630,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         .unwrap_or_default();
     let tool_choice = req.get("tool_choice");
 
-    let mut engine = state.engine.lock().unwrap();
+    let mut engine = lock_engine(state);
     let cfg = engine.model.config.clone();
 
     // Parse messages (system/developer/user/assistant/tool + multimodal image_url/input_audio + tool_calls)
@@ -765,6 +925,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             true
         };
 
+        let mut stream_dec = state.tokenizer.stream_decoder(false);
         let gen = model.generate_with_cache(
             &input_ids,
             &images,
@@ -774,7 +935,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             cached_tokens,
             |tok_id| {
                 // Decode with `skip_special = false` so `<|channel>thought`, `<|tool_call>`, `<|"|>` are preserved
-                let piece = state.tokenizer.decode_token(tok_id, false);
+                let piece = stream_dec.push(tok_id);
                 if piece.is_empty() {
                     return true;
                 }
@@ -800,6 +961,13 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             },
         );
 
+        let tail_piece = stream_dec.finish();
+        if client_ok && !tail_piece.is_empty() {
+            let events = parser.push(&tail_piece);
+            if !events.is_empty() && !emit_events(events, stream) {
+                client_ok = false;
+            }
+        }
         if client_ok {
             let tail = parser.finish();
             let _ = emit_events(tail, stream);
@@ -839,6 +1007,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
 
         let _ = stream.write_all(b"data: [DONE]\n\n");
         let _ = stream.flush();
+        engine.persist_kv_if_configured();
         Ok(())
     } else {
         let mut parser = Gemma4StreamParser::new(stop_sequences);
@@ -857,6 +1026,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             }
         };
 
+        let mut stream_dec = state.tokenizer.stream_decoder(false);
         let gen_ids = match model.generate_with_cache(
             &input_ids,
             &images,
@@ -865,7 +1035,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
             kv_cache,
             cached_tokens,
             |tok_id| {
-                let piece = state.tokenizer.decode_token(tok_id, false);
+                let piece = stream_dec.push(tok_id);
                 if !piece.is_empty() {
                     let evs = parser.push(&piece);
                     collect(evs);
@@ -883,6 +1053,10 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
                 )
             }
         };
+        let tail_piece = stream_dec.finish();
+        if !tail_piece.is_empty() {
+            collect(parser.push(&tail_piece));
+        }
         collect(parser.finish());
 
         let completion_tokens = gen_ids.len();
@@ -942,6 +1116,7 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         );
         resp.insert("usage".into(), usage);
 
+        engine.persist_kv_if_configured();
         write_json_response(stream, 200, "OK", &JsonValue::Object(resp).to_json_string())
     }
 }
@@ -996,7 +1171,7 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
 
     let req_id = format!("cmpl-{}", state.req_counter.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
-    let mut engine = state.engine.lock().unwrap();
+    let mut engine = lock_engine(state);
     let pstats = engine.prepare_prefix_for(&input_ids, false);
     if pstats.reused_tokens > 0 {
         eprintln!(
@@ -1022,6 +1197,7 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
             Access-Control-Allow-Origin: *\r\n\r\n";
         stream.write_all(header.as_bytes())?;
 
+        let mut stream_dec = state.tokenizer.stream_decoder(true);
         let gen = model.generate_with_cache(
             &input_ids,
             &[],
@@ -1030,7 +1206,7 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
             kv_cache,
             cached_tokens,
             |tok_id| {
-                let text = state.tokenizer.decode_token(tok_id, true);
+                let text = stream_dec.push(tok_id);
                 if !text.is_empty() {
                     let mut choice = BTreeMap::new();
                     choice.insert("text".into(), JsonValue::String(text));
@@ -1052,6 +1228,23 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
                 true
             },
         );
+        let tail_text = stream_dec.finish();
+        if !tail_text.is_empty() {
+            let mut choice = BTreeMap::new();
+            choice.insert("text".into(), JsonValue::String(tail_text));
+            choice.insert("index".into(), JsonValue::Number(0.0));
+            choice.insert("finish_reason".into(), JsonValue::Null);
+            let mut chunk = BTreeMap::new();
+            chunk.insert("id".into(), JsonValue::String(req_id.clone()));
+            chunk.insert("object".into(), JsonValue::String("text_completion".into()));
+            chunk.insert("created".into(), JsonValue::Number(created as f64));
+            chunk.insert("model".into(), JsonValue::String(state.model_name.clone()));
+            chunk.insert(
+                "choices".into(),
+                JsonValue::Array(vec![JsonValue::Object(choice)]),
+            );
+            let _ = write_sse(stream, &JsonValue::Object(chunk).to_json_string());
+        }
         let finish = match gen {
             Ok(ids) if ids.len() >= max_tokens => "length",
             _ => "stop",
@@ -1113,6 +1306,7 @@ fn handle_completions(stream: &mut TcpStream, body: &[u8], state: &ServerState) 
         );
         resp.insert("usage".into(), usage);
 
+        engine.persist_kv_if_configured();
         write_json_response(stream, 200, "OK", &JsonValue::Object(resp).to_json_string())
     }
 }
@@ -1170,7 +1364,7 @@ fn handle_embeddings(stream: &mut TcpStream, body: &[u8], state: &ServerState) -
         }
     };
 
-    let engine = state.engine.lock().unwrap();
+    let engine = lock_engine(state);
     let model = &engine.model;
     let cfg = &model.config;
 
@@ -1355,10 +1549,10 @@ fn load_image_from_url(url: &str) -> Result<RgbImage> {
             .ok_or_else(|| Error::Media("data URI must use ;base64,".into()))?;
         let bytes = base64::decode(b64)?;
         RgbImage::decode_bytes(&bytes)
-    } else if let Some(path) = url.strip_prefix("file://") {
-        RgbImage::load_file(Path::new(path))
     } else {
-        RgbImage::load_file(Path::new(url))
+        Err(Error::Media(
+            "only base64 data: URIs are accepted for image_url over HTTP".into(),
+        ))
     }
 }
 
@@ -1512,5 +1706,34 @@ mod tests {
         let mut cursor = Cursor::new(&raw[..]);
         let decoded = read_chunked_body(&mut cursor).unwrap();
         assert_eq!(String::from_utf8(decoded).unwrap(), r#"{"a":1,"b":"hi"}"#);
+    }
+
+    #[test]
+    fn rejects_malformed_or_oversized_chunked_body() {
+        // Forged huge chunk size should error cleanly instead of overflowing/OOMing
+        let huge = b"FFFFFFFFFFFFFFFF\r\n";
+        assert!(read_chunked_body(&mut Cursor::new(&huge[..])).is_err());
+
+        // Premature EOF before terminating 0-chunk
+        let truncated = b"4\r\ntest\r\n";
+        assert!(read_chunked_body(&mut Cursor::new(&truncated[..])).is_err());
+
+        // Missing CRLF after chunk payload
+        let bad_crlf = b"4\r\ntestXX0\r\n\r\n";
+        assert!(read_chunked_body(&mut Cursor::new(&bad_crlf[..])).is_err());
+    }
+
+    #[test]
+    fn rejects_local_file_paths_in_image_url() {
+        assert!(load_image_from_url("file:///etc/passwd").is_err());
+        assert!(load_image_from_url("/etc/passwd").is_err());
+        assert!(load_image_from_url("../../secret.png").is_err());
+    }
+
+    #[test]
+    fn read_line_limited_rejects_oversized_line() {
+        let long_line = vec![b'a'; 128];
+        let mut cursor = Cursor::new(long_line);
+        assert!(read_line_limited(&mut cursor, 64).is_err());
     }
 }

@@ -7,7 +7,7 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 
@@ -602,12 +602,33 @@ impl VkFns {
     }
 }
 
-/// Persistent GPU storage buffer (host-visible + host-coherent).
-pub struct GpuBuffer {
+/// Reference-counted Vulkan instance/device owner so `GpuBuffer`s can safely outlive
+/// `VulkanBackend` without calling `vkDestroyBuffer`/`vkFreeMemory` on a destroyed `VkDevice`.
+struct VulkanDeviceHandle {
+    instance: VkInstance,
     device: VkDevice,
     destroy_buf: unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void),
     free_mem: unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_void),
     unmap_mem: unsafe extern "C" fn(VkDevice, VkDeviceMemory),
+    destroy_device: unsafe extern "C" fn(VkDevice, *const c_void),
+    destroy_instance: unsafe extern "C" fn(VkInstance, *const c_void),
+}
+
+unsafe impl Send for VulkanDeviceHandle {}
+unsafe impl Sync for VulkanDeviceHandle {}
+
+impl Drop for VulkanDeviceHandle {
+    fn drop(&mut self) {
+        unsafe {
+            (self.destroy_device)(self.device, ptr::null());
+            (self.destroy_instance)(self.instance, ptr::null());
+        }
+    }
+}
+
+/// Persistent GPU storage buffer (host-visible + host-coherent).
+pub struct GpuBuffer {
+    handle: Arc<VulkanDeviceHandle>,
     buffer: VkBuffer,
     memory: VkDeviceMemory,
     mapped: *mut f32,
@@ -622,10 +643,14 @@ impl Drop for GpuBuffer {
     fn drop(&mut self) {
         unsafe {
             if !self.mapped.is_null() {
-                (self.unmap_mem)(self.device, self.memory);
+                (self.handle.unmap_mem)(self.handle.device, self.memory);
             }
-            (self.destroy_buf)(self.device, self.buffer, ptr::null());
-            (self.free_mem)(self.device, self.memory, ptr::null());
+            if self.buffer != 0 {
+                (self.handle.destroy_buf)(self.handle.device, self.buffer, ptr::null());
+            }
+            if self.memory != 0 {
+                (self.handle.free_mem)(self.handle.device, self.memory, ptr::null());
+            }
         }
     }
 }
@@ -638,12 +663,11 @@ struct ScratchBuffers {
 
 pub struct VulkanBackend {
     fns: VkFns,
-    instance: VkInstance,
+    handle: Arc<VulkanDeviceHandle>,
     device: VkDevice,
     queue: VkQueue,
     device_name: String,
-    host_mem_type: u32,
-    device_mem_type: u32,
+    mem_props: VkPhysicalDeviceMemoryProperties,
     device_mem_is_host_visible: bool,
     desc_layout: VkDescriptorSetLayout,
     desc_pool: VkDescriptorPool,
@@ -760,7 +784,7 @@ impl VulkanBackend {
             (fns.vkGetPhysicalDeviceMemoryProperties)(phys_dev, &mut mem_props);
             let want_flags =
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            let host_mem_type = (0..mem_props.memoryTypeCount)
+            let _host_mem_type = (0..mem_props.memoryTypeCount)
                 .find(|&i| {
                     (mem_props.memoryTypes[i as usize].propertyFlags & want_flags) == want_flags
                 })
@@ -775,10 +799,7 @@ impl VulkanBackend {
                 (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0
                     && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0
             });
-            let (device_mem_type, device_mem_is_host_visible) = match pure_dev {
-                Some(idx) => (idx, false),
-                None => (host_mem_type, true),
-            };
+            let device_mem_is_host_visible = pure_dev.is_none();
 
             let prio = 1.0f32;
             let qci = VkDeviceQueueCreateInfo {
@@ -911,14 +932,23 @@ impl VulkanBackend {
             let pl_rmsnorm = create_pipeline(&fns, device, desc_layout, RMSNORM_SPV, 16)?;
             let pl_geglu = create_pipeline(&fns, device, desc_layout, GEGLU_SPV, 8)?;
 
+            let handle = Arc::new(VulkanDeviceHandle {
+                instance,
+                device,
+                destroy_buf: fns.vkDestroyBuffer,
+                free_mem: fns.vkFreeMemory,
+                unmap_mem: fns.vkUnmapMemory,
+                destroy_device: fns.vkDestroyDevice,
+                destroy_instance: fns.vkDestroyInstance,
+            });
+
             Ok(Self {
                 fns,
-                instance,
+                handle,
                 device,
                 queue,
                 device_name: chosen_name,
-                host_mem_type,
-                device_mem_type,
+                mem_props,
                 device_mem_is_host_visible,
                 desc_layout,
                 desc_pool,
@@ -942,6 +972,39 @@ impl VulkanBackend {
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    fn find_memory_type(&self, type_bits: u32, prefer_device_local: bool) -> Result<u32> {
+        let host_flags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if prefer_device_local {
+            // First try pure DEVICE_LOCAL matching type_bits
+            if let Some(i) = (0..self.mem_props.memoryTypeCount).find(|&i| {
+                let f = self.mem_props.memoryTypes[i as usize].propertyFlags;
+                (type_bits & (1u32 << i)) != 0
+                    && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0
+                    && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0
+            }) {
+                return Ok(i);
+            }
+            // Fallback to any DEVICE_LOCAL matching type_bits
+            if let Some(i) = (0..self.mem_props.memoryTypeCount).find(|&i| {
+                let f = self.mem_props.memoryTypes[i as usize].propertyFlags;
+                (type_bits & (1u32 << i)) != 0 && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0
+            }) {
+                return Ok(i);
+            }
+        }
+        (0..self.mem_props.memoryTypeCount)
+            .find(|&i| {
+                let f = self.mem_props.memoryTypes[i as usize].propertyFlags;
+                (type_bits & (1u32 << i)) != 0 && (f & host_flags) == host_flags
+            })
+            .ok_or_else(|| {
+                Error::Backend(format!(
+                    "no compatible Vulkan memory type for memoryTypeBits=0x{type_bits:x}"
+                ))
+            })
     }
 
     pub fn create_buffer(&self, num_floats: usize) -> Result<GpuBuffer> {
@@ -969,19 +1032,36 @@ impl VulkanBackend {
             let mut req = VkMemoryRequirements::default();
             (self.fns.vkGetBufferMemoryRequirements)(self.device, buffer, &mut req);
 
+            let mem_type = match self.find_memory_type(req.memoryTypeBits, false) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    (self.fns.vkDestroyBuffer)(self.device, buffer, ptr::null());
+                    return Err(e);
+                }
+            };
             let alloc = VkMemoryAllocateInfo {
                 sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                 pNext: ptr::null(),
                 allocationSize: req.size,
-                memoryTypeIndex: self.host_mem_type,
+                memoryTypeIndex: mem_type,
             };
             let mut memory: VkDeviceMemory = 0;
-            check_vk((self.fns.vkAllocateMemory)(
+            if let Err(e) = check_vk((self.fns.vkAllocateMemory)(
                 self.device,
                 &alloc,
                 ptr::null(),
                 &mut memory,
-            ))?;
+            )) {
+                (self.fns.vkDestroyBuffer)(self.device, buffer, ptr::null());
+                return Err(e);
+            }
+            let mut gpu_buf = GpuBuffer {
+                handle: Arc::clone(&self.handle),
+                buffer,
+                memory,
+                mapped: ptr::null_mut(),
+                capacity_floats: cap,
+            };
             check_vk((self.fns.vkBindBufferMemory)(
                 self.device,
                 buffer,
@@ -998,17 +1078,9 @@ impl VulkanBackend {
                 0,
                 &mut mapped_ptr,
             ))?;
+            gpu_buf.mapped = mapped_ptr as *mut f32;
 
-            Ok(GpuBuffer {
-                device: self.device,
-                destroy_buf: self.fns.vkDestroyBuffer,
-                free_mem: self.fns.vkFreeMemory,
-                unmap_mem: self.fns.vkUnmapMemory,
-                buffer,
-                memory,
-                mapped: mapped_ptr as *mut f32,
-                capacity_floats: cap,
-            })
+            Ok(gpu_buf)
         }
     }
 
@@ -1035,7 +1107,7 @@ impl VulkanBackend {
             let staging = self.create_raw_buffer(
                 padded_bytes as VkDeviceSize,
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                self.host_mem_type,
+                false,
                 true,
             )?;
             ptr::copy_nonoverlapping(raw.as_ptr(), staging.mapped as *mut u8, raw.len());
@@ -1043,7 +1115,7 @@ impl VulkanBackend {
             let dev_buf = self.create_raw_buffer(
                 padded_bytes as VkDeviceSize,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                self.device_mem_type,
+                true,
                 false,
             )?;
 
@@ -1093,7 +1165,7 @@ impl VulkanBackend {
         &self,
         byte_size: VkDeviceSize,
         usage: VkFlags,
-        mem_type: u32,
+        prefer_device_local: bool,
         map: bool,
     ) -> Result<GpuBuffer> {
         let bci = VkBufferCreateInfo {
@@ -1117,6 +1189,13 @@ impl VulkanBackend {
         let mut req = VkMemoryRequirements::default();
         (self.fns.vkGetBufferMemoryRequirements)(self.device, buffer, &mut req);
 
+        let mem_type = match self.find_memory_type(req.memoryTypeBits, prefer_device_local) {
+            Ok(idx) => idx,
+            Err(e) => {
+                (self.fns.vkDestroyBuffer)(self.device, buffer, ptr::null());
+                return Err(e);
+            }
+        };
         let alloc = VkMemoryAllocateInfo {
             sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             pNext: ptr::null(),
@@ -1124,12 +1203,22 @@ impl VulkanBackend {
             memoryTypeIndex: mem_type,
         };
         let mut memory: VkDeviceMemory = 0;
-        check_vk((self.fns.vkAllocateMemory)(
+        if let Err(e) = check_vk((self.fns.vkAllocateMemory)(
             self.device,
             &alloc,
             ptr::null(),
             &mut memory,
-        ))?;
+        )) {
+            (self.fns.vkDestroyBuffer)(self.device, buffer, ptr::null());
+            return Err(e);
+        }
+        let mut gpu_buf = GpuBuffer {
+            handle: Arc::clone(&self.handle),
+            buffer,
+            memory,
+            mapped: ptr::null_mut(),
+            capacity_floats: (byte_size / 4) as usize,
+        };
         check_vk((self.fns.vkBindBufferMemory)(
             self.device,
             buffer,
@@ -1137,7 +1226,7 @@ impl VulkanBackend {
             0,
         ))?;
 
-        let mapped = if map {
+        if map {
             let mut mapped_ptr: *mut c_void = ptr::null_mut();
             check_vk((self.fns.vkMapMemory)(
                 self.device,
@@ -1147,21 +1236,10 @@ impl VulkanBackend {
                 0,
                 &mut mapped_ptr,
             ))?;
-            mapped_ptr as *mut f32
-        } else {
-            ptr::null_mut()
-        };
+            gpu_buf.mapped = mapped_ptr as *mut f32;
+        }
 
-        Ok(GpuBuffer {
-            device: self.device,
-            destroy_buf: self.fns.vkDestroyBuffer,
-            free_mem: self.fns.vkFreeMemory,
-            unmap_mem: self.fns.vkUnmapMemory,
-            buffer,
-            memory,
-            mapped,
-            capacity_floats: (byte_size / 4) as usize,
-        })
+        Ok(gpu_buf)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1175,6 +1253,11 @@ impl VulkanBackend {
         n: usize,
         k: usize,
     ) -> Result<Vec<f32>> {
+        if !matches!(qtype_id, 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30) {
+            return Err(Error::Backend(format!(
+                "unsupported GGML quantization type id {qtype_id} for Vulkan backend"
+            )));
+        }
         let mut scratch = self.dispatch_lock.lock().unwrap();
         let buf_a = self.ensure_scratch(&mut scratch.a, x.len())?.buffer;
         let a_ptr = scratch.a.as_ref().unwrap().mapped;
@@ -1185,15 +1268,17 @@ impl VulkanBackend {
             ptr::copy_nonoverlapping(x.as_ptr(), a_ptr, x.len());
             let pc = [m as u32, n as u32, k as u32, qtype_id, row_bytes as u32];
             let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 20);
+            let gx = (n as u32).min(65535);
+            let gz = (n as u32).div_ceil(65535);
             self.dispatch_3buf(
                 self.pl_matvec_quant,
                 buf_a,
                 w_gpu.buffer,
                 buf_c,
                 bytes,
-                n as u32,
+                gx,
                 m as u32,
-                1,
+                gz,
             )?;
             let mut out = vec![0.0f32; m * n];
             ptr::copy_nonoverlapping(c_ptr, out.as_mut_ptr(), m * n);
@@ -1319,14 +1404,16 @@ impl VulkanBackend {
             if m == 1 {
                 let pc = [n as u32, k as u32];
                 let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
+                let gx = (n as u32).min(65535);
+                let gy = (n as u32).div_ceil(65535);
                 self.dispatch_3buf(
                     self.pl_matvec,
                     buf_a,
                     w_gpu.buffer,
                     buf_c,
                     bytes,
-                    n as u32,
-                    1,
+                    gx,
+                    gy,
                     1,
                 )?;
             } else {
@@ -1371,7 +1458,9 @@ impl VulkanBackend {
             if m == 1 {
                 let pc = [n as u32, k as u32];
                 let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
-                self.dispatch_3buf(self.pl_matvec, buf_a, buf_b, buf_c, bytes, n as u32, 1, 1)?;
+                let gx = (n as u32).min(65535);
+                let gy = (n as u32).div_ceil(65535);
+                self.dispatch_3buf(self.pl_matvec, buf_a, buf_b, buf_c, bytes, gx, gy, 1)?;
             } else {
                 let pc = [m as u32, n as u32, k as u32];
                 let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 12);
@@ -1428,14 +1517,16 @@ impl VulkanBackend {
                 ptr::copy_nonoverlapping(w.as_ptr(), b_ptr, w.len());
             }
             let bytes = std::slice::from_raw_parts(&pc as *const Pc as *const u8, 16);
+            let gx = (rows as u32).min(65535);
+            let gy = (rows as u32).div_ceil(65535);
             self.dispatch_3buf(
                 self.pl_rmsnorm,
                 buf_a,
                 buf_b,
                 buf_c,
                 bytes,
-                rows as u32,
-                1,
+                gx,
+                gy,
                 1,
             )?;
             let mut out = vec![0.0f32; x.len()];
@@ -1459,14 +1550,17 @@ impl VulkanBackend {
             ptr::copy_nonoverlapping(gate.as_ptr(), a_ptr, len);
             ptr::copy_nonoverlapping(up.as_ptr(), b_ptr, len);
             let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
+            let wgs = (len as u32).div_ceil(64);
+            let gx = wgs.min(65535);
+            let gy = wgs.div_ceil(65535);
             self.dispatch_3buf(
                 self.pl_geglu,
                 buf_a,
                 buf_b,
                 buf_c,
                 bytes,
-                (len as u32).div_ceil(64),
-                1,
+                gx,
+                gy,
                 1,
             )?;
             let mut out = vec![0.0f32; len];
@@ -1500,8 +1594,8 @@ impl Drop for VulkanBackend {
             (self.fns.vkDestroyCommandPool)(self.device, self.cmd_pool, ptr::null());
             (self.fns.vkDestroyDescriptorPool)(self.device, self.desc_pool, ptr::null());
             (self.fns.vkDestroyDescriptorSetLayout)(self.device, self.desc_layout, ptr::null());
-            (self.fns.vkDestroyDevice)(self.device, ptr::null());
-            (self.fns.vkDestroyInstance)(self.instance, ptr::null());
+            // `self.handle: Arc<VulkanDeviceHandle>` destroys `VkDevice` and `VkInstance`
+            // only once every `GpuBuffer` referencing it has been dropped.
         }
     }
 }

@@ -268,14 +268,21 @@ pub fn parse_gemma4_tool_call(raw: &str) -> Option<(String, String)> {
     Some((name.to_string(), "{}".to_string()))
 }
 
+const MAX_TOOL_VAL_DEPTH: usize = 128;
+
 struct Gemma4ValParser<'a> {
     s: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Gemma4ValParser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { s, pos: 0 }
+        Self {
+            s,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn rest(&self) -> &'a str {
@@ -305,13 +312,25 @@ impl<'a> Gemma4ValParser<'a> {
             self.parse_object()
         } else if r.starts_with('[') {
             self.parse_array()
-        } else if r.starts_with("true") {
+        } else if r.starts_with("true")
+            && r.as_bytes()
+                .get(4)
+                .is_none_or(|b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
             self.pos += 4;
             Ok(JsonValue::Bool(true))
-        } else if r.starts_with("false") {
+        } else if r.starts_with("false")
+            && r.as_bytes()
+                .get(5)
+                .is_none_or(|b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
             self.pos += 5;
             Ok(JsonValue::Bool(false))
-        } else if r.starts_with("null") {
+        } else if r.starts_with("null")
+            && r.as_bytes()
+                .get(4)
+                .is_none_or(|b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
             self.pos += 4;
             Ok(JsonValue::Null)
         } else {
@@ -353,21 +372,49 @@ impl<'a> Gemma4ValParser<'a> {
             if b == b'\\' && self.pos + 1 < bytes.len() {
                 self.pos += 1;
                 match bytes[self.pos] {
-                    b'"' => out.push('"'),
-                    b'\'' => out.push('\''),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    other => {
+                    b'"' => {
+                        out.push('"');
+                        self.pos += 1;
+                    }
+                    b'\'' => {
+                        out.push('\'');
+                        self.pos += 1;
+                    }
+                    b'\\' => {
                         out.push('\\');
-                        out.push(other as char);
+                        self.pos += 1;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        self.pos += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        self.pos += 1;
+                    }
+                    b'b' => {
+                        out.push('\x08');
+                        self.pos += 1;
+                    }
+                    b'f' => {
+                        out.push('\x0c');
+                        self.pos += 1;
+                    }
+                    _ => {
+                        let ch = self.rest().chars().next().unwrap();
+                        out.push('\\');
+                        out.push(ch);
+                        self.pos += ch.len_utf8();
                     }
                 }
-                self.pos += 1;
             } else {
                 let ch = self.rest().chars().next().unwrap();
                 out.push(ch);
@@ -378,78 +425,98 @@ impl<'a> Gemma4ValParser<'a> {
     }
 
     fn parse_object(&mut self) -> std::result::Result<JsonValue, &'static str> {
+        if self.depth >= MAX_TOOL_VAL_DEPTH {
+            return Err("nesting depth exceeded");
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
-        loop {
-            self.skip_ws();
-            if self.rest().starts_with('}') {
-                self.pos += 1;
-                break;
-            }
-            if self.pos >= self.s.len() {
-                break;
-            }
-            let key = if self.rest().starts_with("<|\"|>") {
-                self.parse_gemma_string()?
-            } else if self.rest().starts_with('"') {
-                self.parse_quoted_string(b'"')?
-            } else if self.rest().starts_with('\'') {
-                self.parse_quoted_string(b'\'')?
-            } else {
-                let start = self.pos;
-                while let Some(b) = self.s.as_bytes().get(self.pos) {
-                    if matches!(b, b':' | b' ' | b'\t' | b'\n' | b'\r' | b'}' | b',') {
-                        break;
-                    }
+        let res = (|| {
+            loop {
+                self.skip_ws();
+                if self.rest().starts_with('}') {
                     self.pos += 1;
+                    break;
                 }
-                self.s[start..self.pos].to_string()
-            };
-            self.skip_ws();
-            if self.rest().starts_with(':') {
-                self.pos += 1;
-            } else {
-                return Err("expected ':'");
+                if self.pos >= self.s.len() {
+                    break;
+                }
+                let key = if self.rest().starts_with("<|\"|>") {
+                    self.parse_gemma_string()?
+                } else if self.rest().starts_with('"') {
+                    self.parse_quoted_string(b'"')?
+                } else if self.rest().starts_with('\'') {
+                    self.parse_quoted_string(b'\'')?
+                } else {
+                    let start = self.pos;
+                    while let Some(b) = self.s.as_bytes().get(self.pos) {
+                        if matches!(b, b':' | b' ' | b'\t' | b'\n' | b'\r' | b'}' | b',') {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    self.s[start..self.pos].to_string()
+                };
+                self.skip_ws();
+                if self.rest().starts_with(':') {
+                    self.pos += 1;
+                } else {
+                    return Err("expected ':'");
+                }
+                let val = self.parse_value()?;
+                map.insert(key, val);
+                self.skip_ws();
+                if self.rest().starts_with(',') {
+                    self.pos += 1;
+                } else if self.rest().starts_with('}') {
+                    self.pos += 1;
+                    break;
+                } else if self.pos >= self.s.len() {
+                    break;
+                } else {
+                    return Err("expected ',' or '}' in object");
+                }
             }
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            self.skip_ws();
-            if self.rest().starts_with(',') {
-                self.pos += 1;
-            } else if self.rest().starts_with('}') {
-                self.pos += 1;
-                break;
-            } else {
-                break;
-            }
-        }
-        Ok(JsonValue::Object(map))
+            Ok(JsonValue::Object(map))
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_array(&mut self) -> std::result::Result<JsonValue, &'static str> {
+        if self.depth >= MAX_TOOL_VAL_DEPTH {
+            return Err("nesting depth exceeded");
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut arr = Vec::new();
-        loop {
-            self.skip_ws();
-            if self.rest().starts_with(']') {
-                self.pos += 1;
-                break;
+        let res = (|| {
+            loop {
+                self.skip_ws();
+                if self.rest().starts_with(']') {
+                    self.pos += 1;
+                    break;
+                }
+                if self.pos >= self.s.len() {
+                    break;
+                }
+                arr.push(self.parse_value()?);
+                self.skip_ws();
+                if self.rest().starts_with(',') {
+                    self.pos += 1;
+                } else if self.rest().starts_with(']') {
+                    self.pos += 1;
+                    break;
+                } else if self.pos >= self.s.len() {
+                    break;
+                } else {
+                    return Err("expected ',' or ']' in array");
+                }
             }
-            if self.pos >= self.s.len() {
-                break;
-            }
-            arr.push(self.parse_value()?);
-            self.skip_ws();
-            if self.rest().starts_with(',') {
-                self.pos += 1;
-            } else if self.rest().starts_with(']') {
-                self.pos += 1;
-                break;
-            } else {
-                break;
-            }
-        }
-        Ok(JsonValue::Array(arr))
+            Ok(JsonValue::Array(arr))
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_number_or_bare(&mut self) -> std::result::Result<JsonValue, &'static str> {
@@ -911,5 +978,27 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap()
             .contains("#include <stdio.h>"));
+    }
+
+    #[test]
+    fn handles_non_ascii_escape_and_deep_nesting_without_panic() {
+        let mut p = Gemma4ValParser::new(r#"{text: "caf\é and \日"}"#);
+        let v = p.parse_value().unwrap();
+        assert_eq!(
+            v.get("text").and_then(|s| s.as_str()),
+            Some(r"caf\é and \日")
+        );
+
+        let deep = format!("{}{}", "[".repeat(256), "]".repeat(256));
+        let mut p_deep = Gemma4ValParser::new(&deep);
+        assert!(p_deep.parse_value().is_err());
+
+        // Bare identifiers starting with true/false/null must not collide with boolean/null literals
+        let mut p_bare = Gemma4ValParser::new("{a: true_story, b: false_alarm, c: nullable, d: true}");
+        let vb = p_bare.parse_value().unwrap();
+        assert_eq!(vb.get("a").and_then(|s| s.as_str()), Some("true_story"));
+        assert_eq!(vb.get("b").and_then(|s| s.as_str()), Some("false_alarm"));
+        assert_eq!(vb.get("c").and_then(|s| s.as_str()), Some("nullable"));
+        assert_eq!(vb.get("d").and_then(|s| s.as_bool()), Some(true));
     }
 }

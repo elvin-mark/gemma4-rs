@@ -160,14 +160,21 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self {
+            bytes,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn skip_ws(&mut self) {
@@ -329,55 +336,75 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(Error::Json(format!(
+                "JSON nesting depth exceeds maximum of {MAX_JSON_DEPTH}"
+            )));
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut arr = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(arr));
-        }
-        loop {
-            arr.push(self.parse_value()?);
+        let res = (|| {
             self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(arr));
-                }
-                _ => return Err(Error::Json(format!("expected ',' or ']' at {}", self.pos))),
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(JsonValue::Array(arr));
             }
-        }
+            loop {
+                arr.push(self.parse_value()?);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Array(arr));
+                    }
+                    _ => return Err(Error::Json(format!("expected ',' or ']' at {}", self.pos))),
+                }
+            }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_object(&mut self) -> Result<JsonValue> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(Error::Json(format!(
+                "JSON nesting depth exceeds maximum of {MAX_JSON_DEPTH}"
+            )));
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
+        let res = (|| {
             self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(Error::Json(format!("expected ':' at {}", self.pos)));
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(JsonValue::Object(map));
             }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(Error::Json(format!("expected ':' at {}", self.pos)));
                 }
-                _ => return Err(Error::Json(format!("expected ',' or '}}' at {}", self.pos))),
+                self.pos += 1;
+                let val = self.parse_value()?;
+                map.insert(key, val);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Object(map));
+                    }
+                    _ => return Err(Error::Json(format!("expected ',' or '}}' at {}", self.pos))),
+                }
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 }
 
@@ -398,5 +425,11 @@ mod tests {
         );
         let reparsed = JsonValue::parse(&v.to_json_string()).unwrap();
         assert_eq!(v, reparsed);
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_depth() {
+        let deep = format!("{}{}", "[".repeat(256), "]".repeat(256));
+        assert!(JsonValue::parse(&deep).is_err());
     }
 }

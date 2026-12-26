@@ -81,16 +81,22 @@ fn decode_ppm(bytes: &[u8]) -> Result<RgbImage> {
     let maxval: usize = next_token(&mut pos)?
         .parse()
         .map_err(|_| Error::Media("invalid PPM maxval".into()))?;
+    if width == 0 || height == 0 {
+        return Err(Error::Media("PPM dimensions must be non-zero".into()));
+    }
     if maxval == 0 || maxval > 255 {
         return Err(Error::Media("only 8-bit PPM supported".into()));
     }
+    let need = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| Error::Media("PPM dimensions overflow".into()))?;
 
     if magic == "P6" {
         if pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
-        let need = width * height * 3;
-        if pos + need > bytes.len() {
+        if need > bytes.len().saturating_sub(pos) {
             return Err(Error::Media("truncated P6 PPM data".into()));
         }
         Ok(RgbImage {
@@ -99,8 +105,8 @@ fn decode_ppm(bytes: &[u8]) -> Result<RgbImage> {
             data: bytes[pos..pos + need].to_vec(),
         })
     } else if magic == "P3" {
-        let mut data = Vec::with_capacity(width * height * 3);
-        for _ in 0..(width * height * 3) {
+        let mut data = Vec::with_capacity(need.min(1024 * 1024));
+        for _ in 0..need {
             let v: u8 = next_token(&mut pos)?
                 .parse()
                 .map_err(|_| Error::Media("invalid P3 pixel value".into()))?;
@@ -135,12 +141,26 @@ fn decode_bmp(bytes: &[u8]) -> Result<RgbImage> {
     let h = height_signed.unsigned_abs() as usize;
     let top_down = height_signed < 0;
     let bytes_per_pixel = (bpp / 8) as usize;
-    let row_stride = (w * bytes_per_pixel).div_ceil(4) * 4;
-    if data_offset + row_stride * h > bytes.len() {
+    let row_bytes_unpadded = w
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| Error::Media("BMP width overflow".into()))?;
+    let row_stride = row_bytes_unpadded
+        .checked_add(3)
+        .map(|v| (v / 4) * 4)
+        .ok_or_else(|| Error::Media("BMP stride overflow".into()))?;
+    let total_src = row_stride
+        .checked_mul(h)
+        .and_then(|n| data_offset.checked_add(n))
+        .ok_or_else(|| Error::Media("BMP dimensions overflow".into()))?;
+    if total_src > bytes.len() {
         return Err(Error::Media("truncated BMP pixel data".into()));
     }
+    let out_len = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| Error::Media("BMP output size overflow".into()))?;
 
-    let mut data = vec![0u8; w * h * 3];
+    let mut data = vec![0u8; out_len];
     for y in 0..h {
         let src_y = if top_down { y } else { h - 1 - y };
         let row = &bytes[data_offset + src_y * row_stride..];
@@ -168,12 +188,17 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
     let mut color_type = 0u8;
     let mut idat = Vec::new();
 
-    while pos + 12 <= bytes.len() {
+    while pos.checked_add(12).is_some_and(|end| end <= bytes.len()) {
         let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         let ctype = &bytes[pos + 4..pos + 8];
         let data_start = pos + 8;
-        let data_end = data_start + len;
-        if data_end + 4 > bytes.len() {
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or_else(|| Error::Media("PNG chunk length overflow".into()))?;
+        let next_pos = data_end
+            .checked_add(4)
+            .ok_or_else(|| Error::Media("PNG chunk offset overflow".into()))?;
+        if next_pos > bytes.len() {
             return Err(Error::Media("truncated PNG chunk".into()));
         }
         let chunk = &bytes[data_start..data_end];
@@ -196,7 +221,7 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
             b"IEND" => break,
             _ => {}
         }
-        pos = data_end + 4;
+        pos = next_pos;
     }
 
     if width == 0 || height == 0 || idat.is_empty() {
@@ -214,13 +239,22 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
         }
     };
 
-    let raw = zlib_decompress(&idat)?;
-    let row_bytes = width * bpp;
-    if raw.len() < height * (1 + row_bytes) {
+    let row_bytes = width
+        .checked_mul(bpp)
+        .ok_or_else(|| Error::Media("PNG row_bytes overflow".into()))?;
+    let expected_raw = row_bytes
+        .checked_add(1)
+        .and_then(|stride| height.checked_mul(stride))
+        .ok_or_else(|| Error::Media("PNG dimensions overflow".into()))?;
+    let recon_len = height
+        .checked_mul(row_bytes)
+        .ok_or_else(|| Error::Media("PNG image buffer overflow".into()))?;
+    let raw = zlib_decompress(&idat, expected_raw)?;
+    if raw.len() < expected_raw {
         return Err(Error::Media("decompressed PNG data too short".into()));
     }
 
-    let mut recon = vec![0u8; height * row_bytes];
+    let mut recon = vec![0u8; recon_len];
     for y in 0..height {
         let filter = raw[y * (1 + row_bytes)];
         let src = &raw[y * (1 + row_bytes) + 1..y * (1 + row_bytes) + 1 + row_bytes];
@@ -294,7 +328,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 }
 
 // Pure-Rust RFC 1950 (zlib) + RFC 1951 (DEFLATE) decompressor.
-fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>> {
+fn zlib_decompress(data: &[u8], max_out_len: usize) -> Result<Vec<u8>> {
     if data.len() < 6 {
         return Err(Error::Media("zlib stream too short".into()));
     }
@@ -303,11 +337,12 @@ fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>> {
     if (cmf & 0x0F) != 8 || !((cmf as u16) << 8 | flg as u16).is_multiple_of(31) {
         return Err(Error::Media("invalid zlib header".into()));
     }
-    let mut start = 2;
     if (flg & 0x20) != 0 {
-        start += 4;
+        return Err(Error::Media(
+            "zlib preset dictionaries (FDICT) are not supported".into(),
+        ));
     }
-    inflate_raw(&data[start..])
+    inflate_raw(&data[2..], max_out_len)
 }
 
 struct BitReader<'a> {
@@ -414,7 +449,7 @@ impl HuffmanTree {
     }
 }
 
-fn inflate_raw(data: &[u8]) -> Result<Vec<u8>> {
+fn inflate_raw(data: &[u8], max_out_len: usize) -> Result<Vec<u8>> {
     const LEN_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -445,6 +480,9 @@ fn inflate_raw(data: &[u8]) -> Result<Vec<u8>> {
             let nlen = br.read_u16_aligned()?;
             if (len as u16) != !nlen {
                 return Err(Error::Media("DEFLATE stored block length mismatch".into()));
+            }
+            if out.len().saturating_add(len) > max_out_len {
+                return Err(Error::Media("DEFLATE output exceeds expected image size".into()));
             }
             for _ in 0..len {
                 out.push(br.read_bits(8)? as u8);
@@ -512,6 +550,9 @@ fn inflate_raw(data: &[u8]) -> Result<Vec<u8>> {
             loop {
                 let sym = lit_tree.decode(&mut br)? as usize;
                 if sym < 256 {
+                    if out.len() >= max_out_len {
+                        return Err(Error::Media("DEFLATE output exceeds expected image size".into()));
+                    }
                     out.push(sym as u8);
                 } else if sym == 256 {
                     break;
@@ -528,6 +569,9 @@ fn inflate_raw(data: &[u8]) -> Result<Vec<u8>> {
                     let dist = DIST_BASE[dist_sym] + br.read_bits(DIST_EXTRA[dist_sym])? as usize;
                     if dist > out.len() {
                         return Err(Error::Media("DEFLATE distance out of range".into()));
+                    }
+                    if out.len().saturating_add(length) > max_out_len {
+                        return Err(Error::Media("DEFLATE output exceeds expected image size".into()));
                     }
                     for _ in 0..length {
                         let b = out[out.len() - dist];
@@ -725,4 +769,23 @@ pub fn preprocess_image(
         patch_dim,
         num_soft_tokens,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_dim_ppm_and_bmp_overflow() {
+        assert!(RgbImage::decode_bytes(b"P6\n0 1\n255\n").is_err());
+
+        // Malformed BMP with huge width & height that would overflow w * h * bpp
+        let mut bmp = vec![0u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&i32::MAX.to_le_bytes());
+        bmp[22..26].copy_from_slice(&i32::MAX.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        assert!(RgbImage::decode_bytes(&bmp).is_err());
+    }
 }

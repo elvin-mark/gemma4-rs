@@ -330,6 +330,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let mut first_tok_at: Option<Instant> = None;
     let stdout = io::stdout();
     let mut handle = stdout.lock();
+    let mut stream_dec = tok.stream_decoder(true);
     let gen = if kv_cache_path.is_some() {
         model.generate_with_cache(
             &input_ids,
@@ -342,9 +343,11 @@ fn cmd_generate(args: &[String]) -> Result<()> {
                 if first_tok_at.is_none() {
                     first_tok_at = Some(Instant::now());
                 }
-                let s = tok.decode_token(tok_id, true);
-                let _ = write!(handle, "{s}");
-                let _ = handle.flush();
+                let s = stream_dec.push(tok_id);
+                if !s.is_empty() {
+                    let _ = write!(handle, "{s}");
+                    let _ = handle.flush();
+                }
                 true
             },
         )?
@@ -353,11 +356,18 @@ fn cmd_generate(args: &[String]) -> Result<()> {
             if first_tok_at.is_none() {
                 first_tok_at = Some(Instant::now());
             }
-            let s = tok.decode_token(tok_id, true);
-            let _ = write!(handle, "{s}");
-            let _ = handle.flush();
+            let s = stream_dec.push(tok_id);
+            if !s.is_empty() {
+                let _ = write!(handle, "{s}");
+                let _ = handle.flush();
+            }
         })?
     };
+    let tail = stream_dec.finish();
+    if !tail.is_empty() {
+        let _ = write!(handle, "{tail}");
+        let _ = handle.flush();
+    }
     writeln!(handle)?;
     if let Some(path) = &kv_cache_path {
         if cache.seq_len > 0 && cache.seq_len == cached_tokens.len() {
@@ -751,6 +761,7 @@ fn cmd_chat(args: &[String]) -> Result<()> {
         let mut reply = String::new();
         let stdout = io::stdout();
         let mut handle = stdout.lock();
+        let mut stream_dec = tok.stream_decoder(true);
         let _ = model.generate_with_cache(
             &input_ids,
             &all_images,
@@ -759,13 +770,21 @@ fn cmd_chat(args: &[String]) -> Result<()> {
             &mut cache,
             &mut cached_tokens,
             |tok_id| {
-                let s = tok.decode_token(tok_id, true);
-                reply.push_str(&s);
-                let _ = write!(handle, "{s}");
-                let _ = handle.flush();
+                let s = stream_dec.push(tok_id);
+                if !s.is_empty() {
+                    reply.push_str(&s);
+                    let _ = write!(handle, "{s}");
+                    let _ = handle.flush();
+                }
                 true
             },
         )?;
+        let tail = stream_dec.finish();
+        if !tail.is_empty() {
+            reply.push_str(&tail);
+            let _ = write!(handle, "{tail}");
+            let _ = handle.flush();
+        }
         writeln!(handle)?;
         if let Some(path) = &kv_cache_path {
             if cache.seq_len > 0 && cache.seq_len == cached_tokens.len() {

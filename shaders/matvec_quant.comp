@@ -61,7 +61,7 @@ void get_scale_min_k4(uint j, uint scales_off, out uint sc, out uint mn) {
 }
 
 void main() {
-    uint row = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.z * 65535u + gl_WorkGroupID.x;
     uint m_idx = gl_WorkGroupID.y;
     if (row >= pc.N || m_idx >= pc.M) return;
 
