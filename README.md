@@ -34,7 +34,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 ├── .devcontainer/           # VS Code Dev Container (Rust, Vulkan, glslang, Python)
 ├── Dockerfile               # Multi-target production container (CPU, Vulkan GPU, NVIDIA CUDA)
 ├── build.rs                 # Compiles GLSL compute shaders -> SPIR-V (glslc or glslangValidator)
-├── shaders/                 # Vulkan GLSL compute shaders (matmul, matvec, rmsnorm, geglu, elementwise)
+├── shaders/                 # Vulkan GLSL compute shaders (matmul, matvec, matvec_quant, rmsnorm, geglu)
 ├── src/
 │   ├── main.rs              # Minimal binary entrypoint
 │   ├── lib.rs               # Library root
@@ -218,7 +218,7 @@ Supported endpoints (OpenAI & `llama-server` compatible):
 - `GET /v1/models` (aliases `/models`)
 - `POST /v1/completions` (streaming SSE & non-streaming, alias `/completions`)
 - `POST /v1/chat/completions` (streaming SSE & non-streaming, alias `/chat/completions`):
-  - Multimodal `image_url` (base64/file) and `input_audio` (base64 WAV)
+  - Multimodal `image_url` (base64 `data:` URI) and `input_audio` (base64 WAV)
   - Native Gemma 4 **tool calling** (`tools`, `tool_choice`, `role: "tool"`, `tool_calls`, `finish_reason: "tool_calls"`)
   - Native **thinking / reasoning** (`enable_thinking`, `reasoning_effort`, `<|think|>` injection, and `reasoning_content` / `delta.reasoning_content` separation)
   - `role: "developer"`, `top_k`, `stop` sequences, `stream_options.include_usage`, `Transfer-Encoding: chunked` request decoding, SSE `: keep-alive` heartbeats, and **multi-turn prefix KV-cache reuse**

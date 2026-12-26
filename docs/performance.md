@@ -19,8 +19,12 @@ On `x86_64`, `cpu.rs` uses runtime CPUID detection (`avx2`, `fma`, `f16c`) witho
 - **ARM64 NEON SIMD (`aarch64`)**: On Apple Silicon and ARM64 Linux servers, `cpu.rs` compiles native `std::arch::aarch64` NEON kernels (`dot_f32_neon`, `axpy_f32_neon`, `matvec_q4_0_neon`, `matvec_q8_0_neon`, `matvec_bf16_neon`) using `vfmaq_f32` vector FMA chains and 4-wide register accumulators.
 - **Portable Scalar Fallback**: Automatically runs clean scalar Rust on architectures without AVX2/FMA/F16C or NEON.
 
-### Persistent Worker Pool (`CpuPool`) & Dynamic Work-Stealing
-- Uses a persistent global `CpuPool` (zero per-op thread spawning overhead) with atomic work-stealing chunks (`4 × threads` chunks) and a `32,768` MAC single-thread gate for small projections.
+### Lock-Free Persistent Worker Pool (`CpuPool`), Physical-Core Topology, & CPU Fusions
+- **Physical-Core Auto-Detection (`default_cpu_threads`)**: Reads Linux CPU topology (`/sys/devices/system/cpu/cpu*/topology/`) to default to physical cores (e.g., 8 cores on an 8C/16T Ryzen 7 5825U), avoiding SMT hyperthread cache/bandwidth thrashing on memory-bound GEMV.
+- **Lock-Free, Futex-Free `CpuPool`**: Uses cache-line-padded (`#[repr(align(64))]`) atomics and an adaptive 32K-iteration spin window before parking so back-to-back layer matmuls (~320 dispatches/token) incur zero mutex contention and zero futex syscalls, with `4 × threads` work-stealing chunks and a `32,768` MAC single-thread gate for small projections.
+- **Fused CPU `gate + up + GeGLU` MLP (`mlp_gate_up_geglu_quantized`)**: Quantizes input `x` once and evaluates `gate`, `up`, and `GeGLU`/`SiLU` in a single `parallel_for` dispatch across all layers.
+- **Fused L1-Tiled Greedy `lm_head` + `argmax` (`argmax_matvec_quantized`)**: Computes `lm_head` in 256-row L1-resident tiles and reduces `argmax` in registers without allocating/writing the 1 MB `[262144]` logits buffer or evaluating 262K `tanh()` softcap calls.
+- **Shared Tied Embeddings (`Arc<[f32]>` / `Arc<[u8]>`)**: Shares a single host-RAM buffer between `embed_tokens` and `lm_head` when `tie_word_embeddings` is enabled.
 - For `m > 1` (prefill & MTP verification), each thread streams each quantized weight row once from L1/L2 cache and reuses it across 4 input rows simultaneously.
 
 ### Native Quantized Storage & Direct CPU Quantized GEMV/GEMM
@@ -34,7 +38,7 @@ On `x86_64`, `cpu.rs` uses runtime CPUID detection (`avx2`, `fma`, `f16c`) witho
 
 ## 2. GPU Backends: NVIDIA CUDA, Apple Metal, & Vulkan
 
-### NVIDIA CUDA + NVRTC (`src/backend/cuda.rs`)
+### NVIDIA CUDA + NVRTC (`src/backend/cuda/`)
 - Dynamically loads `libcuda.so.1` and `libnvrtc.so` at runtime—zero build-time `nvcc` requirement and zero external crates.
 - Detects the GPU's exact compute capability (`sm_75` T4, `sm_80` A100, `sm_89` L4, `sm_90` H100) and JIT-compiles embedded CUDA C kernels via NVRTC at startup onto a dedicated non-blocking `CUstream`.
 - **Full GPU-Resident Decoder (`forward_cuda_core`) & Linear-Growth GPU KV Cache**: Executes all decoder layers, RoPE, GQA attention, PLE, MoE routing/experts, `lm_head`, and logit softcapping inside a single CUDA session with zero host syncs or PCIe round-trips per layer. KV-cache VRAM grows in **512-token linear steps** (preventing power-of-2 OOM spikes on 24 GB GPUs), and long prefills are automatically processed in **512-token chunks** (`forward_cuda_prefill_only`).
@@ -49,21 +53,21 @@ On `x86_64`, `cpu.rs` uses runtime CPUID detection (`avx2`, `fma`, `f16c`) witho
 | `gemma-4-E2B-it-Q4_0.gguf` | CUDA (L4) | **71.2 tok/s** |
 | `gemma-4-E4B-it-Q4_0.gguf` | CUDA (L4) | **39.6 tok/s** |
 | `gemma-4-26B-A4B-it-Q4_0.gguf` | CUDA (L4) | **43.8 tok/s** |
-| `gemma-4-E2B-it-Q4_0.gguf` | CPU (12t AVX2+FMA) | **10.5 tok/s** |
+| `gemma-4-E2B-it-Q4_0.gguf` | CPU (8C Ryzen 7 5825U AVX2+FMA) | **21.3 tok/s** |
 
 *Note on MTP on sparse MoE (`26B-A4B`)*: Lossless MTP verification is verified bit-identical (`69.2%` acceptance / `2.35 tok/verify` at `--mtp-steps 2`, `49.4%` / `2.89 tok/verify` at `--mtp-steps 4`), though sparse 128-expert MoE routers activate distinct expert sets across drafted tokens until expert-grouped MoE batching is added (see Roadmap).
 
 ### Apple Metal (`src/backend/metal.rs`)
 - Dynamically loads macOS `Metal.framework` and `libobjc.A.dylib` via pure-Rust `extern "C"` Objective-C runtime FFI (`objc_msgSend`)—zero Xcode build dependency and zero external crates.
 - JIT-compiles embedded Metal Shading Language (MSL) compute kernels via `newLibraryWithSource:options:error:` at startup.
-- **Unified Memory (`MTLResourceStorageModeShared`)**: Maps quantized GGML weights (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) directly in Apple Silicon shared CPU/GPU memory with zero staging copies, using simdgroup-reduced GEMV (`simd_sum`), 8-token tiled `Q4_0`/`Q8_0` batch prefill, fused `mlp_gate_up_geglu`, batched MoE, RMSNorm, GeGLU, and GPU vision attention.
+- **Unified Memory (`MTLResourceStorageModeShared`)**: Maps quantized GGML weights (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) directly in Apple Silicon shared CPU/GPU memory with zero staging copies, using simdgroup-reduced GEMV (`simd_sum`), lane-parallel `Q4_K`/`Q5_K`/`Q6_K` super-blocks, 8-token tiled `Q4_0`/`Q8_0` batch prefill, fused `mlp_gate_up_geglu`, batched MoE, RMSNorm, GeGLU, and GPU vision attention.
 
 ### Vulkan 1.1+ Compute (`src/backend/vulkan.rs`, `shaders/`)
 - Loads `libvulkan.so.1` (Linux) or MoltenVK `libvulkan.1.dylib`/`libMoltenVK.dylib` (macOS) dynamically at runtime and automatically prefers discrete GPUs over integrated GPUs.
 - **`DEVICE_LOCAL` VRAM Staging**: On discrete GPUs where `DEVICE_LOCAL` VRAM is not host-visible, `create_device_buffer_bytes` stages weights via a temporary `HOST_VISIBLE` buffer + `vkCmdCopyBuffer` into full-bandwidth `DEVICE_LOCAL` VRAM (avoiding the ~256 MB PCIe BAR1 limit). On unified-memory GPUs (e.g., AMD Radeon Renoir), it writes directly with zero copy.
 - **Compressed Quantized VRAM Weights (`shaders/matvec_quant.comp`)**: Uploads packed GGML quantized bytes directly to GPU VRAM and computes dot products directly from 32-bit `uint` storage buffers (zero Vulkan extension requirements).
 - **Power-of-two Scratch Pool**: Input/output activation buffers are lazily allocated and reused across dispatches.
-- **Specialized Compute Shaders**: `matmul.comp` (`16×16` tiled F32 GEMM), `matvec.comp` (64-thread shared-memory F32 GEMV), `matvec_quant.comp` (64-thread shared-memory quantized GEMV/GEMM), `rmsnorm.comp`, and `geglu.comp`.
+- **Specialized Compute Shaders**: `matmul.comp` (`16×16` tiled F32 GEMM), `matvec.comp` (64-thread shared-memory F32 GEMV), `matvec_quant.comp` (64-thread shared-memory quantized GEMV/GEMM with lane-parallel `Q4_K`/`Q5_K`/`Q6_K` and 2D workgroup dispatch for >65,535 rows), `rmsnorm.comp`, and `geglu.comp`.
 
 ---
 
@@ -86,5 +90,5 @@ On `x86_64`, `cpu.rs` uses runtime CPUID detection (`avx2`, `fma`, `f16c`) witho
 1. **FP16 / Q8_0 GPU KV Cache**: Halve KV-cache VRAM consumption and double attention bandwidth on long contexts (16K–128K tokens).
 2. **Expert-Grouped MoE Batching**: Group tokens by selected expert ID during multi-token prefill and MTP verification on `26B-A4B` so shared experts are read from VRAM once per batch.
 3. **Full GPU-Resident Apple Metal Decoder Loop**: Move KV cache, RoPE, GQA attention, and greedy `argmax` into a single Metal command buffer per decode step (mirroring the CUDA GPU-resident path).
-4. **Lock-Free CPU Spin Barrier & AVX-512 VNNI**: Replace condvar wakeups in `CpuPool` with short adaptive spinning and add `vpdpbusd` kernels on AVX-512 VNNI CPUs.
+4. **AVX-512 VNNI**: Add `vpdpbusd` integer quantized GEMV/GEMM kernels on AVX-512 VNNI CPUs.
 5. **FlashDecoding / Split-KV Long-Context Attention**: Parallelize attention across KV-cache chunks for 32K–256K context lengths.

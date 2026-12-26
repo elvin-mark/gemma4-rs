@@ -34,7 +34,7 @@ flowchart TB
     subgraph Model["Unified Model Layer (src/model/)"]
         CFG["config.rs → Gemma4Config"]
         TOP["mod.rs → Gemma4Model"]
-        TXT["text.rs → Gemma4TextModel &amp; KvCache"]
+        TXT["text/ → Gemma4TextModel, KvCache, EmbeddingTable"]
         VIS["vision.rs → Gemma4VisionModel"]
         AU["audio.rs → Gemma4AudioModel"]
         MTP["mtp.rs → Gemma4MtpDrafter"]
@@ -47,7 +47,7 @@ flowchart TB
 
     subgraph HW["Hardware Abstraction Layer (src/backend/)"]
         BM["mod.rs → Backend &amp; WeightMatrix"]
-        CU["cuda.rs<br/>NVRTC + CUDA Graphs"]
+        CU["cuda/<br/>NVRTC + CUDA Graphs"]
         MT["metal.rs<br/>Metal.framework + MSL"]
         VK["vulkan.rs<br/>GLSL → SPIR-V"]
         CPU["cpu.rs<br/>AVX2+FMA / NEON pool"]
@@ -67,7 +67,7 @@ flowchart TB
 ### Design Principle: Normalize Early, Specialize Late
 Instead of maintaining separate inference pipelines for each model variant or file format:
 1. **Format differences** (Hugging Face `SafeTensors` vs. `llama.cpp` `GGUF` + companion `mmproj`) are normalized once during loading into a single `Gemma4Config` and a single `Gemma4Model`.
-2. **Model architecture differences** (`E2B`, `E4B`, `26B-A4B`, `EmbeddingGemma 2`) are expressed as clean config flags and optional sub-blocks inside a single `DecoderLayer` struct in `src/model/text.rs`.
+2. **Model architecture differences** (`E2B`, `E4B`, `26B-A4B`, `EmbeddingGemma 2`) are expressed as clean config flags and optional sub-blocks inside a single `DecoderLayer` struct in `src/model/text/mod.rs`.
 3. **Hardware differences** (`CUDA`, `Metal`, `Vulkan`, `CPU`) are isolated behind `Backend` and `WeightMatrix` in `src/backend/mod.rs`, with a dedicated GPU-resident fast path on CUDA for maximum decode throughput.
 
 ---
@@ -128,7 +128,7 @@ All four supported models compile down to the same `Gemma4Model` + `DecoderLayer
 | **MoE Block** | None | None | Parallel Dense + `128` experts (Top-`8`) | None |
 | **Modalities** | Text + Vision + Audio | Text + Vision + Audio | Text + Vision (standardized) | Text + Vision + Audio |
 
-### Inside a Single Unified `DecoderLayer` (`src/model/text.rs`)
+### Inside a Single Unified `DecoderLayer` (`src/model/text/mod.rs`)
 
 Rather than duplicating decoder loops for E2B, E4B, 26B-A4B, and EmbeddingGemma 2, every layer executes one configurable block graph:
 
@@ -172,7 +172,7 @@ flowchart TB
 ```
 
 ### Cross-Layer KV Sharing & Memory Layout
-In `KvCache::new` (`src/model/text.rs`):
+In `KvCache::new` (`src/model/text/kv_cache.rs`):
 - Layers with `config.is_kv_shared_layer(i) == true` store **`None`** in `cache.layers[i]`.
 - At runtime, shared layers look up `kv_source_layer` (the last non-sharing layer of the same attention type: `sliding_attention` or `full_attention`) and read its KV cache **in-place with zero extra VRAM/RAM and zero copies**.
 - On CUDA, KV buffers grow in **linear 512-token chunks** (amortizing reallocations and keeping buffer addresses stable for CUDA Graphs) and support `KvCache::truncate(len)` for lossless **MTP speculative rollback** and **multi-turn prefix reuse**.
@@ -228,14 +228,14 @@ pub struct WeightMatrix {
 
 ### Hardware Backend Comparison
 
-| Dimension | NVIDIA CUDA (`cuda.rs`) | Apple Metal (`metal.rs`) | Vulkan (`vulkan.rs`) | CPU (`cpu.rs`) |
+| Dimension | NVIDIA CUDA (`cuda/`) | Apple Metal (`metal.rs`) | Vulkan (`vulkan.rs`) | CPU (`cpu.rs`) |
 |---|---|---|---|---|
 | **Discovery / Loading** | Dynamic `libcuda.so.1` + `libnvrtc.so` (no `nvcc` needed) | Dynamic `Metal.framework` + `libobjc.A.dylib` (no Xcode needed) | Dynamic `libvulkan.so.1` / MoltenVK + `build.rs` SPIR-V | Runtime CPU feature detection |
 | **Shader / Kernel Compilation** | Embedded CUDA C++ JIT-compiled at startup via NVRTC | Embedded MSL JIT-compiled at startup | GLSL (`shaders/*.comp`) → SPIR-V via `glslc` / `glslangValidator` | Rust `std::arch` intrinsics |
 | **Memory Model** | Dedicated GPU VRAM (`cuMemAlloc_v2`) | Unified Memory (`MTLResourceStorageModeShared`) | `DEVICE_LOCAL` VRAM staging | System RAM |
 | **Quantization Support** | Native compressed VRAM kernels (`Q4_0`/`Q8_0`/`BF16`/`F16`/`Q4_K`/`Q5_K`/`Q6_K`/etc.) | Native compressed kernels for all 11 GGML quant types | Quantized `matvec_quant` + `matmul` shaders | `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` (AVX2) & NEON |
 | **Batch Prefill / MTP** | 8-token tiled weight-reusing GEMM + 512-token chunked prefill | 8-token tiled `Q4_0`/`Q8_0` batch prefill + batched MoE | Compute shader dispatch | Persistent worker thread pool |
-| **Key Fusions / Fast Paths** | **CUDA Graphs** (`m == 1`), `rmsnorm_rope_kv`, `rmsnorm_residual_add`, 128-bit `uint4`/`float4` SMEM dots, 4-byte GPU `argmax` | Fused MLP, RMSNorm, GeGLU, vision attention | Fused `rmsnorm`, `geglu`, `elementwise` | Multi-threaded GQA attention + scalar fallback |
+| **Key Fusions / Fast Paths** | **CUDA Graphs** (`m == 1`), `rmsnorm_rope_kv`, `rmsnorm_residual_add`, 128-bit `uint4`/`float4` SMEM dots, 4-byte GPU `argmax` | Fused MLP, lane-parallel K-quants, RMSNorm, GeGLU, vision attention | Fused `rmsnorm`, `geglu`, lane-parallel K-quants, 2D dispatch | Physical-core lock-free `CpuPool`, fused `gate+up+GeGLU`, L1-tiled `argmax`, multi-threaded GQA |
 
 ### Two Execution Paths: Generic `Backend::linear` vs. GPU-Resident CUDA Graph Path
 
@@ -302,11 +302,11 @@ sequenceDiagram
 | `src/media/` | Pure-Rust PNG (DEFLATE), BMP, PPM image decoding/bicubic resize + WAV/FFT/Mel audio |
 | `src/tokenizer.rs` | HF `tokenizer.json` (BPE/Unigram/SentencePiece) & embedded GGUF tokenizer + chat template |
 | `src/model/config.rs` | Normalizes SafeTensors `config.json` and GGUF metadata into `Gemma4Config` |
-| `src/model/text.rs` | Unified `Gemma4TextModel`, `DecoderLayer`, `KvCache`, `EmbeddingTable`, CUDA-resident paths |
+| `src/model/text/` | Unified `Gemma4TextModel` & `DecoderLayer` (`mod.rs`), `KvCache`/`KvSnapshot`/`PrefixCacheLru` (`kv_cache.rs`), `EmbeddingTable` (`embedding.rs`) |
 | `src/model/vision.rs` | `Gemma4VisionModel` (2D axial RoPE, spatial pooling, `mmproj` CHW→HWC) & `MultimodalEmbedder` |
 | `src/model/audio.rs` | `Gemma4AudioModel` (USM Conformer: Conv2d subsampling, chunked local attn, LightConv1d) |
 | `src/model/mtp.rs` | `Gemma4MtpDrafter` for lossless speculative decoding (`--mtp`) |
-| `src/backend/` | `Backend` & `WeightMatrix` abstraction over `cuda.rs`, `metal.rs`, `vulkan.rs`, `cpu.rs` |
+| `src/backend/` | `Backend` & `WeightMatrix` abstraction over `cuda/` (`mod.rs`, `ffi.rs`, `kernels.cu`), `metal.rs`, `vulkan.rs`, `cpu.rs` |
 | `src/server/` | OpenAI & `llama-server` HTTP+SSE server, prefix KV reuse, `gemma4_tools.rs` tool/think parser |
 | `src/cli/mod.rs` | `generate`, `embed`, `chat` REPL, `serve`, and numerical `verify` subcommands |
 
