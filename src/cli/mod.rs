@@ -66,8 +66,9 @@ USAGE:
   gemma4 verify   --model <DIR> --input-ids <IDS> --out-logits <BIN> [OPTIONS]
 
 COMMON OPTIONS:
-  --model <PATH>         Path to HF model directory or GGUF file
-  --mmproj <PATH>        Optional multimodal projector GGUF (for GGUF vision/audio)
+  --model <SPEC>         Local model path, alias (e2b, e4b, 26b-a4b, embeddinggemma2), or HF repo spec
+  --mmproj <SPEC>        Optional multimodal projector GGUF path, alias, or HF repo spec
+  --no-mmproj            Skip auto-attaching/downloading companion mmproj for aliases or HF specs
   --mtp <PATH>           Optional Gemma 4 MTP drafter GGUF (gemma4-assistant) for speculative decode
   --mtp-steps <N>        Draft tokens per speculative step [default: 4]
   --device <MODE>        auto | cpu | gpu | cuda | metal | vulkan [default: auto]
@@ -154,12 +155,25 @@ pub(crate) fn parse_device(s: &str) -> Result<DevicePreference> {
 pub(crate) fn load_model_and_tokenizer(
     model_path: &Path,
     mmproj_path: Option<&Path>,
+    no_mmproj: bool,
     mtp_path: Option<&Path>,
     device: DevicePreference,
 ) -> Result<(Gemma4Model, Tokenizer)> {
     let t0 = Instant::now();
-    let resolved_path = hub::resolve_model_path(model_path)?;
+    let auto_mmproj = mmproj_path.is_none() && !no_mmproj;
+    let (resolved_path, resolved_auto_mmproj) =
+        hub::resolve_model_path_and_mmproj(model_path, auto_mmproj)?;
     let model_path = resolved_path.as_path();
+    let resolved_explicit_mmproj = match mmproj_path {
+        Some(p) if !no_mmproj => Some(hub::resolve_mmproj_path(p)?),
+        _ => None,
+    };
+    let effective_mmproj = resolved_explicit_mmproj
+        .as_deref()
+        .or(resolved_auto_mmproj.as_deref());
+    if let Some(mp) = effective_mmproj {
+        eprintln!("MMProj: {}", mp.display());
+    }
     let backend = Backend::new(device)?;
     eprintln!("Backend: {}", backend.name());
     let is_gguf = model_path.is_file()
@@ -168,7 +182,7 @@ pub(crate) fn load_model_and_tokenizer(
             .and_then(|s| s.to_str())
             .map(|s| s.eq_ignore_ascii_case("gguf"))
             .unwrap_or(false);
-    let mut model = Gemma4Model::load_with_mmproj(model_path, mmproj_path, backend)?;
+    let mut model = Gemma4Model::load_with_mmproj(model_path, effective_mmproj, backend)?;
     if let Some(mp) = mtp_path {
         model.attach_mtp(mp)?;
         eprintln!("Attached MTP drafter from {}", mp.display());
@@ -195,6 +209,7 @@ pub(crate) fn load_model_and_tokenizer(
 fn cmd_generate(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = env_path("GEMMA4_MODEL");
     let mut mmproj_path: Option<PathBuf> = env_path("GEMMA4_MMPROJ");
+    let mut no_mmproj = false;
     let mut mtp_path: Option<PathBuf> = env_path("GEMMA4_MTP");
     let mut prompt = String::new();
     let mut device = env_device(DevicePreference::Auto)?;
@@ -217,6 +232,9 @@ fn cmd_generate(args: &[String]) -> Result<()> {
             "--mmproj" => {
                 i += 1;
                 mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
+            }
+            "--no-mmproj" => {
+                no_mmproj = true;
             }
             "--mtp" => {
                 i += 1;
@@ -326,6 +344,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let (mut model, tok) = load_model_and_tokenizer(
         &model_dir,
         mmproj_path.as_deref(),
+        no_mmproj,
         mtp_path.as_deref(),
         device,
     )?;
@@ -507,6 +526,7 @@ fn cmd_generate(args: &[String]) -> Result<()> {
 fn cmd_embed(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = env_path("GEMMA4_MODEL");
     let mut mmproj_path: Option<PathBuf> = env_path("GEMMA4_MMPROJ");
+    let mut no_mmproj = false;
     let mut prompt = String::new();
     let mut device = env_device(DevicePreference::Auto)?;
     let mut image_paths: Vec<PathBuf> = Vec::new();
@@ -525,6 +545,9 @@ fn cmd_embed(args: &[String]) -> Result<()> {
             "--mmproj" => {
                 i += 1;
                 mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
+            }
+            "--no-mmproj" => {
+                no_mmproj = true;
             }
             "--prompt" => {
                 i += 1;
@@ -568,7 +591,8 @@ fn cmd_embed(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
-    let (model, tok) = load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), None, device)?;
+    let (model, tok) =
+        load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), no_mmproj, None, device)?;
 
     let mut images = Vec::new();
     for p in &image_paths {
@@ -646,6 +670,7 @@ fn cmd_embed(args: &[String]) -> Result<()> {
 fn cmd_serve(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = env_path("GEMMA4_MODEL");
     let mut mmproj_path: Option<PathBuf> = env_path("GEMMA4_MMPROJ");
+    let mut no_mmproj = false;
     let mut mtp_path: Option<PathBuf> = env_path("GEMMA4_MTP");
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
@@ -665,6 +690,9 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--mmproj" => {
                 i += 1;
                 mmproj_path = Some(PathBuf::from(req_arg(args, i, "--mmproj")?));
+            }
+            "--no-mmproj" => {
+                no_mmproj = true;
             }
             "--mtp" => {
                 i += 1;
@@ -722,6 +750,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let (mut model, tok) = load_model_and_tokenizer(
         &model_dir,
         mmproj_path.as_deref(),
+        no_mmproj,
         mtp_path.as_deref(),
         device,
     )?;

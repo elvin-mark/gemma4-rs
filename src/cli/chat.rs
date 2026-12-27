@@ -27,6 +27,7 @@ use crate::server::gemma4_tools::{
 struct ChatArgs {
     model_dir: Option<PathBuf>,
     mmproj_path: Option<PathBuf>,
+    no_mmproj: bool,
     mtp_path: Option<PathBuf>,
     device: DevicePreference,
     ctx_size: Option<usize>,
@@ -42,6 +43,7 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
     let mut cfg = ChatArgs {
         model_dir: crate::cli::env_path("GEMMA4_MODEL"),
         mmproj_path: crate::cli::env_path("GEMMA4_MMPROJ"),
+        no_mmproj: false,
         mtp_path: crate::cli::env_path("GEMMA4_MTP"),
         device: crate::cli::env_device(DevicePreference::Auto)?,
         ctx_size: None,
@@ -63,6 +65,9 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
             "--mmproj" => {
                 i += 1;
                 cfg.mmproj_path = Some(PathBuf::from(crate::cli::req_arg(args, i, "--mmproj")?));
+            }
+            "--no-mmproj" => {
+                cfg.no_mmproj = true;
             }
             "--mtp" => {
                 i += 1;
@@ -365,6 +370,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
     let (mut model, tok) = load_model_and_tokenizer(
         &model_dir,
         cfg.mmproj_path.as_deref(),
+        cfg.no_mmproj,
         cfg.mtp_path.as_deref(),
         cfg.device,
     )?;

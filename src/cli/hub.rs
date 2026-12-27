@@ -7,6 +7,56 @@ use std::process::{Command, Stdio};
 use crate::error::{Error, Result};
 use crate::formats::json::JsonValue;
 
+/// Built-in short model alias mapping to a curated HuggingFace GGUF repo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelAlias {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub repo: &'static str,
+    pub default_quant: &'static str,
+    pub description: &'static str,
+}
+
+/// Curated built-in model aliases backed by official `ggml-org` GGUF repositories.
+pub const MODEL_ALIASES: &[ModelAlias] = &[
+    ModelAlias {
+        name: "e2b",
+        aliases: &["gemma4-e2b", "gemma-4-e2b"],
+        repo: "ggml-org/gemma-4-E2B-it-GGUF",
+        default_quant: "Q4_0",
+        description: "Gemma 4 E2B Instruct (Q4_0)",
+    },
+    ModelAlias {
+        name: "e4b",
+        aliases: &["gemma4-e4b", "gemma-4-e4b"],
+        repo: "ggml-org/gemma-4-E4B-it-GGUF",
+        default_quant: "Q4_0",
+        description: "Gemma 4 E4B Instruct (Q4_0)",
+    },
+    ModelAlias {
+        name: "26b-a4b",
+        aliases: &["26b", "26b_a4b", "gemma4-26b-a4b", "gemma-4-26b-a4b"],
+        repo: "ggml-org/gemma-4-26B-A4B-it-GGUF",
+        default_quant: "Q4_0",
+        description: "Gemma 4 26B-A4B MoE Instruct (Q4_0)",
+    },
+    ModelAlias {
+        name: "embeddinggemma2",
+        aliases: &["embeddinggemma-2", "embedding-gemma-2", "embed"],
+        repo: "ggml-org/embeddinggemma-2-GGUF",
+        default_quant: "Q8_0",
+        description: "EmbeddingGemma 2 (Q8_0; no Q4 published by ggml-org)",
+    },
+];
+
+/// Look up a built-in short alias (case-insensitive).
+pub fn lookup_alias(name: &str) -> Option<&'static ModelAlias> {
+    MODEL_ALIASES.iter().find(|entry| {
+        entry.name.eq_ignore_ascii_case(name)
+            || entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+    })
+}
+
 /// Parsed HuggingFace or direct URL model specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelSpec {
@@ -39,9 +89,20 @@ pub fn cache_dir() -> Result<PathBuf> {
     ))
 }
 
-/// Parse a remote model spec string (`hf://org/repo[:quant]`, `org/repo[:quant]`, or `https://...`).
-/// Returns `None` for local filesystem paths.
+/// Parse a remote model spec string (`<alias>[:quant]`, `hf://org/repo[:quant]`, `org/repo[:quant]`, or `https://...`).
+/// Returns `None` for local filesystem paths and unknown single-word names.
 pub fn parse_model_spec(raw: &str) -> Option<ModelSpec> {
+    parse_model_spec_inner(raw, true)
+}
+
+/// Parse a remote `mmproj` spec string (`<alias>[:quant]`, `hf://org/repo[:quant]`, `org/repo[:quant]`, or `https://...`).
+/// Unlike [`parse_model_spec`], a bare alias does not inherit its main-model default quant (e.g. `Q4_0`),
+/// so companion projectors default to the best available precision (`BF16`, `F16`, `F32`, `Q8_0`).
+pub fn parse_mmproj_spec(raw: &str) -> Option<ModelSpec> {
+    parse_model_spec_inner(raw, false)
+}
+
+fn parse_model_spec_inner(raw: &str, use_alias_default_quant: bool) -> Option<ModelSpec> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -76,6 +137,17 @@ pub fn parse_model_spec(raw: &str) -> Option<ModelSpec> {
     };
 
     let parts: Vec<&str> = path_part.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() == 1 && !is_hf_scheme {
+        if let Some(alias) = lookup_alias(parts[0]) {
+            let filter = colon_filter
+                .or(use_alias_default_quant.then_some(alias.default_quant))
+                .map(|f| f.to_string());
+            return Some(ModelSpec::Hf {
+                repo: alias.repo.to_string(),
+                filter,
+            });
+        }
+    }
     if parts.len() == 2 {
         return Some(ModelSpec::Hf {
             repo: format!("{}/{}", parts[0], parts[1]),
@@ -218,12 +290,21 @@ fn is_mmproj_file(name: &str) -> bool {
     name.to_ascii_lowercase().contains("mmproj")
 }
 
+fn is_auxiliary_gguf(name: &str) -> bool {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    base.contains("mmproj") || base.starts_with("mtp-") || base.starts_with("dflash-")
+}
+
 /// Choose the best main `.gguf` file from a list of repo files.
 pub fn select_main_gguf<'a>(files: &'a [String], filter: Option<&str>) -> Option<&'a str> {
     let candidates: Vec<&str> = files
         .iter()
         .map(|s| s.as_str())
-        .filter(|n| !is_mmproj_file(n))
+        .filter(|n| !is_auxiliary_gguf(n))
         .collect();
 
     if let Some(f) = filter {
@@ -257,11 +338,33 @@ pub fn select_main_gguf<'a>(files: &'a [String], filter: Option<&str>) -> Option
 
 /// Choose a companion `mmproj` file if the repo provides one.
 pub fn select_mmproj_gguf(files: &[String]) -> Option<&str> {
+    select_mmproj_gguf_filtered(files, None)
+}
+
+/// Choose a companion `mmproj` file, optionally filtered by exact name or substring (e.g. `Q8_0`).
+pub fn select_mmproj_gguf_filtered<'a>(
+    files: &'a [String],
+    filter: Option<&str>,
+) -> Option<&'a str> {
     let candidates: Vec<&str> = files
         .iter()
         .map(|s| s.as_str())
         .filter(|n| is_mmproj_file(n))
         .collect();
+
+    if let Some(f) = filter {
+        if let Some(&exact) = candidates.iter().find(|n| n.eq_ignore_ascii_case(f)) {
+            return Some(exact);
+        }
+        let f_low = f.to_ascii_lowercase();
+        if let Some(&matched) = candidates
+            .iter()
+            .find(|n| n.to_ascii_lowercase().contains(&f_low))
+        {
+            return Some(matched);
+        }
+        return None;
+    }
 
     for pref in ["bf16", "f16", "f32", "q8_0"] {
         if let Some(&found) = candidates
@@ -374,17 +477,77 @@ pub fn pull_model_spec(
 }
 
 /// Resolve a `--model` path: returns it untouched if it exists locally,
-/// otherwise downloads it if it looks like an HF repo spec or HTTPS URL.
+/// otherwise downloads it if it looks like an alias, HF repo spec, or HTTPS URL.
 pub fn resolve_model_path(raw: &Path) -> Result<PathBuf> {
+    resolve_model_path_and_mmproj(raw, true).map(|(path, _)| path)
+}
+
+/// Resolve a `--model` path along with an optional companion `mmproj` path.
+/// Local filesystem paths never trigger downloads or auto-attach a sibling `mmproj`.
+pub fn resolve_model_path_and_mmproj(
+    raw: &Path,
+    include_mmproj: bool,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    if raw.exists() {
+        return Ok((raw.to_path_buf(), None));
+    }
+    let s = raw.to_string_lossy();
+    if let Some(spec) = parse_model_spec(&s) {
+        return pull_model_spec(&spec, None, include_mmproj, false);
+    }
+    Ok((raw.to_path_buf(), None))
+}
+
+/// Resolve a `--mmproj` path: returns it untouched if it exists locally,
+/// otherwise pulls/uses a cached `mmproj` matching an alias, HF repo spec, or HTTPS URL.
+pub fn resolve_mmproj_path(raw: &Path) -> Result<PathBuf> {
     if raw.exists() {
         return Ok(raw.to_path_buf());
     }
     let s = raw.to_string_lossy();
-    if let Some(spec) = parse_model_spec(&s) {
-        let (path, _mmproj) = pull_model_spec(&spec, None, true, false)?;
-        return Ok(path);
+    let Some(spec) = parse_mmproj_spec(&s) else {
+        return Ok(raw.to_path_buf());
+    };
+    match spec {
+        ModelSpec::Url { url, filename } => {
+            let dest = cache_dir()?.join("direct").join(filename);
+            curl_download_file(&url, &dest, url.contains("huggingface.co"), false)?;
+            Ok(dest)
+        }
+        ModelSpec::Hf { repo, filter } => {
+            if let Ok(dir) = repo_cache_subdir(&repo) {
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    let mut names: Vec<String> = entries
+                        .flatten()
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .filter(|n| n.to_ascii_lowercase().ends_with(".gguf"))
+                        .collect();
+                    names.sort();
+                    if let Some(found) = select_mmproj_gguf_filtered(&names, filter.as_deref()) {
+                        let cached = dir.join(found);
+                        eprintln!("Using cached mmproj {}", cached.display());
+                        return Ok(cached);
+                    }
+                }
+            }
+
+            eprintln!("Fetching file list from HuggingFace repo '{repo}'...");
+            let files = list_repo_ggufs(&repo)?;
+            let mm_file =
+                select_mmproj_gguf_filtered(&files, filter.as_deref()).ok_or_else(|| {
+                    let avail = files.join(", ");
+                    Error::Config(format!(
+                        "no mmproj .gguf file matching {:?} in '{repo}'. Available: {avail}",
+                        filter.as_deref().unwrap_or("*")
+                    ))
+                })?;
+            let dir = repo_cache_subdir(&repo)?;
+            let mm_url = format!("https://huggingface.co/{repo}/resolve/main/{mm_file}");
+            let dest = dir.join(Path::new(mm_file).file_name().unwrap_or_default());
+            curl_download_file(&mm_url, &dest, true, false)?;
+            Ok(dest)
+        }
     }
-    Ok(raw.to_path_buf())
 }
 
 pub fn cmd_pull(args: &[String]) -> Result<()> {
@@ -410,7 +573,18 @@ pub fn cmd_pull(args: &[String]) -> Result<()> {
                     "USAGE:
   gemma4 pull <SPEC> [OPTIONS]
 
+BUILT-IN ALIASES:"
+                );
+                for alias in MODEL_ALIASES {
+                    println!(
+                        "  {:<16} -> {} ({})",
+                        alias.name, alias.repo, alias.default_quant
+                    );
+                }
+                println!(
+                    "
 SPEC FORMATS:
+  <alias>[:QUANT]          Built-in alias (e.g. e2b, e4b, 26b-a4b, embeddinggemma2)
   org/repo                 Download best GGUF (prefers Q4_K_M, Q4_0, Q8_0)
   org/repo:Q4_K_M          Filter GGUF filename by quantization substring
   org/repo/file.gguf       Download a specific GGUF file
@@ -440,11 +614,18 @@ ENVIRONMENT:
     }
 
     let raw = spec_str.ok_or_else(|| {
-        Error::InvalidArg("missing model spec (e.g. 'gemma4 pull org/repo:Q4_K_M')".into())
+        Error::InvalidArg(
+            "missing model spec (e.g. 'gemma4 pull e4b' or 'gemma4 pull org/repo:Q4_K_M')".into(),
+        )
     })?;
     let spec = parse_model_spec(&raw).ok_or_else(|| {
+        let names = MODEL_ALIASES
+            .iter()
+            .map(|a| a.name)
+            .collect::<Vec<_>>()
+            .join(", ");
         Error::InvalidArg(format!(
-            "invalid model spec '{raw}'. Expected org/repo[:quant], hf://org/repo, or https:// URL."
+            "invalid model spec '{raw}'. Expected an alias ({names}), org/repo[:quant], hf://org/repo, or https:// URL."
         ))
     })?;
 
@@ -513,6 +694,54 @@ mod tests {
     }
 
     #[test]
+    fn parse_builtin_aliases() {
+        assert_eq!(
+            parse_model_spec("e2b"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/gemma-4-E2B-it-GGUF".into(),
+                filter: Some("Q4_0".into()),
+            })
+        );
+        assert_eq!(
+            parse_model_spec("E4B"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/gemma-4-E4B-it-GGUF".into(),
+                filter: Some("Q4_0".into()),
+            })
+        );
+        assert_eq!(
+            parse_model_spec("e4b:Q8_0"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/gemma-4-E4B-it-GGUF".into(),
+                filter: Some("Q8_0".into()),
+            })
+        );
+        assert_eq!(
+            parse_model_spec("26b"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/gemma-4-26B-A4B-it-GGUF".into(),
+                filter: Some("Q4_0".into()),
+            })
+        );
+        assert_eq!(
+            parse_model_spec("26b-a4b"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/gemma-4-26B-A4B-it-GGUF".into(),
+                filter: Some("Q4_0".into()),
+            })
+        );
+        assert_eq!(
+            parse_model_spec("embeddinggemma2"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/embeddinggemma-2-GGUF".into(),
+                filter: Some("Q8_0".into()),
+            })
+        );
+        assert_eq!(parse_model_spec("./e2b"), None);
+        assert_eq!(parse_model_spec("unknown-alias"), None);
+    }
+
+    #[test]
     fn parse_local_paths_return_none() {
         assert_eq!(parse_model_spec("./models/gemma.gguf"), None);
         assert_eq!(parse_model_spec("/abs/path/to/model"), None);
@@ -531,5 +760,60 @@ mod tests {
         assert_eq!(select_main_gguf(&files, None), Some("model-Q4_K_M.gguf"));
         assert_eq!(select_main_gguf(&files, Some("Q4_0")), Some("model-Q4_0.gguf"));
         assert_eq!(select_mmproj_gguf(&files), Some("mmproj-BF16.gguf"));
+    }
+
+    #[test]
+    fn parse_mmproj_aliases_ignore_default_quant() {
+        assert_eq!(
+            parse_mmproj_spec("e4b"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/gemma-4-E4B-it-GGUF".into(),
+                filter: None,
+            })
+        );
+        assert_eq!(
+            parse_mmproj_spec("e4b:Q8_0"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/gemma-4-E4B-it-GGUF".into(),
+                filter: Some("Q8_0".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn select_mmproj_respects_filter() {
+        let files = vec![
+            "gemma-4-E4B-it-Q4_0.gguf".to_string(),
+            "mmproj-gemma-4-E4B-it-BF16.gguf".to_string(),
+            "mmproj-gemma-4-E4B-it-Q8_0.gguf".to_string(),
+        ];
+        assert_eq!(
+            select_mmproj_gguf_filtered(&files, None),
+            Some("mmproj-gemma-4-E4B-it-BF16.gguf")
+        );
+        assert_eq!(
+            select_mmproj_gguf_filtered(&files, Some("Q8_0")),
+            Some("mmproj-gemma-4-E4B-it-Q8_0.gguf")
+        );
+        assert_eq!(select_mmproj_gguf_filtered(&files, Some("Q4_0")), None);
+    }
+
+    #[test]
+    fn select_skips_auxiliary_ggufs() {
+        let files = vec![
+            "dflash-gemma-4-26B-A4B-it-Q8_0.gguf".to_string(),
+            "gemma-4-26B-A4B-it-Q4_0.gguf".to_string(),
+            "gemma-4-26B-A4B-it-Q8_0.gguf".to_string(),
+            "mmproj-gemma-4-26B-A4B-it-BF16.gguf".to_string(),
+            "mtp-gemma-4-26B-A4B-it-Q4_0.gguf".to_string(),
+        ];
+        assert_eq!(
+            select_main_gguf(&files, Some("Q4_0")),
+            Some("gemma-4-26B-A4B-it-Q4_0.gguf")
+        );
+        assert_eq!(
+            select_main_gguf(&files, Some("Q8_0")),
+            Some("gemma-4-26B-A4B-it-Q8_0.gguf")
+        );
     }
 }

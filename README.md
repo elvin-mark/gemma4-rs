@@ -86,15 +86,18 @@ curl -fsSL https://raw.githubusercontent.com/elvin-mark/gemma4-rs/main/install.s
 gemma4 --version
 gemma4 update --check
 
-# Pull a GGUF model (+ companion mmproj if present) from HuggingFace into ~/.cache/gemma4/models
+# Pull a curated ggml-org GGUF model (+ companion mmproj if present) using a short alias
+# Built-in aliases: e2b, e4b, 26b-a4b (Q4_0), embeddinggemma2 (Q8_0)
+gemma4 pull e4b
+# Or pull any HuggingFace GGUF repo directly
 gemma4 pull <org>/<repo>:Q4_K_M
 
 # Save defaults so you don't have to repeat --model / --device
-export GEMMA4_MODEL=/path/to/gemma-4-E4B-it-Q4_0.gguf
+export GEMMA4_MODEL=e4b
 export GEMMA4_DEVICE=auto   # auto | cuda | metal | vulkan | cpu
 
-# Start an interactive chat REPL (also accepts hf://org/repo:Q4_K_M directly)
-gemma4 chat
+# Start an interactive chat REPL (also accepts aliases or hf://org/repo:Q4_K_M directly)
+gemma4 chat --model e4b
 
 # Or start an OpenAI-compatible HTTP server on http://127.0.0.1:8080
 gemma4 serve --port 8080
