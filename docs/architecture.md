@@ -235,7 +235,7 @@ pub struct WeightMatrix {
 | **Memory Model** | Dedicated GPU VRAM (`cuMemAlloc_v2`) | Unified Memory (`MTLResourceStorageModeShared`) | `DEVICE_LOCAL` VRAM staging | System RAM |
 | **Quantization Support** | Native compressed VRAM kernels (`Q4_0`/`Q8_0`/`BF16`/`F16`/`Q4_K`/`Q5_K`/`Q6_K`/etc.) | Native compressed kernels for all 11 GGML quant types | Quantized `matvec_quant` + `matmul` shaders | `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` (AVX2) & NEON |
 | **Batch Prefill / MTP** | 8-token tiled weight-reusing GEMM + 512-token chunked prefill | 8-token tiled `Q4_0`/`Q8_0` batch prefill + batched MoE | Compute shader dispatch | Persistent worker thread pool |
-| **Key Fusions / Fast Paths** | **CUDA Graphs** (`m == 1`), `rmsnorm_rope_kv`, `rmsnorm_residual_add`, 128-bit `uint4`/`float4` SMEM dots, 4-byte GPU `argmax` | Fused MLP, lane-parallel K-quants, RMSNorm, GeGLU, vision attention | Fused `rmsnorm`, `geglu`, lane-parallel K-quants, 2D dispatch | Physical-core lock-free `CpuPool`, fused `gate+up+GeGLU`, L1-tiled `argmax`, multi-threaded GQA |
+| **Key Fusions / Fast Paths** | **CUDA Graphs** (`m == 1`), **FlashDecoding Split-KV** (`uint4` F16 KV), `rmsnorm_rope_kv`, `rmsnorm_residual_add`, 128-bit `uint4`/`float4` SMEM dots, 4-byte GPU `argmax` | Fused MLP, lane-parallel K-quants, **GPU F16 KV + Split-KV GQA** (`half4`), RMSNorm, GeGLU, vision attention | Fused `rmsnorm`, `geglu`, **GPU packed-F16 KV + Split-KV GQA**, lane-parallel K-quants, 2D dispatch | Physical-core lock-free `CpuPool`, fused `gate+up+GeGLU`, L1-tiled `argmax`, **tiled Split-KV + GQA-grouped** attention |
 
 ### Two Execution Paths: Generic `Backend::linear` vs. GPU-Resident CUDA Graph Path
 
@@ -244,7 +244,7 @@ All backends implement the clean op-level interface (`Backend::linear`, attentio
 ```mermaid
 sequenceDiagram
     participant Host as Rust Host (CPU)
-    participant Sess as CudaSession (22 Scratch Slots)
+    participant Sess as CudaSession (23 Scratch Slots)
     participant Graph as CUDA Graph Exec
     participant GPU as NVIDIA GPU (VRAM)
 
