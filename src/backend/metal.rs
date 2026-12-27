@@ -343,6 +343,9 @@ pub struct MetalBackend {
     pso_rmsnorm: Id,
     pso_geglu: Id,
     pso_vision_attn: Id,
+    pso_gqa_attn: Id,
+    pso_gqa_attn_split: Id,
+    pso_gqa_attn_reduce: Id,
     scratch: Mutex<MetalScratch>,
 }
 
@@ -369,6 +372,9 @@ impl Drop for MetalBackend {
                 self.pso_rmsnorm,
                 self.pso_geglu,
                 self.pso_vision_attn,
+                self.pso_gqa_attn,
+                self.pso_gqa_attn_split,
+                self.pso_gqa_attn_reduce,
             ] {
                 self.handle.fns.release(pso);
             }
@@ -482,6 +488,9 @@ impl MetalBackend {
             let pso_rmsnorm = make_pso("rmsnorm_f32")?;
             let pso_geglu = make_pso("geglu_f32")?;
             let pso_vision_attn = make_pso("vision_attn_f32")?;
+            let pso_gqa_attn = make_pso("gqa_attn_f16")?;
+            let pso_gqa_attn_split = make_pso("gqa_attn_split_f16")?;
+            let pso_gqa_attn_reduce = make_pso("gqa_attn_reduce_f32")?;
 
             let sel_release = fns.sel("release");
             let sel_contents = fns.sel("contents");
@@ -533,6 +542,9 @@ impl MetalBackend {
                 pso_rmsnorm,
                 pso_geglu,
                 pso_vision_attn,
+                pso_gqa_attn,
+                pso_gqa_attn_split,
+                pso_gqa_attn_reduce,
                 scratch: Mutex::new(MetalScratch::new()),
             })
         }
@@ -1433,6 +1445,350 @@ impl MetalBackend {
             Ok(out)
         }
     }
+
+    /// Ensure a persistent F16 KV buffer has at least `need_bytes`, growing in `min_bytes` steps
+    /// and preserving `old_bytes` of existing data.
+    pub(crate) fn ensure_kv_buf(
+        &self,
+        slot: &mut Option<MetalBuffer>,
+        old_bytes: usize,
+        need_bytes: usize,
+        min_bytes: usize,
+    ) -> Result<()> {
+        if slot
+            .as_ref()
+            .is_some_and(|b| b.capacity_bytes() >= need_bytes)
+        {
+            return Ok(());
+        }
+        let step = min_bytes.max(16);
+        let new_cap = need_bytes.max(step).div_ceil(step) * step;
+        let raw_buf = unsafe {
+            self.handle.fns.new_buf_len(
+                self.handle.device,
+                self.sel_new_buf_len,
+                new_cap,
+                MTL_RESOURCE_STORAGE_MODE_SHARED,
+            )
+        };
+        if raw_buf.is_null() {
+            return Err(Error::Backend(format!(
+                "Metal KV buffer allocation failed ({:.2} MB)",
+                new_cap as f64 / (1024.0 * 1024.0)
+            )));
+        }
+        let new_buf = MetalBuffer {
+            handle: Arc::clone(&self.handle),
+            buf: raw_buf,
+            capacity_bytes: new_cap,
+        };
+        if old_bytes > 0 {
+            if let Some(old_buf) = slot.as_ref() {
+                let copy_n = old_bytes.min(old_buf.capacity_bytes()).min(new_cap);
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        old_buf.contents_mut(),
+                        new_buf.contents_mut(),
+                        copy_n,
+                    );
+                }
+            }
+        }
+        *slot = Some(new_buf);
+        Ok(())
+    }
+
+    /// Convert newly computed F32 K/V slices to F16 and write directly into persistent Metal KV buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_kv_f16(
+        &self,
+        k_buf: &MetalBuffer,
+        v_buf: &MetalBuffer,
+        new_k: &[f32],
+        new_v: &[f32],
+        past_len: usize,
+        add_tokens: usize,
+        kv_dim: usize,
+        ring_cap: usize,
+    ) {
+        let k_ptr = k_buf.contents_mut() as *mut u16;
+        let v_ptr = v_buf.contents_mut() as *mut u16;
+        for t in 0..add_tokens {
+            let slot = if ring_cap > 0 {
+                (past_len + t) % ring_cap
+            } else {
+                past_len + t
+            };
+            let src_off = t * kv_dim;
+            let dst_off = slot * kv_dim;
+            unsafe {
+                let kd = std::slice::from_raw_parts_mut(k_ptr.add(dst_off), kv_dim);
+                let vd = std::slice::from_raw_parts_mut(v_ptr.add(dst_off), kv_dim);
+                for i in 0..kv_dim {
+                    kd[i] = crate::formats::safetensors::f32_to_f16(new_k[src_off + i]);
+                    vd[i] = crate::formats::safetensors::f32_to_f16(new_v[src_off + i]);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn read_kv_bytes(&self, buf: &MetalBuffer, nbytes: usize) -> Vec<u8> {
+        let n = nbytes.min(buf.capacity_bytes());
+        let mut out = vec![0u8; n];
+        if n > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(buf.contents_mut(), out.as_mut_ptr(), n);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn write_kv_bytes(&self, buf: &MetalBuffer, data: &[u8]) {
+        let n = data.len().min(buf.capacity_bytes());
+        if n > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), buf.contents_mut(), n);
+            }
+        }
+    }
+
+    /// GPU-accelerated causal / sliding-window / vision-bidirectional GQA attention over resident F16 KV cache.
+    /// Uses FlashDecoding Split-KV for single-token decode (`seq_len == 1`) with `kv_len >= 128`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gqa_attention(
+        &self,
+        q: &[f32],
+        k_buf: &MetalBuffer,
+        v_buf: &MetalBuffer,
+        seq_len: usize,
+        past_len: usize,
+        total_kv: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        sliding_window: Option<usize>,
+        vision_block_ids: Option<&[i32]>,
+        kv_ring_cap: usize,
+    ) -> Result<Vec<f32>> {
+        if head_dim > 512 {
+            return Err(Error::Backend(format!(
+                "Metal gqa_attn requires head_dim <= 512, got {head_dim}"
+            )));
+        }
+        let mut sc = self.scratch.lock().unwrap();
+        let [s0, s1, s2, s3, ..] = &mut sc.slots;
+        let q_buf = self.ensure_scratch(s0, (q.len() * 4).max(16))?;
+        let o_buf = self.ensure_scratch(s1, (q.len() * 4).max(16))?;
+
+        let sw_u = sliding_window.unwrap_or(0) as u32;
+        let ring_u = kv_ring_cap as u32;
+
+        unsafe {
+            ptr::copy_nonoverlapping(q.as_ptr() as *const u8, q_buf.contents_mut(), q.len() * 4);
+
+            // FlashDecoding Split-KV fast path for single-token decode.
+            if seq_len == 1 && vision_block_ids.is_none() {
+                let kv_len = match sliding_window {
+                    Some(w) => (past_len + 1).min(total_kv).min(w),
+                    None => (past_len + 1).min(total_kv),
+                };
+                if kv_len >= 128 {
+                    let num_splits = (kv_len / 64).clamp(2, 32);
+                    let split_bytes = num_heads * num_splits * (2 + head_dim) * 4;
+                    let sp_buf = self.ensure_scratch(s2, split_bytes)?;
+
+                    #[repr(C)]
+                    struct SplitParams {
+                        past_len: u32,
+                        total_kv: u32,
+                        num_heads: u32,
+                        num_kv_heads: u32,
+                        head_dim: u32,
+                        sliding_window: u32,
+                        kv_ring_cap: u32,
+                        num_splits: u32,
+                    }
+                    let sp = SplitParams {
+                        past_len: past_len as u32,
+                        total_kv: total_kv as u32,
+                        num_heads: num_heads as u32,
+                        num_kv_heads: num_kv_heads as u32,
+                        head_dim: head_dim as u32,
+                        sliding_window: sw_u,
+                        kv_ring_cap: ring_u,
+                        num_splits: num_splits as u32,
+                    };
+                    let rp = [num_heads as u32, head_dim as u32, num_splits as u32, 0u32];
+
+                    let (_pool, cmd, enc) = self.begin_cmd()?;
+                    // Stage 1: Split-KV attention
+                    self.handle
+                        .fns
+                        .msg1_void(enc, self.sel_set_pso, self.pso_gqa_attn_split);
+                    self.handle
+                        .fns
+                        .set_buffer(enc, self.sel_set_buf, q_buf.raw(), 0, 0);
+                    self.handle
+                        .fns
+                        .set_buffer(enc, self.sel_set_buf, k_buf.raw(), 0, 1);
+                    self.handle
+                        .fns
+                        .set_buffer(enc, self.sel_set_buf, v_buf.raw(), 0, 2);
+                    self.handle
+                        .fns
+                        .set_buffer(enc, self.sel_set_buf, sp_buf.raw(), 0, 3);
+                    self.handle.fns.set_bytes(
+                        enc,
+                        self.sel_set_bytes,
+                        &sp as *const SplitParams as *const c_void,
+                        std::mem::size_of::<SplitParams>(),
+                        4,
+                    );
+                    self.handle.fns.dispatch_threadgroups(
+                        enc,
+                        self.sel_dispatch,
+                        MTLSize {
+                            width: num_splits,
+                            height: num_heads,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: 32,
+                            height: 4,
+                            depth: 1,
+                        },
+                    );
+                    // Stage 2: Log-sum-exp reduction across splits (same command encoder)
+                    self.handle
+                        .fns
+                        .msg1_void(enc, self.sel_set_pso, self.pso_gqa_attn_reduce);
+                    self.handle
+                        .fns
+                        .set_buffer(enc, self.sel_set_buf, sp_buf.raw(), 0, 0);
+                    self.handle
+                        .fns
+                        .set_buffer(enc, self.sel_set_buf, o_buf.raw(), 0, 1);
+                    self.handle.fns.set_bytes(
+                        enc,
+                        self.sel_set_bytes,
+                        rp.as_ptr() as *const c_void,
+                        std::mem::size_of_val(&rp),
+                        2,
+                    );
+                    self.handle.fns.dispatch_threadgroups(
+                        enc,
+                        self.sel_dispatch,
+                        MTLSize {
+                            width: num_heads,
+                            height: 1,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: 128,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                    self.finish_cmd(cmd, enc);
+
+                    let mut out = vec![0.0f32; q.len()];
+                    ptr::copy_nonoverlapping(
+                        o_buf.contents_mut() as *const f32,
+                        out.as_mut_ptr(),
+                        q.len(),
+                    );
+                    return Ok(out);
+                }
+            }
+
+            // General path (prefill, short decode, or vision-bidirectional)
+            let bids_bytes = vision_block_ids.map_or(16, |b| (b.len() * 4).max(16));
+            let b_buf = self.ensure_scratch(s3, bids_bytes)?;
+            if let Some(bids) = vision_block_ids {
+                ptr::copy_nonoverlapping(
+                    bids.as_ptr() as *const u8,
+                    b_buf.contents_mut(),
+                    bids.len() * 4,
+                );
+            }
+
+            #[repr(C)]
+            struct GqaParams {
+                seq_len: u32,
+                past_len: u32,
+                total_kv: u32,
+                num_heads: u32,
+                num_kv_heads: u32,
+                head_dim: u32,
+                sliding_window: u32,
+                has_vis_bidir: u32,
+                kv_ring_cap: u32,
+                _pad: u32,
+            }
+            let gp = GqaParams {
+                seq_len: seq_len as u32,
+                past_len: past_len as u32,
+                total_kv: total_kv as u32,
+                num_heads: num_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                sliding_window: sw_u,
+                has_vis_bidir: if vision_block_ids.is_some() { 1 } else { 0 },
+                kv_ring_cap: ring_u,
+                _pad: 0,
+            };
+
+            let (_pool, cmd, enc) = self.begin_cmd()?;
+            self.handle
+                .fns
+                .msg1_void(enc, self.sel_set_pso, self.pso_gqa_attn);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, q_buf.raw(), 0, 0);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, k_buf.raw(), 0, 1);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, v_buf.raw(), 0, 2);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, b_buf.raw(), 0, 3);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, o_buf.raw(), 0, 4);
+            self.handle.fns.set_bytes(
+                enc,
+                self.sel_set_bytes,
+                &gp as *const GqaParams as *const c_void,
+                std::mem::size_of::<GqaParams>(),
+                5,
+            );
+            self.handle.fns.dispatch_threadgroups(
+                enc,
+                self.sel_dispatch,
+                MTLSize {
+                    width: seq_len,
+                    height: num_heads,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                },
+            );
+            self.finish_cmd(cmd, enc);
+
+            let mut out = vec![0.0f32; q.len()];
+            ptr::copy_nonoverlapping(
+                o_buf.contents_mut() as *const f32,
+                out.as_mut_ptr(),
+                q.len(),
+            );
+            Ok(out)
+        }
+    }
 }
 
 fn validate_metal_qtype(qtype_id: u32) -> Result<()> {
@@ -2009,6 +2365,400 @@ kernel void vision_attn_f32(
     for (uint i = 0u; i < n_elems; ++i) {
         uint d = tid + i * 32u;
         if (d < head_dim) o_vec[d] = o_reg[i] * inv_l;
+    }
+}
+
+struct GqaParams {
+    uint seq_len;
+    uint past_len;
+    uint total_kv;
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint sliding_window;
+    uint has_vis_bidir;
+    uint kv_ring_cap;
+    uint _pad;
+};
+
+struct GqaSplitParams {
+    uint past_len;
+    uint total_kv;
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint sliding_window;
+    uint kv_ring_cap;
+    uint num_splits;
+};
+
+kernel void gqa_attn_f16(
+    device const float* Q      [[buffer(0)]],
+    device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]],
+    device const int* vis_bids [[buffer(3)]],
+    device float* O            [[buffer(4)]],
+    constant GqaParams& p      [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    uint qi = tgid.x;
+    uint h  = tgid.y;
+    if (qi >= p.seq_len || h >= p.num_heads) return;
+
+    uint tid = lid.x;
+    uint w   = lid.y;
+    uint kvh = h / (p.num_heads / p.num_kv_heads);
+    uint q_pos = p.past_len + qi;
+    uint hd = p.head_dim;
+
+    device const float* q_vec = Q + (size_t(qi) * p.num_heads + h) * hd;
+    float q_reg[16];
+    float o_reg[16];
+    for (uint i = 0u; i < 16u; ++i) o_reg[i] = 0.0f;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[4][512];
+
+    if (p.has_vis_bidir == 0u && ((hd & 3u) == 0u)) {
+        uint n_vec = (hd / 4u + 31u) / 32u;
+        for (uint v = 0u; v < n_vec; ++v) {
+            uint d0 = (tid + v * 32u) * 4u;
+            if (d0 < hd) {
+                float4 qv = ((device const float4*)(q_vec + d0))[0];
+                q_reg[v * 4u + 0u] = qv.x; q_reg[v * 4u + 1u] = qv.y;
+                q_reg[v * 4u + 2u] = qv.z; q_reg[v * 4u + 3u] = qv.w;
+            }
+        }
+        uint ki_end = min(q_pos + 1u, p.total_kv);
+        uint ki_start = (p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
+                      ? (q_pos + 1u - p.sliding_window) : 0u;
+        for (uint ki = ki_start + w; ki < ki_end; ki += 4u) {
+            uint slot = (p.kv_ring_cap > 0u) ? (ki % p.kv_ring_cap) : ki;
+            size_t kv_off = (size_t(slot) * p.num_kv_heads + kvh) * hd;
+            device const half4* k4 = (device const half4*)(K_cache + kv_off);
+            float dot = 0.0f;
+            for (uint v = 0u; v < n_vec; ++v) {
+                uint vi = tid + v * 32u;
+                if (vi * 4u < hd) {
+                    float4 kv = float4(k4[vi]);
+                    dot = fma(q_reg[v * 4u + 0u], kv.x, dot);
+                    dot = fma(q_reg[v * 4u + 1u], kv.y, dot);
+                    dot = fma(q_reg[v * 4u + 2u], kv.z, dot);
+                    dot = fma(q_reg[v * 4u + 3u], kv.w, dot);
+                }
+            }
+            float s = simd_sum(dot);
+            float new_m = max(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+            float exp_s   = exp(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            device const half4* v4 = (device const half4*)(V_cache + kv_off);
+            for (uint v = 0u; v < n_vec; ++v) {
+                uint vi = tid + v * 32u;
+                if (vi * 4u < hd) {
+                    float4 vv = float4(v4[vi]);
+                    o_reg[v * 4u + 0u] = fma(exp_s, vv.x, o_reg[v * 4u + 0u] * exp_old);
+                    o_reg[v * 4u + 1u] = fma(exp_s, vv.y, o_reg[v * 4u + 1u] * exp_old);
+                    o_reg[v * 4u + 2u] = fma(exp_s, vv.z, o_reg[v * 4u + 2u] * exp_old);
+                    o_reg[v * 4u + 3u] = fma(exp_s, vv.w, o_reg[v * 4u + 3u] * exp_old);
+                }
+            }
+        }
+        for (uint v = 0u; v < n_vec; ++v) {
+            uint d0 = (tid + v * 32u) * 4u;
+            if (d0 < hd) {
+                sm_o[w][d0 + 0u] = o_reg[v * 4u + 0u];
+                sm_o[w][d0 + 1u] = o_reg[v * 4u + 1u];
+                sm_o[w][d0 + 2u] = o_reg[v * 4u + 2u];
+                sm_o[w][d0 + 3u] = o_reg[v * 4u + 3u];
+            }
+        }
+    } else {
+        uint n_elems = (hd + 31u) / 32u;
+        for (uint i = 0u; i < n_elems; ++i) {
+            uint d = tid + i * 32u;
+            q_reg[i] = (d < hd) ? q_vec[d] : 0.0f;
+        }
+        int qb = (p.has_vis_bidir != 0u) ? vis_bids[qi] : -1;
+        uint ki_end = (p.has_vis_bidir != 0u) ? p.total_kv : min(q_pos + 1u, p.total_kv);
+        uint ki_start = (p.has_vis_bidir == 0u && p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
+                      ? (q_pos + 1u - p.sliding_window) : 0u;
+        for (uint ki = ki_start + w; ki < ki_end; ki += 4u) {
+            if (p.has_vis_bidir != 0u) {
+                bool causal = (ki <= q_pos);
+                bool same_block = (qb >= 0 && ki >= p.past_len && qb == vis_bids[ki - p.past_len]);
+                uint dist = (q_pos >= ki) ? (q_pos - ki) : (ki - q_pos);
+                bool in_win = (p.sliding_window == 0u) || (dist < p.sliding_window);
+                if (!((causal || same_block) && in_win)) continue;
+            }
+            uint slot = (p.kv_ring_cap > 0u) ? (ki % p.kv_ring_cap) : ki;
+            size_t kv_off = (size_t(slot) * p.num_kv_heads + kvh) * hd;
+            device const half* k_vec = K_cache + kv_off;
+            float dot = 0.0f;
+            for (uint i = 0u; i < n_elems; ++i) {
+                uint d = tid + i * 32u;
+                if (d < hd) dot = fma(q_reg[i], float(k_vec[d]), dot);
+            }
+            float s = simd_sum(dot);
+            float new_m = max(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+            float exp_s   = exp(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            device const half* v_vec = V_cache + kv_off;
+            for (uint i = 0u; i < n_elems; ++i) {
+                uint d = tid + i * 32u;
+                if (d < hd) o_reg[i] = fma(exp_s, float(v_vec[d]), o_reg[i] * exp_old);
+            }
+        }
+        for (uint i = 0u; i < n_elems; ++i) {
+            uint d = tid + i * 32u;
+            if (d < hd) sm_o[w][d] = o_reg[i];
+        }
+    }
+
+    if (tid == 0u) {
+        sm_m[w] = m_max;
+        sm_l[w] = l_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (w == 0u) {
+        float g_m = -1e30f;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (sm_l[j] > 0.0f) g_m = max(g_m, sm_m[j]);
+        }
+        float a0 = (sm_l[0] > 0.0f) ? exp(sm_m[0] - g_m) : 0.0f;
+        float a1 = (sm_l[1] > 0.0f) ? exp(sm_m[1] - g_m) : 0.0f;
+        float a2 = (sm_l[2] > 0.0f) ? exp(sm_m[2] - g_m) : 0.0f;
+        float a3 = (sm_l[3] > 0.0f) ? exp(sm_m[3] - g_m) : 0.0f;
+        float g_l = sm_l[0] * a0 + sm_l[1] * a1 + sm_l[2] * a2 + sm_l[3] * a3;
+        float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        device float* o_vec = O + (size_t(qi) * p.num_heads + h) * hd;
+        for (uint d = tid; d < hd; d += 32u) {
+            float acc = a0 * sm_o[0][d] + a1 * sm_o[1][d]
+                      + a2 * sm_o[2][d] + a3 * sm_o[3][d];
+            o_vec[d] = acc * inv_l;
+        }
+    }
+}
+
+kernel void gqa_attn_split_f16(
+    device const float* Q      [[buffer(0)]],
+    device const half* K_cache [[buffer(1)]],
+    device const half* V_cache [[buffer(2)]],
+    device float* split_out    [[buffer(3)]],
+    constant GqaSplitParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    uint sp = tgid.x;
+    uint h  = tgid.y;
+    if (sp >= p.num_splits || h >= p.num_heads) return;
+
+    uint tid = lid.x;
+    uint w   = lid.y;
+    uint hd  = p.head_dim;
+    uint q_pos = p.past_len;
+    uint ki_end = min(q_pos + 1u, p.total_kv);
+    uint ki_start = (p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
+                  ? (q_pos + 1u - p.sliding_window) : 0u;
+    uint kv_len = (ki_end > ki_start) ? (ki_end - ki_start) : 0u;
+    uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
+    uint s_start = ki_start + sp * chunk;
+    uint s_end = min(s_start + chunk, ki_end);
+
+    size_t out_stride = size_t(2u + hd);
+    device float* sp_dst = split_out + (size_t(h) * p.num_splits + sp) * out_stride;
+
+    if (s_start >= s_end) {
+        if (w == 0u && tid == 0u) {
+            sp_dst[0] = -1e30f;
+            sp_dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    uint kvh = h / (p.num_heads / p.num_kv_heads);
+    device const float* q_vec = Q + size_t(h) * hd;
+
+    float q_reg[16];
+    float o_reg[16];
+    for (uint i = 0u; i < 16u; ++i) o_reg[i] = 0.0f;
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[4][512];
+
+    if ((hd & 3u) == 0u) {
+        uint n_vec = (hd / 4u + 31u) / 32u;
+        for (uint v = 0u; v < n_vec; ++v) {
+            uint d0 = (tid + v * 32u) * 4u;
+            if (d0 < hd) {
+                float4 qv = ((device const float4*)(q_vec + d0))[0];
+                q_reg[v * 4u + 0u] = qv.x; q_reg[v * 4u + 1u] = qv.y;
+                q_reg[v * 4u + 2u] = qv.z; q_reg[v * 4u + 3u] = qv.w;
+            }
+        }
+        for (uint ki = s_start + w; ki < s_end; ki += 4u) {
+            uint slot = (p.kv_ring_cap > 0u) ? (ki % p.kv_ring_cap) : ki;
+            size_t kv_off = (size_t(slot) * p.num_kv_heads + kvh) * hd;
+            device const half4* k4 = (device const half4*)(K_cache + kv_off);
+            float dot = 0.0f;
+            for (uint v = 0u; v < n_vec; ++v) {
+                uint vi = tid + v * 32u;
+                if (vi * 4u < hd) {
+                    float4 kv = float4(k4[vi]);
+                    dot = fma(q_reg[v * 4u + 0u], kv.x, dot);
+                    dot = fma(q_reg[v * 4u + 1u], kv.y, dot);
+                    dot = fma(q_reg[v * 4u + 2u], kv.z, dot);
+                    dot = fma(q_reg[v * 4u + 3u], kv.w, dot);
+                }
+            }
+            float s = simd_sum(dot);
+            float new_m = max(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+            float exp_s   = exp(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            device const half4* v4 = (device const half4*)(V_cache + kv_off);
+            for (uint v = 0u; v < n_vec; ++v) {
+                uint vi = tid + v * 32u;
+                if (vi * 4u < hd) {
+                    float4 vv = float4(v4[vi]);
+                    o_reg[v * 4u + 0u] = fma(exp_s, vv.x, o_reg[v * 4u + 0u] * exp_old);
+                    o_reg[v * 4u + 1u] = fma(exp_s, vv.y, o_reg[v * 4u + 1u] * exp_old);
+                    o_reg[v * 4u + 2u] = fma(exp_s, vv.z, o_reg[v * 4u + 2u] * exp_old);
+                    o_reg[v * 4u + 3u] = fma(exp_s, vv.w, o_reg[v * 4u + 3u] * exp_old);
+                }
+            }
+        }
+        for (uint v = 0u; v < n_vec; ++v) {
+            uint d0 = (tid + v * 32u) * 4u;
+            if (d0 < hd) {
+                sm_o[w][d0 + 0u] = o_reg[v * 4u + 0u];
+                sm_o[w][d0 + 1u] = o_reg[v * 4u + 1u];
+                sm_o[w][d0 + 2u] = o_reg[v * 4u + 2u];
+                sm_o[w][d0 + 3u] = o_reg[v * 4u + 3u];
+            }
+        }
+    } else {
+        uint n_elems = (hd + 31u) / 32u;
+        for (uint i = 0u; i < n_elems; ++i) {
+            uint d = tid + i * 32u;
+            q_reg[i] = (d < hd) ? q_vec[d] : 0.0f;
+        }
+        for (uint ki = s_start + w; ki < s_end; ki += 4u) {
+            uint slot = (p.kv_ring_cap > 0u) ? (ki % p.kv_ring_cap) : ki;
+            size_t kv_off = (size_t(slot) * p.num_kv_heads + kvh) * hd;
+            device const half* k_vec = K_cache + kv_off;
+            float dot = 0.0f;
+            for (uint i = 0u; i < n_elems; ++i) {
+                uint d = tid + i * 32u;
+                if (d < hd) dot = fma(q_reg[i], float(k_vec[d]), dot);
+            }
+            float s = simd_sum(dot);
+            float new_m = max(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+            float exp_s   = exp(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            device const half* v_vec = V_cache + kv_off;
+            for (uint i = 0u; i < n_elems; ++i) {
+                uint d = tid + i * 32u;
+                if (d < hd) o_reg[i] = fma(exp_s, float(v_vec[d]), o_reg[i] * exp_old);
+            }
+        }
+        for (uint i = 0u; i < n_elems; ++i) {
+            uint d = tid + i * 32u;
+            if (d < hd) sm_o[w][d] = o_reg[i];
+        }
+    }
+
+    if (tid == 0u) {
+        sm_m[w] = m_max;
+        sm_l[w] = l_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (w == 0u) {
+        float g_m = -1e30f;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (sm_l[j] > 0.0f) g_m = max(g_m, sm_m[j]);
+        }
+        float a0 = (sm_l[0] > 0.0f) ? exp(sm_m[0] - g_m) : 0.0f;
+        float a1 = (sm_l[1] > 0.0f) ? exp(sm_m[1] - g_m) : 0.0f;
+        float a2 = (sm_l[2] > 0.0f) ? exp(sm_m[2] - g_m) : 0.0f;
+        float a3 = (sm_l[3] > 0.0f) ? exp(sm_m[3] - g_m) : 0.0f;
+        float g_l = sm_l[0] * a0 + sm_l[1] * a1 + sm_l[2] * a2 + sm_l[3] * a3;
+        if (tid == 0u) {
+            sp_dst[0] = g_m;
+            sp_dst[1] = g_l;
+        }
+        for (uint d = tid; d < hd; d += 32u) {
+            sp_dst[2u + d] = a0 * sm_o[0][d] + a1 * sm_o[1][d]
+                           + a2 * sm_o[2][d] + a3 * sm_o[3][d];
+        }
+    }
+}
+
+kernel void gqa_attn_reduce_f32(
+    device const float* split_out [[buffer(0)]],
+    device float* O               [[buffer(1)]],
+    constant uint4& p             [[buffer(2)]],
+    uint h   [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint num_heads = p.x, hd = p.y, num_splits = p.z;
+    if (h >= num_heads) return;
+
+    size_t stride = size_t(2u + hd);
+    device const float* base = split_out + size_t(h) * num_splits * stride;
+
+    threadgroup float sm_alpha[64];
+    threadgroup float sm_inv_l;
+
+    if (tid == 0u) {
+        float g_m = -1e30f;
+        for (uint sp = 0u; sp < num_splits; ++sp) {
+            device const float* sp_p = base + size_t(sp) * stride;
+            if (sp_p[1] > 0.0f) g_m = max(g_m, sp_p[0]);
+        }
+        float g_l = 0.0f;
+        for (uint sp = 0u; sp < num_splits; ++sp) {
+            device const float* sp_p = base + size_t(sp) * stride;
+            float sl = sp_p[1];
+            float a = (sl > 0.0f) ? exp(sp_p[0] - g_m) : 0.0f;
+            sm_alpha[sp] = a;
+            g_l += sl * a;
+        }
+        sm_inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_l = sm_inv_l;
+    device float* o_vec = O + size_t(h) * hd;
+    for (uint d = tid; d < hd; d += 128u) {
+        float acc = 0.0f;
+        for (uint sp = 0u; sp < num_splits; ++sp) {
+            float a = sm_alpha[sp];
+            if (a != 0.0f) {
+                acc = fma(a, base[size_t(sp) * stride + 2u + d], acc);
+            }
+        }
+        o_vec[d] = acc * inv_l;
     }
 }
 "#;

@@ -188,7 +188,9 @@ impl SafeTensors {
                     .iter()
                     .try_fold(1usize, |acc, &d| acc.checked_mul(d))
                     .and_then(|numel| numel.checked_mul(dtype.byte_size()))
-                    .ok_or_else(|| Error::Safetensors(format!("shape byte_size overflow for {name}")))?;
+                    .ok_or_else(|| {
+                        Error::Safetensors(format!("shape byte_size overflow for {name}"))
+                    })?;
                 if end - start != expected_bytes {
                     return Err(Error::Safetensors(format!(
                         "tensor {name} byte size {} does not match shape*dtype {expected_bytes}",
@@ -305,6 +307,57 @@ pub fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
+/// IEEE 754 f32 to half-precision (binary16) conversion (round-to-nearest-even).
+#[inline]
+pub fn f32_to_f16(f: f32) -> u16 {
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 255 {
+        // Inf or NaN
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        };
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        // Overflow to Inf
+        return sign | 0x7C00;
+    }
+    if unbiased < -14 {
+        // Subnormal or underflow to zero
+        if unbiased < -25 {
+            return sign;
+        }
+        let full_mant = 0x0080_0000 | mant;
+        let shift = (-14 - unbiased) + 13;
+        let half_mant = full_mant >> shift;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let rounded = if rem > half || (rem == half && (half_mant & 1) != 0) {
+            half_mant + 1
+        } else {
+            half_mant
+        };
+        return sign | (rounded as u16);
+    }
+
+    let h_exp = ((unbiased + 15) as u32) << 10;
+    let h_mant = mant >> 13;
+    let rem = mant & 0x1FFF;
+    let rounded = if rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0) {
+        h_mant + 1
+    } else {
+        h_mant
+    };
+    sign | ((h_exp + rounded) as u16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +373,16 @@ mod tests {
         assert!(f16_to_f32(0x7E00).is_nan());
         // Smallest positive subnormal: 2^-24
         assert!((f16_to_f32(0x0001) - 2.0f32.powi(-24)).abs() < 1e-12);
+
+        // Round-trip f32_to_f16
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f32_to_f16(1.0), 0x3C00);
+        assert_eq!(f32_to_f16(-2.0), 0xC000);
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xFC00);
+        assert!((f16_to_f32(f32_to_f16(std::f32::consts::PI)) - 3.140625).abs() < 1e-5);
+        assert_eq!(f32_to_f16(2.0f32.powi(-24)), 0x0001);
     }
 
     #[test]

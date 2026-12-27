@@ -19,9 +19,9 @@ use crate::error::{Error, Result};
 
 mod ffi;
 
-pub use ffi::{CudaBuffer, CudaGraphExec, CudaWeightDesc};
 pub(crate) use ffi::CUdeviceptr;
 use ffi::*;
+pub use ffi::{CudaBuffer, CudaGraphExec, CudaWeightDesc};
 
 struct CudaScratch {
     slots: [Option<CudaBuffer>; NUM_SCRATCH_SLOTS],
@@ -64,6 +64,7 @@ pub(crate) const SCRATCH_ARGMAX_TMP: usize = 18;
 pub(crate) const SCRATCH_ARGMAX_OUT: usize = 19;
 pub(crate) const SCRATCH_XQ8: usize = 20;
 pub(crate) const SCRATCH_STEP_POS: usize = 21;
+pub(crate) const SCRATCH_ATTN_SPLIT: usize = 22;
 
 pub struct CudaBackend {
     fns: CudaFns,
@@ -100,6 +101,8 @@ pub struct CudaBackend {
     fn_moe_down_reduce_dp4a: CUfunction,
     fn_rope_inplace: CUfunction,
     fn_gqa_attn: CUfunction,
+    fn_gqa_attn_split: CUfunction,
+    fn_gqa_attn_reduce: CUfunction,
     fn_residual_add: CUfunction,
     fn_scale_inplace: CUfunction,
     fn_ple_combine: CUfunction,
@@ -1143,6 +1146,106 @@ impl<'a> CudaSession<'a> {
                 "gqa_attn_f32 requires head_dim <= 512, got {head_dim}"
             )));
         }
+        // FlashDecoding Split-KV fast path for single-token causal/sliding decode.
+        if seq_len == 1 && vis_bids_ptr.is_none() {
+            let num_splits: usize = if d_pos_ptr.is_some() {
+                // Fixed split count for CUDA Graph capture/replay (dynamic d_pos on GPU).
+                if sliding_window.is_some_and(|w| w <= 512) {
+                    8
+                } else {
+                    32
+                }
+            } else {
+                let kv_len = match sliding_window {
+                    Some(w) => (past_len + 1).min(total_kv).min(w),
+                    None => (past_len + 1).min(total_kv),
+                };
+                if kv_len >= 128 {
+                    (kv_len / 64).clamp(2, 64)
+                } else {
+                    1
+                }
+            };
+
+            if num_splits > 1 {
+                let split_bytes = num_heads * num_splits * (2 + head_dim) * 4;
+                let mut sp_ptr = self.ensure_slot(SCRATCH_ATTN_SPLIT, split_bytes)?;
+                let mut qa = q_ptr;
+                let mut ka = k_cache_ptr;
+                let mut va = v_cache_ptr;
+                let mut pl_u = past_len as u32;
+                let mut tkv_u = total_kv as u32;
+                let mut dpos_a = d_pos_ptr.unwrap_or(0);
+                let mut nh_u = num_heads as u32;
+                let mut nkvh_u = num_kv_heads as u32;
+                let mut hd_u = head_dim as u32;
+                let mut sw_u = sliding_window.unwrap_or(0) as u32;
+                let mut f16_u = if kv_is_f16 { 1u32 } else { 0u32 };
+                let mut ring_u = kv_ring_cap as u32;
+                let mut ns_u = num_splits as u32;
+                let mut params1: [*mut c_void; 14] = [
+                    &mut qa as *mut _ as *mut c_void,
+                    &mut ka as *mut _ as *mut c_void,
+                    &mut va as *mut _ as *mut c_void,
+                    &mut sp_ptr as *mut _ as *mut c_void,
+                    &mut pl_u as *mut _ as *mut c_void,
+                    &mut tkv_u as *mut _ as *mut c_void,
+                    &mut dpos_a as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut nkvh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut sw_u as *mut _ as *mut c_void,
+                    &mut f16_u as *mut _ as *mut c_void,
+                    &mut ring_u as *mut _ as *mut c_void,
+                    &mut ns_u as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    check_cu(
+                        (self.cu.fns.cuLaunchKernel)(
+                            self.cu.fn_gqa_attn_split,
+                            ns_u,
+                            nh_u,
+                            1,
+                            32,
+                            4,
+                            1,
+                            0,
+                            self.stream(),
+                            params1.as_mut_ptr(),
+                            ptr::null_mut(),
+                        ),
+                        "cuLaunchKernel(gqa_attn_split_f32)",
+                    )?;
+                }
+                let mut oa = o_ptr;
+                let mut params2: [*mut c_void; 5] = [
+                    &mut sp_ptr as *mut _ as *mut c_void,
+                    &mut oa as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut ns_u as *mut _ as *mut c_void,
+                ];
+                return unsafe {
+                    check_cu(
+                        (self.cu.fns.cuLaunchKernel)(
+                            self.cu.fn_gqa_attn_reduce,
+                            nh_u,
+                            1,
+                            1,
+                            128,
+                            1,
+                            1,
+                            0,
+                            self.stream(),
+                            params2.as_mut_ptr(),
+                            ptr::null_mut(),
+                        ),
+                        "cuLaunchKernel(gqa_attn_reduce_f32)",
+                    )
+                };
+            }
+        }
+
         let mut qa = q_ptr;
         let mut ka = k_cache_ptr;
         let mut va = v_cache_ptr;
@@ -1890,6 +1993,8 @@ impl CudaBackend {
             let fn_moe_down_reduce_dp4a = get_fn("moe_down_reduce_dp4a")?;
             let fn_rope_inplace = get_fn("rope_inplace_f32")?;
             let fn_gqa_attn = get_fn("gqa_attn_f32")?;
+            let fn_gqa_attn_split = get_fn("gqa_attn_split_f32")?;
+            let fn_gqa_attn_reduce = get_fn("gqa_attn_reduce_f32")?;
             let fn_residual_add = get_fn("residual_add_f32")?;
             let fn_scale_inplace = get_fn("scale_inplace_f32")?;
             let fn_ple_combine = get_fn("ple_combine_f32")?;
@@ -1965,6 +2070,8 @@ impl CudaBackend {
                 fn_moe_down_reduce_dp4a,
                 fn_rope_inplace,
                 fn_gqa_attn,
+                fn_gqa_attn_split,
+                fn_gqa_attn_reduce,
                 fn_residual_add,
                 fn_scale_inplace,
                 fn_ple_combine,
@@ -2650,4 +2757,3 @@ impl Drop for CudaBackend {
         // (weights, scratch, and any live KvCache) has been freed.
     }
 }
-

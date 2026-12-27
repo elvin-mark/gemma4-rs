@@ -180,8 +180,7 @@ impl CpuPool {
                             }
                         }
                         if cur_gen == seen_gen {
-                            let mut guard =
-                                sh.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut guard = sh.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
                             sh.parked_workers.fetch_add(1, Ordering::SeqCst);
                             loop {
                                 cur_gen = sh.generation.load(Ordering::SeqCst);
@@ -199,19 +198,20 @@ impl CpuPool {
                         let task = unsafe { *sh.task.get() };
 
                         if worker_id < task.active_workers {
-                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                loop {
-                                    let idx = sh.next_task.fetch_add(1, Ordering::Relaxed);
-                                    if idx >= task.num_tasks {
-                                        break;
+                            let res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    loop {
+                                        let idx = sh.next_task.fetch_add(1, Ordering::Relaxed);
+                                        if idx >= task.num_tasks {
+                                            break;
+                                        }
+                                        // SAFETY: Caller holds `dispatch_lock` and `PoolWaitGuard`
+                                        // blocks until `remaining == 0` even on unwind.
+                                        unsafe {
+                                            (*task.func)(idx);
+                                        }
                                     }
-                                    // SAFETY: Caller holds `dispatch_lock` and `PoolWaitGuard`
-                                    // blocks until `remaining == 0` even on unwind.
-                                    unsafe {
-                                        (*task.func)(idx);
-                                    }
-                                }
-                            }));
+                                }));
                             if let Err(payload) = res {
                                 let mut slot =
                                     sh.worker_panic.lock().unwrap_or_else(|e| e.into_inner());
@@ -254,10 +254,7 @@ impl CpuPool {
         }
 
         let active_workers = use_threads - 1;
-        let _dispatch = self
-            .dispatch_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if self.shared.has_panic.swap(false, Ordering::AcqRel) {
             *self
@@ -607,7 +604,10 @@ pub fn mlp_gate_up_geglu_quantized(
     let num_chunks = if threads <= 1 {
         1
     } else {
-        (threads * 4).min(inter.div_ceil(16)).max(threads).min(inter)
+        (threads * 4)
+            .min(inter.div_ceil(16))
+            .max(threads)
+            .min(inter)
     };
     let cols_per_chunk = inter.div_ceil(num_chunks);
     let out_ptr = SyncMutPtr(out.as_mut_ptr());
@@ -2789,6 +2789,11 @@ pub fn softmax_inplace(logits: &mut [f32]) {
 }
 
 /// Multi-threaded causal / sliding-window / vision-bidirectional GQA attention (`scaling = 1.0`).
+///
+/// For single-token decode (`seq_len == 1 && vision_block_ids.is_none()`), uses tiled
+/// Split-KV FlashDecoding grouped by KV head: each K/V vector is loaded once for all
+/// `kv_groups` query heads sharing that KV head (cutting RAM bandwidth by `kv_groups`x)
+/// and long KV histories are split across all available CPU threads.
 #[allow(clippy::too_many_arguments)]
 pub fn causal_gqa_attention(
     q: &[f32],
@@ -2808,6 +2813,183 @@ pub fn causal_gqa_attention(
     let kv_groups = num_heads / num_kv_heads;
     let mut attn_out = vec![0.0f32; seq_len * num_heads * head_dim];
     let use_vision_bidir = vision_block_ids.is_some();
+
+    // Fast path: single-token causal/sliding decode with Split-KV + GQA KV-head grouping.
+    if seq_len == 1 && !use_vision_bidir {
+        let q_pos = past_len;
+        let ki_end = (q_pos + 1).min(total_kv);
+        let ki_start = match sliding_window {
+            Some(w) if q_pos + 1 > w => q_pos + 1 - w,
+            _ => 0,
+        };
+        let kv_len = ki_end.saturating_sub(ki_start);
+        if kv_len == 0 {
+            return attn_out;
+        }
+
+        const TILE: usize = 64;
+        let max_splits = (kv_len / 64).clamp(1, 32);
+        let num_splits = if num_threads > 1 && kv_len >= 128 {
+            num_threads.div_ceil(num_kv_heads).min(max_splits).max(1)
+        } else {
+            1
+        };
+
+        let total_tasks = num_kv_heads * num_splits;
+        let threads = if kv_len * num_heads * head_dim >= 32_768 && num_threads > 1 {
+            num_threads.min(total_tasks)
+        } else {
+            1
+        };
+
+        // Per-(split, head) partial accumulators: m, l, and O[head_dim].
+        let mut split_m = vec![f32::NEG_INFINITY; num_splits * num_heads];
+        let mut split_l = vec![0.0f32; num_splits * num_heads];
+        let mut split_o = vec![0.0f32; num_splits * num_heads * head_dim];
+
+        let m_ptr = SyncMutPtr(split_m.as_mut_ptr());
+        let l_ptr = SyncMutPtr(split_l.as_mut_ptr());
+        let o_ptr = SyncMutPtr(split_o.as_mut_ptr());
+
+        let chunk = kv_len.div_ceil(num_splits);
+        parallel_for(total_tasks, threads, |task| {
+            let kvh = task / num_splits;
+            let sp = task % num_splits;
+            let s_start = ki_start + sp * chunk;
+            let s_end = (s_start + chunk).min(ki_end);
+            if s_start >= s_end {
+                return;
+            }
+            let h_base = kvh * kv_groups;
+
+            let mut m_acc = vec![f32::NEG_INFINITY; kv_groups];
+            let mut l_acc = vec![0.0f32; kv_groups];
+            let mut o_acc = vec![0.0f32; kv_groups * head_dim];
+            let mut tile_scores = vec![0.0f32; kv_groups * TILE];
+
+            let mut t0 = s_start;
+            while t0 < s_end {
+                let tlen = (s_end - t0).min(TILE);
+
+                // 1. Load each K vector once and dot with all `kv_groups` Q heads.
+                for ti in 0..tlen {
+                    let ki = t0 + ti;
+                    let slot = if kv_ring_cap > 0 {
+                        ki % kv_ring_cap
+                    } else {
+                        ki
+                    };
+                    let k_off = (slot * num_kv_heads + kvh) * head_dim;
+                    let k_vec = &k_cache[k_off..k_off + head_dim];
+                    for g in 0..kv_groups {
+                        let h = h_base + g;
+                        let q_vec = &q[h * head_dim..(h + 1) * head_dim];
+                        tile_scores[g * TILE + ti] = dot_f32(q_vec, k_vec);
+                    }
+                }
+
+                // 2. Online softmax update once per tile (not per token).
+                for g in 0..kv_groups {
+                    let sc = &mut tile_scores[g * TILE..g * TILE + tlen];
+                    let mut tmax = f32::NEG_INFINITY;
+                    for &s in sc.iter() {
+                        if s > tmax {
+                            tmax = s;
+                        }
+                    }
+                    let new_m = m_acc[g].max(tmax);
+                    let exp_old = if l_acc[g] > 0.0 {
+                        (m_acc[g] - new_m).exp()
+                    } else {
+                        0.0
+                    };
+                    if exp_old != 1.0 && l_acc[g] > 0.0 {
+                        let o_slice = &mut o_acc[g * head_dim..(g + 1) * head_dim];
+                        for x in o_slice.iter_mut() {
+                            *x *= exp_old;
+                        }
+                    }
+                    let mut tile_l = 0.0f32;
+                    for s in sc.iter_mut() {
+                        let w = (*s - new_m).exp();
+                        *s = w;
+                        tile_l += w;
+                    }
+                    l_acc[g] = l_acc[g] * exp_old + tile_l;
+                    m_acc[g] = new_m;
+                }
+
+                // 3. Load each V vector once and accumulate across all `kv_groups` Q heads.
+                for ti in 0..tlen {
+                    let ki = t0 + ti;
+                    let slot = if kv_ring_cap > 0 {
+                        ki % kv_ring_cap
+                    } else {
+                        ki
+                    };
+                    let v_off = (slot * num_kv_heads + kvh) * head_dim;
+                    let v_vec = &v_cache[v_off..v_off + head_dim];
+                    for g in 0..kv_groups {
+                        let w = tile_scores[g * TILE + ti];
+                        if w != 0.0 {
+                            axpy_f32(&mut o_acc[g * head_dim..(g + 1) * head_dim], v_vec, w);
+                        }
+                    }
+                }
+
+                t0 += tlen;
+            }
+
+            // SAFETY: Each `(sp, h_base + g)` is owned exclusively by this `(kvh, sp)` task.
+            let mp = m_ptr;
+            let lp = l_ptr;
+            let op = o_ptr;
+            for g in 0..kv_groups {
+                let h = h_base + g;
+                let idx = sp * num_heads + h;
+                unsafe {
+                    *mp.0.add(idx) = m_acc[g];
+                    *lp.0.add(idx) = l_acc[g];
+                    std::ptr::copy_nonoverlapping(
+                        o_acc.as_ptr().add(g * head_dim),
+                        op.0.add(idx * head_dim),
+                        head_dim,
+                    );
+                }
+            }
+        });
+
+        // Combine splits per head via exact log-sum-exp.
+        for h in 0..num_heads {
+            let mut g_m = f32::NEG_INFINITY;
+            for sp in 0..num_splits {
+                let idx = sp * num_heads + h;
+                if split_l[idx] > 0.0 && split_m[idx] > g_m {
+                    g_m = split_m[idx];
+                }
+            }
+            let o_dst = &mut attn_out[h * head_dim..(h + 1) * head_dim];
+            let mut g_l = 0.0f32;
+            for sp in 0..num_splits {
+                let idx = sp * num_heads + h;
+                let sl = split_l[idx];
+                if sl > 0.0 {
+                    let alpha = (split_m[idx] - g_m).exp();
+                    g_l += sl * alpha;
+                    let o_src = &split_o[idx * head_dim..(idx + 1) * head_dim];
+                    axpy_f32(o_dst, o_src, alpha);
+                }
+            }
+            if g_l > 0.0 {
+                let inv_l = 1.0 / g_l;
+                for x in o_dst.iter_mut() {
+                    *x *= inv_l;
+                }
+            }
+        }
+        return attn_out;
+    }
+
     let work = seq_len * total_kv * num_heads * head_dim;
     let threads = if work >= 65_536 && num_threads > 1 {
         num_threads.min(num_heads)
@@ -3197,5 +3379,112 @@ mod tests {
             sum.fetch_add(i + 1, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::SeqCst), 32 * 33 / 2);
+    }
+
+    #[test]
+    fn causal_gqa_decode_split_kv_matches_naive_full_and_sliding_ring() {
+        let num_heads = 8;
+        let num_kv_heads = 2;
+        let kv_groups = num_heads / num_kv_heads;
+        let head_dim = 64;
+        let total_kv = 600;
+        let past_len = total_kv - 1;
+
+        let q: Vec<f32> = (0..num_heads * head_dim)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.25)
+            .collect();
+        let k_lin: Vec<f32> = (0..total_kv * num_kv_heads * head_dim)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.2)
+            .collect();
+        let v_lin: Vec<f32> = (0..total_kv * num_kv_heads * head_dim)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+            .collect();
+
+        // Reference naive computation
+        let naive = |k: &[f32], v: &[f32], sw: Option<usize>, ring_cap: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; num_heads * head_dim];
+            let ki_end = (past_len + 1).min(total_kv);
+            let ki_start = match sw {
+                Some(w) if past_len + 1 > w => past_len + 1 - w,
+                _ => 0,
+            };
+            for h in 0..num_heads {
+                let kvh = h / kv_groups;
+                let qv = &q[h * head_dim..(h + 1) * head_dim];
+                let mut scores = vec![0.0f32; ki_end - ki_start];
+                for (j, ki) in (ki_start..ki_end).enumerate() {
+                    let slot = if ring_cap > 0 { ki % ring_cap } else { ki };
+                    let kv = &k[(slot * num_kv_heads + kvh) * head_dim
+                        ..(slot * num_kv_heads + kvh + 1) * head_dim];
+                    scores[j] = dot_f32(qv, kv);
+                }
+                softmax_inplace(&mut scores);
+                let ov = &mut out[h * head_dim..(h + 1) * head_dim];
+                for (j, ki) in (ki_start..ki_end).enumerate() {
+                    let slot = if ring_cap > 0 { ki % ring_cap } else { ki };
+                    let vv = &v[(slot * num_kv_heads + kvh) * head_dim
+                        ..(slot * num_kv_heads + kvh + 1) * head_dim];
+                    axpy_f32(ov, vv, scores[j]);
+                }
+            }
+            out
+        };
+
+        // 1. Full attention across multiple threads / splits
+        let got_full = causal_gqa_attention(
+            &q,
+            &k_lin,
+            &v_lin,
+            1,
+            past_len,
+            total_kv,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            None,
+            None,
+            0,
+            8,
+        );
+        let exp_full = naive(&k_lin, &v_lin, None, 0);
+        for (a, b) in got_full.iter().zip(exp_full.iter()) {
+            assert!((a - b).abs() < 1e-5, "full attn mismatch: got {a} exp {b}");
+        }
+
+        // 2. Sliding-window ring buffer with wrap-around
+        let sw = 256;
+        let ring_cap = 320;
+        let mut k_ring = vec![0.0f32; ring_cap * num_kv_heads * head_dim];
+        let mut v_ring = vec![0.0f32; ring_cap * num_kv_heads * head_dim];
+        let kv_dim = num_kv_heads * head_dim;
+        for ki in 0..total_kv {
+            let slot = ki % ring_cap;
+            k_ring[slot * kv_dim..(slot + 1) * kv_dim]
+                .copy_from_slice(&k_lin[ki * kv_dim..(ki + 1) * kv_dim]);
+            v_ring[slot * kv_dim..(slot + 1) * kv_dim]
+                .copy_from_slice(&v_lin[ki * kv_dim..(ki + 1) * kv_dim]);
+        }
+        let got_sw = causal_gqa_attention(
+            &q,
+            &k_ring,
+            &v_ring,
+            1,
+            past_len,
+            total_kv,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            Some(sw),
+            None,
+            ring_cap,
+            8,
+        );
+        let exp_sw = naive(&k_ring, &v_ring, Some(sw), ring_cap);
+        for (a, b) in got_sw.iter().zip(exp_sw.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "sliding ring mismatch: got {a} exp {b}"
+            );
+        }
     }
 }

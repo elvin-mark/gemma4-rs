@@ -1,0 +1,149 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// FlashDecoding Split-KV & causal/sliding GQA attention over packed-F16 interleaved KV cache.
+// KV layout: for each (slot, kvh), `half_hd = head_dim / 2` uints of K followed by `half_hd` uints of V,
+// where each uint holds 2 IEEE-754 halfs via packHalf2x16 / unpackHalf2x16.
+// Requires head_dim <= 512 and (head_dim % 2 == 0).
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufKV { uint KV[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq_len;
+    uint past_len;
+    uint total_kv;
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint sliding_window;
+    uint kv_ring_cap;
+    uint num_splits;
+} pc;
+
+shared float sdot[64];
+
+void main() {
+    uint gx = gl_WorkGroupID.x;
+    uint h  = gl_WorkGroupID.y;
+    if (h >= pc.num_heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint half_hd = hd >> 1u;
+    uint kvh = h / (pc.num_heads / pc.num_kv_heads);
+
+    uint qi = (pc.num_splits > 1u) ? 0u : gx;
+    uint sp = (pc.num_splits > 1u) ? gx : 0u;
+    if (pc.num_splits > 1u) {
+        if (sp >= pc.num_splits) return;
+    } else {
+        if (qi >= pc.seq_len) return;
+    }
+
+    uint q_pos = pc.past_len + qi;
+    uint ki_end = min(q_pos + 1u, pc.total_kv);
+    uint ki_start = (pc.sliding_window > 0u && q_pos + 1u > pc.sliding_window)
+                  ? (q_pos + 1u - pc.sliding_window) : 0u;
+
+    uint s_start = ki_start;
+    uint s_end = ki_end;
+    if (pc.num_splits > 1u) {
+        uint kv_len = (ki_end > ki_start) ? (ki_end - ki_start) : 0u;
+        uint chunk = (kv_len + pc.num_splits - 1u) / pc.num_splits;
+        s_start = ki_start + sp * chunk;
+        s_end = min(s_start + chunk, ki_end);
+        if (s_start >= s_end) {
+            if (tid == 0u) {
+                uint stride = 2u + hd;
+                uint sp_off = (h * pc.num_splits + sp) * stride;
+                Out[sp_off + 0u] = -1e30;
+                Out[sp_off + 1u] = 0.0;
+            }
+            return;
+        }
+    }
+
+    uint q_base = (qi * pc.num_heads + h) * hd;
+    vec2 q_reg[4];
+    vec2 o_reg[4];
+    uint n_pairs = (half_hd + 63u) >> 6u;
+    for (uint i = 0u; i < n_pairs; ++i) {
+        uint p = tid + (i << 6u);
+        if (p < half_hd) {
+            q_reg[i] = vec2(Q[q_base + (p << 1u)], Q[q_base + (p << 1u) + 1u]);
+        } else {
+            q_reg[i] = vec2(0.0);
+        }
+        o_reg[i] = vec2(0.0);
+    }
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+
+    for (uint ki = s_start; ki < s_end; ++ki) {
+        uint slot = (pc.kv_ring_cap > 0u) ? (ki % pc.kv_ring_cap) : ki;
+        // Each (slot, kvh) has `half_hd` uints of K followed by `half_hd` uints of V (`hd` uints total).
+        uint kv_base = (slot * pc.num_kv_heads + kvh) * hd;
+        float dot = 0.0;
+        for (uint i = 0u; i < n_pairs; ++i) {
+            uint p = tid + (i << 6u);
+            if (p < half_hd) {
+                vec2 kv = unpackHalf2x16(KV[kv_base + p]);
+                dot = fma(q_reg[i].x, kv.x, dot);
+                dot = fma(q_reg[i].y, kv.y, dot);
+            }
+        }
+        sdot[tid] = dot;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                sdot[tid] += sdot[tid + s];
+            }
+            barrier();
+        }
+        float score = sdot[0];
+        barrier();
+
+        float new_m = max(m_max, score);
+        float exp_old = (l_sum > 0.0) ? exp(m_max - new_m) : 0.0;
+        float exp_s = exp(score - new_m);
+        l_sum = l_sum * exp_old + exp_s;
+        m_max = new_m;
+
+        uint v_base = kv_base + half_hd;
+        for (uint i = 0u; i < n_pairs; ++i) {
+            uint p = tid + (i << 6u);
+            if (p < half_hd) {
+                vec2 vv = unpackHalf2x16(KV[v_base + p]);
+                o_reg[i] = fma(vec2(exp_s), vv, o_reg[i] * exp_old);
+            }
+        }
+    }
+
+    if (pc.num_splits > 1u) {
+        uint stride = 2u + hd;
+        uint sp_off = (h * pc.num_splits + sp) * stride;
+        if (tid == 0u) {
+            Out[sp_off + 0u] = m_max;
+            Out[sp_off + 1u] = l_sum;
+        }
+        for (uint i = 0u; i < n_pairs; ++i) {
+            uint p = tid + (i << 6u);
+            if (p < half_hd) {
+                Out[sp_off + 2u + (p << 1u)]      = o_reg[i].x;
+                Out[sp_off + 2u + (p << 1u) + 1u] = o_reg[i].y;
+            }
+        }
+    } else {
+        float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+        uint o_base = (qi * pc.num_heads + h) * hd;
+        for (uint i = 0u; i < n_pairs; ++i) {
+            uint p = tid + (i << 6u);
+            if (p < half_hd) {
+                Out[o_base + (p << 1u)]      = o_reg[i].x * inv_l;
+                Out[o_base + (p << 1u) + 1u] = o_reg[i].y * inv_l;
+            }
+        }
+    }
+}

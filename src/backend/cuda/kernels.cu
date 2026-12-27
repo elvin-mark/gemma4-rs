@@ -1885,6 +1885,9 @@ __global__ void gqa_attn_f32(
     const float* V_f32 = (const float*)V_cache;
     const unsigned short* K_f16 = (const unsigned short*)K_cache;
     const unsigned short* V_f16 = (const unsigned short*)V_cache;
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_o[4][512];
 
     if (has_vis_bidir) {
         int qb = vis_bids[qi];
@@ -1938,6 +1941,97 @@ __global__ void gqa_attn_f32(
         unsigned int ki_end = (q_pos + 1u < total_kv) ? (q_pos + 1u) : total_kv;
         unsigned int ki_start = (sliding_window > 0u && q_pos + 1u > sliding_window)
                               ? (q_pos + 1u - sliding_window) : 0u;
+        if (kv_is_f16 && ((head_dim & 7u) == 0u)) {
+            unsigned int n_vec = (head_dim / 8u + 31u) / 32u;
+            for (unsigned int v = 0u; v < n_vec; ++v) {
+                unsigned int d0 = (tid + v * 32u) * 8u;
+                if (d0 < head_dim) {
+                    const float4* q4 = (const float4*)(q_vec + d0);
+                    float4 qa = q4[0];
+                    float4 qb = q4[1];
+                    q_reg[v * 8u + 0u] = qa.x; q_reg[v * 8u + 1u] = qa.y;
+                    q_reg[v * 8u + 2u] = qa.z; q_reg[v * 8u + 3u] = qa.w;
+                    q_reg[v * 8u + 4u] = qb.x; q_reg[v * 8u + 5u] = qb.y;
+                    q_reg[v * 8u + 6u] = qb.z; q_reg[v * 8u + 7u] = qb.w;
+                }
+            }
+            for (unsigned int ki = ki_start + w; ki < ki_end; ki += 4u) {
+                unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
+                size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * head_dim;
+                const uint4* k_v4 = (const uint4*)(K_f16 + kv_off);
+                float dot = 0.0f;
+                for (unsigned int v = 0u; v < n_vec; ++v) {
+                    unsigned int vec_idx = tid + v * 32u;
+                    if (vec_idx * 8u < head_dim) {
+                        uint4 kv = k_v4[vec_idx];
+                        dot = fmaf(q_reg[v * 8u + 0u], f16_to_f32((unsigned short)(kv.x & 0xFFFFu)), dot);
+                        dot = fmaf(q_reg[v * 8u + 1u], f16_to_f32((unsigned short)(kv.x >> 16)),      dot);
+                        dot = fmaf(q_reg[v * 8u + 2u], f16_to_f32((unsigned short)(kv.y & 0xFFFFu)), dot);
+                        dot = fmaf(q_reg[v * 8u + 3u], f16_to_f32((unsigned short)(kv.y >> 16)),      dot);
+                        dot = fmaf(q_reg[v * 8u + 4u], f16_to_f32((unsigned short)(kv.z & 0xFFFFu)), dot);
+                        dot = fmaf(q_reg[v * 8u + 5u], f16_to_f32((unsigned short)(kv.z >> 16)),      dot);
+                        dot = fmaf(q_reg[v * 8u + 6u], f16_to_f32((unsigned short)(kv.w & 0xFFFFu)), dot);
+                        dot = fmaf(q_reg[v * 8u + 7u], f16_to_f32((unsigned short)(kv.w >> 16)),      dot);
+                    }
+                }
+                dot = warp_sum(dot);
+                float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+                float new_m = fmaxf(m_max, s);
+                float exp_old = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+                float exp_s   = expf(s - new_m);
+                l_sum = l_sum * exp_old + exp_s;
+                m_max = new_m;
+
+                const uint4* v_v4 = (const uint4*)(V_f16 + kv_off);
+                for (unsigned int v = 0u; v < n_vec; ++v) {
+                    unsigned int vec_idx = tid + v * 32u;
+                    if (vec_idx * 8u < head_dim) {
+                        uint4 vv = v_v4[vec_idx];
+                        o_reg[v * 8u + 0u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.x & 0xFFFFu)), o_reg[v * 8u + 0u] * exp_old);
+                        o_reg[v * 8u + 1u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.x >> 16)),      o_reg[v * 8u + 1u] * exp_old);
+                        o_reg[v * 8u + 2u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.y & 0xFFFFu)), o_reg[v * 8u + 2u] * exp_old);
+                        o_reg[v * 8u + 3u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.y >> 16)),      o_reg[v * 8u + 3u] * exp_old);
+                        o_reg[v * 8u + 4u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.z & 0xFFFFu)), o_reg[v * 8u + 4u] * exp_old);
+                        o_reg[v * 8u + 5u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.z >> 16)),      o_reg[v * 8u + 5u] * exp_old);
+                        o_reg[v * 8u + 6u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.w & 0xFFFFu)), o_reg[v * 8u + 6u] * exp_old);
+                        o_reg[v * 8u + 7u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.w >> 16)),      o_reg[v * 8u + 7u] * exp_old);
+                    }
+                }
+            }
+            if (tid == 0u) {
+                sm_m[w] = m_max;
+                sm_l[w] = l_sum;
+            }
+            for (unsigned int v = 0u; v < n_vec; ++v) {
+                unsigned int d0 = (tid + v * 32u) * 8u;
+                if (d0 < head_dim) {
+                    for (unsigned int j = 0u; j < 8u; ++j) {
+                        sm_o[w][d0 + j] = o_reg[v * 8u + j];
+                    }
+                }
+            }
+            __syncthreads();
+            if (w == 0u) {
+                float g_m = -1e30f;
+                for (unsigned int j = 0u; j < 4u; ++j) {
+                    if (sm_l[j] > 0.0f) g_m = fmaxf(g_m, sm_m[j]);
+                }
+                float a0 = (sm_l[0] > 0.0f) ? expf(sm_m[0] - g_m) : 0.0f;
+                float a1 = (sm_l[1] > 0.0f) ? expf(sm_m[1] - g_m) : 0.0f;
+                float a2 = (sm_l[2] > 0.0f) ? expf(sm_m[2] - g_m) : 0.0f;
+                float a3 = (sm_l[3] > 0.0f) ? expf(sm_m[3] - g_m) : 0.0f;
+                float g_l = sm_l[0] * a0 + sm_l[1] * a1 + sm_l[2] * a2 + sm_l[3] * a3;
+                float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+                float* o_vec = O + ((size_t)qi * num_heads + h) * head_dim;
+                for (unsigned int d = tid; d < head_dim; d += 32u) {
+                    float acc = a0 * sm_o[0][d] + a1 * sm_o[1][d]
+                              + a2 * sm_o[2][d] + a3 * sm_o[3][d];
+                    o_vec[d] = acc * inv_l;
+                }
+            }
+            return;
+        }
         if (kv_is_f16) {
             for (unsigned int ki = ki_start + w; ki < ki_end; ki += 4u) {
                 unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
@@ -1991,10 +2085,6 @@ __global__ void gqa_attn_f32(
         }
     }
 
-    __shared__ float sm_m[4];
-    __shared__ float sm_l[4];
-    __shared__ float sm_o[4][512];
-
     if (tid == 0u) {
         sm_m[w] = m_max;
         sm_l[w] = l_sum;
@@ -2025,6 +2115,272 @@ __global__ void gqa_attn_f32(
                 o_vec[d] = acc * inv_l;
             }
         }
+    }
+}
+
+// FlashDecoding Split-KV Stage 1 for single-token decode: grid=(num_splits, num_heads, 1), block=(32, 4, 1).
+// Uses 128-bit uint4 vectorized loads (8x F16 per load) when kv_is_f16 && (head_dim % 8 == 0).
+__global__ void gqa_attn_split_f32(
+    const float* __restrict__ Q,
+    const void* __restrict__ K_cache,
+    const void* __restrict__ V_cache,
+    float* __restrict__ split_out,
+    unsigned int past_len,
+    unsigned int total_kv,
+    const unsigned int* __restrict__ d_pos,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int sliding_window,
+    unsigned int kv_is_f16,
+    unsigned int kv_ring_cap,
+    unsigned int num_splits
+) {
+    unsigned int sp = blockIdx.x;
+    unsigned int h  = blockIdx.y;
+    if (sp >= num_splits || h >= num_heads) return;
+
+    if (d_pos != nullptr) {
+        past_len = *d_pos;
+        total_kv = past_len + 1u;
+    }
+
+    unsigned int tid = threadIdx.x;
+    unsigned int w   = threadIdx.y;
+    unsigned int q_pos = past_len;
+    unsigned int ki_end = (q_pos + 1u < total_kv) ? (q_pos + 1u) : total_kv;
+    unsigned int ki_start = (sliding_window > 0u && q_pos + 1u > sliding_window)
+                          ? (q_pos + 1u - sliding_window) : 0u;
+    unsigned int kv_len = (ki_end > ki_start) ? (ki_end - ki_start) : 0u;
+    unsigned int chunk = (kv_len + num_splits - 1u) / num_splits;
+    unsigned int s_start = ki_start + sp * chunk;
+    unsigned int s_end = s_start + chunk;
+    if (s_end > ki_end) s_end = ki_end;
+
+    size_t out_stride = (size_t)(2u + head_dim);
+    float* sp_dst = split_out + ((size_t)h * num_splits + sp) * out_stride;
+
+    if (s_start >= s_end) {
+        if (w == 0u && tid == 0u) {
+            sp_dst[0] = -1e30f;
+            sp_dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    unsigned int kv_groups = num_heads / num_kv_heads;
+    unsigned int kvh = h / kv_groups;
+    const float* q_vec = Q + (size_t)h * head_dim;
+
+    float q_reg[16];
+    float o_reg[16];
+    for (unsigned int i = 0u; i < 16u; ++i) o_reg[i] = 0.0f;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_o[4][512];
+
+    if (kv_is_f16 && ((head_dim & 7u) == 0u)) {
+        const unsigned short* K_f16 = (const unsigned short*)K_cache;
+        const unsigned short* V_f16 = (const unsigned short*)V_cache;
+        unsigned int n_vec = (head_dim / 8u + 31u) / 32u;
+        for (unsigned int v = 0u; v < n_vec; ++v) {
+            unsigned int d0 = (tid + v * 32u) * 8u;
+            if (d0 < head_dim) {
+                const float4* q4 = (const float4*)(q_vec + d0);
+                float4 qa = q4[0];
+                float4 qb = q4[1];
+                q_reg[v * 8u + 0u] = qa.x; q_reg[v * 8u + 1u] = qa.y;
+                q_reg[v * 8u + 2u] = qa.z; q_reg[v * 8u + 3u] = qa.w;
+                q_reg[v * 8u + 4u] = qb.x; q_reg[v * 8u + 5u] = qb.y;
+                q_reg[v * 8u + 6u] = qb.z; q_reg[v * 8u + 7u] = qb.w;
+            }
+        }
+        for (unsigned int ki = s_start + w; ki < s_end; ki += 4u) {
+            unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
+            size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * head_dim;
+            const uint4* k_v4 = (const uint4*)(K_f16 + kv_off);
+            float dot = 0.0f;
+            for (unsigned int v = 0u; v < n_vec; ++v) {
+                unsigned int vec_idx = tid + v * 32u;
+                if (vec_idx * 8u < head_dim) {
+                    uint4 kv = k_v4[vec_idx];
+                    dot = fmaf(q_reg[v * 8u + 0u], f16_to_f32((unsigned short)(kv.x & 0xFFFFu)), dot);
+                    dot = fmaf(q_reg[v * 8u + 1u], f16_to_f32((unsigned short)(kv.x >> 16)),      dot);
+                    dot = fmaf(q_reg[v * 8u + 2u], f16_to_f32((unsigned short)(kv.y & 0xFFFFu)), dot);
+                    dot = fmaf(q_reg[v * 8u + 3u], f16_to_f32((unsigned short)(kv.y >> 16)),      dot);
+                    dot = fmaf(q_reg[v * 8u + 4u], f16_to_f32((unsigned short)(kv.z & 0xFFFFu)), dot);
+                    dot = fmaf(q_reg[v * 8u + 5u], f16_to_f32((unsigned short)(kv.z >> 16)),      dot);
+                    dot = fmaf(q_reg[v * 8u + 6u], f16_to_f32((unsigned short)(kv.w & 0xFFFFu)), dot);
+                    dot = fmaf(q_reg[v * 8u + 7u], f16_to_f32((unsigned short)(kv.w >> 16)),      dot);
+                }
+            }
+            dot = warp_sum(dot);
+            float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+            float new_m = fmaxf(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+            float exp_s   = expf(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            const uint4* v_v4 = (const uint4*)(V_f16 + kv_off);
+            for (unsigned int v = 0u; v < n_vec; ++v) {
+                unsigned int vec_idx = tid + v * 32u;
+                if (vec_idx * 8u < head_dim) {
+                    uint4 vv = v_v4[vec_idx];
+                    o_reg[v * 8u + 0u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.x & 0xFFFFu)), o_reg[v * 8u + 0u] * exp_old);
+                    o_reg[v * 8u + 1u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.x >> 16)),      o_reg[v * 8u + 1u] * exp_old);
+                    o_reg[v * 8u + 2u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.y & 0xFFFFu)), o_reg[v * 8u + 2u] * exp_old);
+                    o_reg[v * 8u + 3u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.y >> 16)),      o_reg[v * 8u + 3u] * exp_old);
+                    o_reg[v * 8u + 4u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.z & 0xFFFFu)), o_reg[v * 8u + 4u] * exp_old);
+                    o_reg[v * 8u + 5u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.z >> 16)),      o_reg[v * 8u + 5u] * exp_old);
+                    o_reg[v * 8u + 6u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.w & 0xFFFFu)), o_reg[v * 8u + 6u] * exp_old);
+                    o_reg[v * 8u + 7u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.w >> 16)),      o_reg[v * 8u + 7u] * exp_old);
+                }
+            }
+        }
+        for (unsigned int v = 0u; v < n_vec; ++v) {
+            unsigned int d0 = (tid + v * 32u) * 8u;
+            if (d0 < head_dim) {
+                for (unsigned int j = 0u; j < 8u; ++j) {
+                    sm_o[w][d0 + j] = o_reg[v * 8u + j];
+                }
+            }
+        }
+    } else {
+        unsigned int n_elems = (head_dim + 31u) / 32u;
+        for (unsigned int i = 0u; i < n_elems; ++i) {
+            unsigned int d = tid + i * 32u;
+            q_reg[i] = (d < head_dim) ? q_vec[d] : 0.0f;
+        }
+        const float* K_f32 = (const float*)K_cache;
+        const float* V_f32 = (const float*)V_cache;
+        const unsigned short* K_f16 = (const unsigned short*)K_cache;
+        const unsigned short* V_f16 = (const unsigned short*)V_cache;
+        for (unsigned int ki = s_start + w; ki < s_end; ki += 4u) {
+            unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
+            size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * head_dim;
+            float dot = 0.0f;
+            if (kv_is_f16) {
+                const unsigned short* k_vec = K_f16 + kv_off;
+                for (unsigned int i = 0u; i < n_elems; ++i) {
+                    unsigned int d = tid + i * 32u;
+                    if (d < head_dim) dot = fmaf(q_reg[i], f16_to_f32(k_vec[d]), dot);
+                }
+            } else {
+                const float* k_vec = K_f32 + kv_off;
+                for (unsigned int i = 0u; i < n_elems; ++i) {
+                    unsigned int d = tid + i * 32u;
+                    if (d < head_dim) dot = fmaf(q_reg[i], k_vec[d], dot);
+                }
+            }
+            dot = warp_sum(dot);
+            float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+            float new_m = fmaxf(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+            float exp_s   = expf(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            if (kv_is_f16) {
+                const unsigned short* v_vec = V_f16 + kv_off;
+                for (unsigned int i = 0u; i < n_elems; ++i) {
+                    unsigned int d = tid + i * 32u;
+                    if (d < head_dim) o_reg[i] = fmaf(exp_s, f16_to_f32(v_vec[d]), o_reg[i] * exp_old);
+                }
+            } else {
+                const float* v_vec = V_f32 + kv_off;
+                for (unsigned int i = 0u; i < n_elems; ++i) {
+                    unsigned int d = tid + i * 32u;
+                    if (d < head_dim) o_reg[i] = fmaf(exp_s, v_vec[d], o_reg[i] * exp_old);
+                }
+            }
+        }
+        for (unsigned int i = 0u; i < n_elems; ++i) {
+            unsigned int d = tid + i * 32u;
+            if (d < head_dim) sm_o[w][d] = o_reg[i];
+        }
+    }
+
+    if (tid == 0u) {
+        sm_m[w] = m_max;
+        sm_l[w] = l_sum;
+    }
+    __syncthreads();
+
+    if (w == 0u) {
+        float g_m = -1e30f;
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            if (sm_l[j] > 0.0f) g_m = fmaxf(g_m, sm_m[j]);
+        }
+        float a0 = (sm_l[0] > 0.0f) ? expf(sm_m[0] - g_m) : 0.0f;
+        float a1 = (sm_l[1] > 0.0f) ? expf(sm_m[1] - g_m) : 0.0f;
+        float a2 = (sm_l[2] > 0.0f) ? expf(sm_m[2] - g_m) : 0.0f;
+        float a3 = (sm_l[3] > 0.0f) ? expf(sm_m[3] - g_m) : 0.0f;
+        float g_l = sm_l[0] * a0 + sm_l[1] * a1 + sm_l[2] * a2 + sm_l[3] * a3;
+        if (tid == 0u) {
+            sp_dst[0] = g_m;
+            sp_dst[1] = g_l;
+        }
+        for (unsigned int d = tid; d < head_dim; d += 32u) {
+            sp_dst[2u + d] = a0 * sm_o[0][d] + a1 * sm_o[1][d]
+                           + a2 * sm_o[2][d] + a3 * sm_o[3][d];
+        }
+    }
+}
+
+// FlashDecoding Split-KV Stage 2 reduction: grid=(num_heads, 1, 1), block=(128, 1, 1).
+__global__ void gqa_attn_reduce_f32(
+    const float* __restrict__ split_out,
+    float* __restrict__ O,
+    unsigned int num_heads,
+    unsigned int head_dim,
+    unsigned int num_splits
+) {
+    unsigned int h = blockIdx.x;
+    if (h >= num_heads) return;
+    unsigned int tid = threadIdx.x;
+
+    size_t stride = (size_t)(2u + head_dim);
+    const float* base = split_out + (size_t)h * num_splits * stride;
+
+    __shared__ float sm_alpha[64];
+    __shared__ float sm_inv_l;
+
+    if (tid == 0u) {
+        float g_m = -1e30f;
+        for (unsigned int sp = 0u; sp < num_splits; ++sp) {
+            const float* p = base + (size_t)sp * stride;
+            if (p[1] > 0.0f) g_m = fmaxf(g_m, p[0]);
+        }
+        float g_l = 0.0f;
+        for (unsigned int sp = 0u; sp < num_splits; ++sp) {
+            const float* p = base + (size_t)sp * stride;
+            float sl = p[1];
+            float a = (sl > 0.0f) ? expf(p[0] - g_m) : 0.0f;
+            sm_alpha[sp] = a;
+            g_l += sl * a;
+        }
+        sm_inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+    }
+    __syncthreads();
+
+    float inv_l = sm_inv_l;
+    float* o_vec = O + (size_t)h * head_dim;
+    for (unsigned int d = tid; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (unsigned int sp = 0u; sp < num_splits; ++sp) {
+            float a = sm_alpha[sp];
+            if (a != 0.0f) {
+                acc = fmaf(a, base[(size_t)sp * stride + 2u + d], acc);
+            }
+        }
+        o_vec[d] = acc * inv_l;
     }
 }
 

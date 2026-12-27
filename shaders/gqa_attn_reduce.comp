@@ -1,0 +1,58 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// FlashDecoding Split-KV Stage 2 reduction: combines per-split (m, l, O) via log-sum-exp.
+layout(set = 0, binding = 0) readonly buffer BufSplit { float Split[]; };
+layout(set = 0, binding = 1) readonly buffer BufDummy { float Dummy[]; };
+layout(set = 0, binding = 2) writeonly buffer BufO { float O[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_heads;
+    uint head_dim;
+    uint num_splits;
+} pc;
+
+shared float sm_alpha[64];
+shared float sm_inv_l;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= pc.num_heads) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint stride = 2u + hd;
+    uint base = h * pc.num_splits * stride;
+
+    if (tid == 0u) {
+        float g_m = -1e30;
+        for (uint sp = 0u; sp < pc.num_splits; ++sp) {
+            uint off = base + sp * stride;
+            if (Split[off + 1u] > 0.0) {
+                g_m = max(g_m, Split[off + 0u]);
+            }
+        }
+        float g_l = 0.0;
+        for (uint sp = 0u; sp < pc.num_splits; ++sp) {
+            uint off = base + sp * stride;
+            float sl = Split[off + 1u];
+            float a = (sl > 0.0) ? exp(Split[off + 0u] - g_m) : 0.0;
+            sm_alpha[sp] = a;
+            g_l += sl * a;
+        }
+        sm_inv_l = (g_l > 0.0) ? (1.0 / g_l) : 0.0;
+    }
+    barrier();
+
+    float inv_l = sm_inv_l;
+    uint o_base = h * hd;
+    for (uint d = tid; d < hd; d += 64u) {
+        float acc = 0.0;
+        for (uint sp = 0u; sp < pc.num_splits; ++sp) {
+            float a = sm_alpha[sp];
+            if (a != 0.0) {
+                acc = fma(a, Split[base + sp * stride + 2u + d], acc);
+            }
+        }
+        O[o_base + d] = acc * inv_l;
+    }
+}

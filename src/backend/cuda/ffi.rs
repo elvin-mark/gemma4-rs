@@ -59,7 +59,8 @@ pub(super) struct CudaFns {
     pub(super) cuStreamSynchronize: unsafe extern "C" fn(CUstream) -> CUresult,
     pub(super) cuModuleLoadData: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
     pub(super) cuModuleUnload: unsafe extern "C" fn(CUmodule) -> CUresult,
-    pub(super) cuModuleGetFunction: unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
+    pub(super) cuModuleGetFunction:
+        unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
     pub(super) cuLaunchKernel: unsafe extern "C" fn(
         CUfunction,
         c_uint,
@@ -90,7 +91,8 @@ pub(super) struct CudaFns {
     pub(super) cuGraphDestroy: Option<unsafe extern "C" fn(CUgraph) -> CUresult>,
     pub(super) cuGraphExecDestroy: Option<unsafe extern "C" fn(CUgraphExec) -> CUresult>,
     // Optional pinned host memory APIs for true async DMA HtoD/DtoH
-    pub(super) cuMemHostAlloc: Option<unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult>,
+    pub(super) cuMemHostAlloc:
+        Option<unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult>,
     pub(super) cuMemFreeHost: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
 }
 
@@ -108,7 +110,8 @@ pub(super) struct NvrtcFns {
         unsafe extern "C" fn(nvrtcProgram, c_int, *const *const c_char) -> nvrtcResult,
     pub(super) nvrtcGetPTXSize: unsafe extern "C" fn(nvrtcProgram, *mut usize) -> nvrtcResult,
     pub(super) nvrtcGetPTX: unsafe extern "C" fn(nvrtcProgram, *mut c_char) -> nvrtcResult,
-    pub(super) nvrtcGetProgramLogSize: unsafe extern "C" fn(nvrtcProgram, *mut usize) -> nvrtcResult,
+    pub(super) nvrtcGetProgramLogSize:
+        unsafe extern "C" fn(nvrtcProgram, *mut usize) -> nvrtcResult,
     pub(super) nvrtcGetProgramLog: unsafe extern "C" fn(nvrtcProgram, *mut c_char) -> nvrtcResult,
 }
 
@@ -308,7 +311,7 @@ pub struct CudaWeightDesc<'a> {
     pub in_features: usize,
 }
 
-pub(super) const NUM_SCRATCH_SLOTS: usize = 22;
+pub(super) const NUM_SCRATCH_SLOTS: usize = 23;
 pub(super) const PINNED_STAGING_BYTES: usize = 128 * 1024;
 pub(super) const PINNED_OFF_H: usize = 0; // [0 .. 32 KB) for single-token inputs_embeds
 pub(super) const PINNED_MAX_H: usize = 32 * 1024;
@@ -334,7 +337,6 @@ impl Drop for CudaPinnedStaging {
     }
 }
 
-
 pub(super) fn validate_cuda_qtype(qtype_id: u32) -> Result<()> {
     match qtype_id {
         0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 => Ok(()),
@@ -358,7 +360,11 @@ pub(super) fn check_cu(res: CUresult, name: &str) -> Result<()> {
     }
 }
 
-pub(super) unsafe fn compile_cuda_ptx(nvrtc: &NvrtcFns, cc_major: c_int, cc_minor: c_int) -> Result<Vec<u8>> {
+pub(super) unsafe fn compile_cuda_ptx(
+    nvrtc: &NvrtcFns,
+    cc_major: c_int,
+    cc_minor: c_int,
+) -> Result<Vec<u8>> {
     let src = CString::new(CUDA_KERNELS_SRC).unwrap();
     let name = CString::new("gemma4_kernels.cu").unwrap();
     let mut prog: nvrtcProgram = ptr::null_mut();
@@ -398,4 +404,3 @@ pub(super) unsafe fn compile_cuda_ptx(nvrtc: &NvrtcFns, cc_major: c_int, cc_mino
     let _ = (nvrtc.nvrtcDestroyProgram)(&mut prog);
     Ok(ptx)
 }
-

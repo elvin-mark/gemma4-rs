@@ -896,8 +896,8 @@ fn end_to_end_decoder_cpu_vs_gpu_parity() {
             .zip(h_gpu.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_l < 1e-3, "{variant} prefill logits max_diff={max_l}");
-        assert!(max_h < 1e-3, "{variant} prefill hidden max_diff={max_h}");
+        assert!(max_l < 5e-3, "{variant} prefill logits max_diff={max_l}");
+        assert!(max_h < 2e-2, "{variant} prefill hidden max_diff={max_h}");
 
         let mut cur_tok = 33u32;
         for step in 0..3 {
@@ -1396,25 +1396,89 @@ fn get_or_synthesize_e2b_model(tag: &str) -> (std::path::PathBuf, bool) {
         let lhd = if is_full { ghd } else { hd };
         let l_inter = if is_shared { inter * 2 } else { inter };
         let s = (l + 1) * 100;
-        tensors.push((format!("{lp}.input_layernorm.weight"), vec![hidden], det(hidden, s + 1, 0.05, 1.0)));
-        tensors.push((format!("{lp}.post_attention_layernorm.weight"), vec![hidden], det(hidden, s + 2, 0.05, 1.0)));
-        tensors.push((format!("{lp}.pre_feedforward_layernorm.weight"), vec![hidden], det(hidden, s + 3, 0.05, 1.0)));
-        tensors.push((format!("{lp}.post_feedforward_layernorm.weight"), vec![hidden], det(hidden, s + 4, 0.05, 1.0)));
+        tensors.push((
+            format!("{lp}.input_layernorm.weight"),
+            vec![hidden],
+            det(hidden, s + 1, 0.05, 1.0),
+        ));
+        tensors.push((
+            format!("{lp}.post_attention_layernorm.weight"),
+            vec![hidden],
+            det(hidden, s + 2, 0.05, 1.0),
+        ));
+        tensors.push((
+            format!("{lp}.pre_feedforward_layernorm.weight"),
+            vec![hidden],
+            det(hidden, s + 3, 0.05, 1.0),
+        ));
+        tensors.push((
+            format!("{lp}.post_feedforward_layernorm.weight"),
+            vec![hidden],
+            det(hidden, s + 4, 0.05, 1.0),
+        ));
         tensors.push((format!("{lp}.layer_scalar"), vec![1], vec![0.95]));
-        tensors.push((format!("{lp}.self_attn.q_proj.weight"), vec![nh * lhd, hidden], det(nh * lhd * hidden, s + 5, 0.06, 0.0)));
-        tensors.push((format!("{lp}.self_attn.q_norm.weight"), vec![lhd], det(lhd, s + 6, 0.05, 1.0)));
-        tensors.push((format!("{lp}.self_attn.o_proj.weight"), vec![hidden, nh * lhd], det(hidden * nh * lhd, s + 7, 0.06, 0.0)));
+        tensors.push((
+            format!("{lp}.self_attn.q_proj.weight"),
+            vec![nh * lhd, hidden],
+            det(nh * lhd * hidden, s + 5, 0.06, 0.0),
+        ));
+        tensors.push((
+            format!("{lp}.self_attn.q_norm.weight"),
+            vec![lhd],
+            det(lhd, s + 6, 0.05, 1.0),
+        ));
+        tensors.push((
+            format!("{lp}.self_attn.o_proj.weight"),
+            vec![hidden, nh * lhd],
+            det(hidden * nh * lhd, s + 7, 0.06, 0.0),
+        ));
         if !is_shared {
-            tensors.push((format!("{lp}.self_attn.k_proj.weight"), vec![nkvh * lhd, hidden], det(nkvh * lhd * hidden, s + 8, 0.06, 0.0)));
-            tensors.push((format!("{lp}.self_attn.v_proj.weight"), vec![nkvh * lhd, hidden], det(nkvh * lhd * hidden, s + 9, 0.06, 0.0)));
-            tensors.push((format!("{lp}.self_attn.k_norm.weight"), vec![lhd], det(lhd, s + 10, 0.05, 1.0)));
+            tensors.push((
+                format!("{lp}.self_attn.k_proj.weight"),
+                vec![nkvh * lhd, hidden],
+                det(nkvh * lhd * hidden, s + 8, 0.06, 0.0),
+            ));
+            tensors.push((
+                format!("{lp}.self_attn.v_proj.weight"),
+                vec![nkvh * lhd, hidden],
+                det(nkvh * lhd * hidden, s + 9, 0.06, 0.0),
+            ));
+            tensors.push((
+                format!("{lp}.self_attn.k_norm.weight"),
+                vec![lhd],
+                det(lhd, s + 10, 0.05, 1.0),
+            ));
         }
-        tensors.push((format!("{lp}.mlp.gate_proj.weight"), vec![l_inter, hidden], det(l_inter * hidden, s + 11, 0.06, 0.0)));
-        tensors.push((format!("{lp}.mlp.up_proj.weight"), vec![l_inter, hidden], det(l_inter * hidden, s + 12, 0.06, 0.0)));
-        tensors.push((format!("{lp}.mlp.down_proj.weight"), vec![hidden, l_inter], det(hidden * l_inter, s + 13, 0.06, 0.0)));
-        tensors.push((format!("{lp}.per_layer_input_gate.weight"), vec![ple_dim, hidden], det(ple_dim * hidden, s + 14, 0.06, 0.0)));
-        tensors.push((format!("{lp}.per_layer_projection.weight"), vec![hidden, ple_dim], det(hidden * ple_dim, s + 15, 0.06, 0.0)));
-        tensors.push((format!("{lp}.post_per_layer_input_norm.weight"), vec![hidden], det(hidden, s + 16, 0.05, 1.0)));
+        tensors.push((
+            format!("{lp}.mlp.gate_proj.weight"),
+            vec![l_inter, hidden],
+            det(l_inter * hidden, s + 11, 0.06, 0.0),
+        ));
+        tensors.push((
+            format!("{lp}.mlp.up_proj.weight"),
+            vec![l_inter, hidden],
+            det(l_inter * hidden, s + 12, 0.06, 0.0),
+        ));
+        tensors.push((
+            format!("{lp}.mlp.down_proj.weight"),
+            vec![hidden, l_inter],
+            det(hidden * l_inter, s + 13, 0.06, 0.0),
+        ));
+        tensors.push((
+            format!("{lp}.per_layer_input_gate.weight"),
+            vec![ple_dim, hidden],
+            det(ple_dim * hidden, s + 14, 0.06, 0.0),
+        ));
+        tensors.push((
+            format!("{lp}.per_layer_projection.weight"),
+            vec![hidden, ple_dim],
+            det(hidden * ple_dim, s + 15, 0.06, 0.0),
+        ));
+        tensors.push((
+            format!("{lp}.post_per_layer_input_norm.weight"),
+            vec![hidden],
+            det(hidden, s + 16, 0.05, 1.0),
+        ));
     }
 
     let mut offset = 0usize;
@@ -1422,7 +1486,11 @@ fn get_or_synthesize_e2b_model(tag: &str) -> (std::path::PathBuf, bool) {
     let mut body = Vec::new();
     for (name, shape, data) in &tensors {
         let end = offset + data.len() * 4;
-        let shape_str = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+        let shape_str = shape
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
         entries.push(format!("\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{shape_str}],\"data_offsets\":[{offset},{end}]}}"));
         for &v in data {
             body.extend_from_slice(&v.to_le_bytes());
@@ -1884,12 +1952,8 @@ fn multimodal_prefix_kv_reuse_matches_cold_generation() {
     turn4.extend_from_slice(&gen_t2_b);
     turn4.extend_from_slice(&suffix_exp);
     let two_imgs = vec![img_b.clone(), img_a.clone()];
-    let keys_t4 = gemma4_rs::model::multimodal_cache_keys(
-        &turn4,
-        &engine.model.config,
-        &two_imgs,
-        &[],
-    );
+    let keys_t4 =
+        gemma4_rs::model::multimodal_cache_keys(&turn4, &engine.model.config, &two_imgs, &[]);
     let st4 = engine.prepare_prefix_with_keys(&turn4, &keys_t4);
     assert!(
         st4.reused_tokens >= turn2.len(),
@@ -1945,7 +2009,8 @@ fn constrained_json_schema_generation_produces_valid_json() {
         }"#,
     )
     .unwrap();
-    let compiled = gemma4_rs::model::constrained::CompiledSchema::from_json_schema(&schema_val).unwrap();
+    let compiled =
+        gemma4_rs::model::constrained::CompiledSchema::from_json_schema(&schema_val).unwrap();
     let vocab = gemma4_rs::model::constrained::VocabIndex::from_tokenizer(
         &tok,
         &model.config.eos_token_ids,

@@ -4,6 +4,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::backend::cuda::{CudaBuffer, CudaGraphExec};
+use crate::backend::metal::MetalBuffer;
+use crate::backend::vulkan::GpuBuffer;
 use crate::backend::Backend;
 use crate::error::{Error, Result};
 use crate::model::config::Gemma4TextConfig;
@@ -19,6 +21,9 @@ pub struct LayerKvCache {
     pub v: Vec<f32>,
     pub(crate) gpu_k: Option<CudaBuffer>,
     pub(crate) gpu_v: Option<CudaBuffer>,
+    pub(crate) metal_k: Option<MetalBuffer>,
+    pub(crate) metal_v: Option<MetalBuffer>,
+    pub(crate) vk_kv: Option<GpuBuffer>,
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub seq_len: usize,
@@ -35,6 +40,9 @@ impl LayerKvCache {
             v: Vec::new(),
             gpu_k: None,
             gpu_v: None,
+            metal_k: None,
+            metal_v: None,
+            vk_kv: None,
             num_kv_heads,
             head_dim,
             seq_len: 0,
@@ -170,9 +178,10 @@ impl KvCache {
         if past_len == 0 {
             return true;
         }
-        self.layers.iter().flatten().all(|c| {
-            c.ring_cap == 0 || add_tokens <= c.ring_cap.saturating_sub(c.sliding_window)
-        })
+        self.layers
+            .iter()
+            .flatten()
+            .all(|c| c.ring_cap == 0 || add_tokens <= c.ring_cap.saturating_sub(c.sliding_window))
     }
 
     /// Truncate to `new_seq_len` if lossless; returns `false` (leaving cache cleared) if a
@@ -229,7 +238,10 @@ impl KvSnapshot {
         fingerprint: u64,
         backend: &Backend,
     ) -> Result<Self> {
-        let is_cuda = matches!(backend, Backend::Cuda(_));
+        let is_f16 = matches!(
+            backend,
+            Backend::Cuda(_) | Backend::Metal(_) | Backend::Vulkan(_)
+        );
         let mut layers = Vec::with_capacity(cache.layers.len());
         match backend {
             Backend::Cuda(cu) => {
@@ -264,7 +276,68 @@ impl KvSnapshot {
                     }
                 }
             }
-            _ => {
+            Backend::Metal(mt) => {
+                for layer_opt in &cache.layers {
+                    if let Some(kv) = layer_opt {
+                        let kv_dim = kv.num_kv_heads * kv.head_dim;
+                        let stored_slots = if kv.ring_cap > 0 {
+                            kv.seq_len.min(kv.ring_cap)
+                        } else {
+                            kv.seq_len
+                        };
+                        let nbytes = stored_slots * kv_dim * 2;
+                        let k_bytes = match &kv.metal_k {
+                            Some(buf) if nbytes > 0 => mt.read_kv_bytes(buf, nbytes),
+                            _ => Vec::new(),
+                        };
+                        let v_bytes = match &kv.metal_v {
+                            Some(buf) if nbytes > 0 => mt.read_kv_bytes(buf, nbytes),
+                            _ => Vec::new(),
+                        };
+                        layers.push(Some(LayerKvSnapshot {
+                            num_kv_heads: kv.num_kv_heads,
+                            head_dim: kv.head_dim,
+                            sliding_window: kv.sliding_window,
+                            ring_cap: kv.ring_cap,
+                            k_bytes,
+                            v_bytes,
+                        }));
+                    } else {
+                        layers.push(None);
+                    }
+                }
+            }
+            Backend::Vulkan(vk) => {
+                for layer_opt in &cache.layers {
+                    if let Some(kv) = layer_opt {
+                        let stored_slots = if kv.ring_cap > 0 {
+                            kv.seq_len.min(kv.ring_cap)
+                        } else {
+                            kv.seq_len
+                        };
+                        let (k_bytes, v_bytes) = match &kv.vk_kv {
+                            Some(buf) if stored_slots > 0 => vk.read_kv_f16_bytes(
+                                buf,
+                                stored_slots,
+                                kv.num_kv_heads,
+                                kv.head_dim,
+                            ),
+                            _ => (Vec::new(), Vec::new()),
+                        };
+                        layers.push(Some(LayerKvSnapshot {
+                            num_kv_heads: kv.num_kv_heads,
+                            head_dim: kv.head_dim,
+                            sliding_window: kv.sliding_window,
+                            ring_cap: kv.ring_cap,
+                            k_bytes,
+                            v_bytes,
+                        }));
+                    } else {
+                        layers.push(None);
+                    }
+                }
+            }
+            Backend::Cpu { .. } => {
                 for layer_opt in &cache.layers {
                     if let Some(kv) = layer_opt {
                         let kv_dim = kv.num_kv_heads * kv.head_dim;
@@ -298,7 +371,7 @@ impl KvSnapshot {
         }
         Ok(Self {
             fingerprint,
-            is_f16: is_cuda,
+            is_f16,
             seq_len: cache.seq_len,
             tokens: tokens.to_vec(),
             layers,
@@ -377,7 +450,84 @@ impl KvSnapshot {
                     }
                 }
             }
-            _ => {
+            Backend::Metal(mt) => {
+                if !self.is_f16 {
+                    return Err(Error::InvalidArg(
+                        "KV cache snapshot is host F32, cannot restore into Metal F16 cache".into(),
+                    ));
+                }
+                for (dst_opt, src_opt) in cache.layers.iter_mut().zip(self.layers.iter()) {
+                    match (dst_opt, src_opt) {
+                        (Some(dst), Some(src)) => {
+                            let kv_dim = src.num_kv_heads * src.head_dim;
+                            let alloc_slots = if src.ring_cap > 0 {
+                                src.ring_cap
+                            } else {
+                                self.seq_len.max(512)
+                            };
+                            let alloc_bytes = alloc_slots * kv_dim * 2;
+                            mt.ensure_kv_buf(&mut dst.metal_k, 0, alloc_bytes, alloc_bytes)?;
+                            mt.ensure_kv_buf(&mut dst.metal_v, 0, alloc_bytes, alloc_bytes)?;
+                            mt.write_kv_bytes(dst.metal_k.as_ref().unwrap(), &src.k_bytes);
+                            mt.write_kv_bytes(dst.metal_v.as_ref().unwrap(), &src.v_bytes);
+                            dst.ring_cap = src.ring_cap;
+                            dst.sliding_window = src.sliding_window;
+                            dst.seq_len = self.seq_len;
+                        }
+                        (None, None) => {}
+                        _ => {
+                            return Err(Error::InvalidArg(
+                                "KV cache snapshot layer sharing layout mismatch".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Backend::Vulkan(vk) => {
+                if !self.is_f16 {
+                    return Err(Error::InvalidArg(
+                        "KV cache snapshot is host F32, cannot restore into Vulkan F16 cache"
+                            .into(),
+                    ));
+                }
+                for (dst_opt, src_opt) in cache.layers.iter_mut().zip(self.layers.iter()) {
+                    match (dst_opt, src_opt) {
+                        (Some(dst), Some(src)) => {
+                            let kv_dim = src.num_kv_heads * src.head_dim;
+                            let stored_slots = if src.ring_cap > 0 {
+                                self.seq_len.min(src.ring_cap)
+                            } else {
+                                self.seq_len
+                            };
+                            let alloc_slots = if src.ring_cap > 0 {
+                                src.ring_cap
+                            } else {
+                                self.seq_len.max(512)
+                            };
+                            let alloc_u32s = alloc_slots * kv_dim;
+                            vk.ensure_kv_buf(&mut dst.vk_kv, 0, alloc_u32s, alloc_u32s)?;
+                            vk.write_kv_f16_bytes(
+                                dst.vk_kv.as_ref().unwrap(),
+                                &src.k_bytes,
+                                &src.v_bytes,
+                                stored_slots,
+                                src.num_kv_heads,
+                                src.head_dim,
+                            );
+                            dst.ring_cap = src.ring_cap;
+                            dst.sliding_window = src.sliding_window;
+                            dst.seq_len = self.seq_len;
+                        }
+                        (None, None) => {}
+                        _ => {
+                            return Err(Error::InvalidArg(
+                                "KV cache snapshot layer sharing layout mismatch".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Backend::Cpu { .. } => {
                 if self.is_f16 {
                     return Err(Error::InvalidArg(
                         "KV cache snapshot is CUDA F16, cannot restore into host F32 cache".into(),
@@ -628,4 +778,3 @@ impl PrefixCacheLru {
         self.entries.last().unwrap()
     }
 }
-

@@ -16,6 +16,8 @@ const MATVEC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec.spv")
 const MATVEC_QUANT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_quant.spv"));
 const RMSNORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
 const GEGLU_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/geglu.spv"));
+const GQA_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gqa_attn.spv"));
+const GQA_ATTN_REDUCE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gqa_attn_reduce.spv"));
 
 // Vulkan primitive types (64-bit Linux ABI)
 type VkResult = i32;
@@ -639,6 +641,14 @@ pub struct GpuBuffer {
 unsafe impl Send for GpuBuffer {}
 unsafe impl Sync for GpuBuffer {}
 
+impl std::fmt::Debug for GpuBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuBuffer")
+            .field("capacity_floats", &self.capacity_floats)
+            .finish()
+    }
+}
+
 impl Drop for GpuBuffer {
     fn drop(&mut self) {
         unsafe {
@@ -680,6 +690,8 @@ pub struct VulkanBackend {
     pl_matvec_quant: (VkPipelineLayout, VkPipeline),
     pl_rmsnorm: (VkPipelineLayout, VkPipeline),
     pl_geglu: (VkPipelineLayout, VkPipeline),
+    pl_gqa_attn: (VkPipelineLayout, VkPipeline),
+    pl_gqa_attn_reduce: (VkPipelineLayout, VkPipeline),
     dispatch_lock: Mutex<ScratchBuffers>,
 }
 
@@ -931,6 +943,9 @@ impl VulkanBackend {
             let pl_matvec_quant = create_pipeline(&fns, device, desc_layout, MATVEC_QUANT_SPV, 20)?;
             let pl_rmsnorm = create_pipeline(&fns, device, desc_layout, RMSNORM_SPV, 16)?;
             let pl_geglu = create_pipeline(&fns, device, desc_layout, GEGLU_SPV, 8)?;
+            let pl_gqa_attn = create_pipeline(&fns, device, desc_layout, GQA_ATTN_SPV, 36)?;
+            let pl_gqa_attn_reduce =
+                create_pipeline(&fns, device, desc_layout, GQA_ATTN_REDUCE_SPV, 12)?;
 
             let handle = Arc::new(VulkanDeviceHandle {
                 instance,
@@ -961,6 +976,8 @@ impl VulkanBackend {
                 pl_matvec_quant,
                 pl_rmsnorm,
                 pl_geglu,
+                pl_gqa_attn,
+                pl_gqa_attn_reduce,
                 dispatch_lock: Mutex::new(ScratchBuffers {
                     a: None,
                     b: None,
@@ -975,8 +992,7 @@ impl VulkanBackend {
     }
 
     fn find_memory_type(&self, type_bits: u32, prefer_device_local: bool) -> Result<u32> {
-        let host_flags =
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let host_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         if prefer_device_local {
             // First try pure DEVICE_LOCAL matching type_bits
             if let Some(i) = (0..self.mem_props.memoryTypeCount).find(|&i| {
@@ -1406,16 +1422,7 @@ impl VulkanBackend {
                 let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
                 let gx = (n as u32).min(65535);
                 let gy = (n as u32).div_ceil(65535);
-                self.dispatch_3buf(
-                    self.pl_matvec,
-                    buf_a,
-                    w_gpu.buffer,
-                    buf_c,
-                    bytes,
-                    gx,
-                    gy,
-                    1,
-                )?;
+                self.dispatch_3buf(self.pl_matvec, buf_a, w_gpu.buffer, buf_c, bytes, gx, gy, 1)?;
             } else {
                 let pc = [m as u32, n as u32, k as u32];
                 let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 12);
@@ -1519,16 +1526,7 @@ impl VulkanBackend {
             let bytes = std::slice::from_raw_parts(&pc as *const Pc as *const u8, 16);
             let gx = (rows as u32).min(65535);
             let gy = (rows as u32).div_ceil(65535);
-            self.dispatch_3buf(
-                self.pl_rmsnorm,
-                buf_a,
-                buf_b,
-                buf_c,
-                bytes,
-                gx,
-                gy,
-                1,
-            )?;
+            self.dispatch_3buf(self.pl_rmsnorm, buf_a, buf_b, buf_c, bytes, gx, gy, 1)?;
             let mut out = vec![0.0f32; x.len()];
             ptr::copy_nonoverlapping(c_ptr, out.as_mut_ptr(), x.len());
             Ok(out)
@@ -1553,19 +1551,271 @@ impl VulkanBackend {
             let wgs = (len as u32).div_ceil(64);
             let gx = wgs.min(65535);
             let gy = wgs.div_ceil(65535);
-            self.dispatch_3buf(
-                self.pl_geglu,
-                buf_a,
-                buf_b,
-                buf_c,
-                bytes,
-                gx,
-                gy,
-                1,
-            )?;
+            self.dispatch_3buf(self.pl_geglu, buf_a, buf_b, buf_c, bytes, gx, gy, 1)?;
             let mut out = vec![0.0f32; len];
             ptr::copy_nonoverlapping(c_ptr, out.as_mut_ptr(), len);
             Ok(out)
+        }
+    }
+
+    /// Ensure a persistent interleaved packed-F16 KV buffer (`num_slots * kv_dim` u32s,
+    /// where each `(slot, kvh)` stores `head_dim/2` u32s of K followed by `head_dim/2` u32s of V)
+    /// has at least `need_u32s` capacity, growing in `min_u32s` steps.
+    pub(crate) fn ensure_kv_buf(
+        &self,
+        slot: &mut Option<GpuBuffer>,
+        old_u32s: usize,
+        need_u32s: usize,
+        min_u32s: usize,
+    ) -> Result<()> {
+        if slot
+            .as_ref()
+            .is_some_and(|b| b.capacity_floats >= need_u32s)
+        {
+            return Ok(());
+        }
+        let step = min_u32s.max(64);
+        let new_cap = need_u32s.max(step).div_ceil(step) * step;
+        let new_buf = self.create_buffer(new_cap)?;
+        if old_u32s > 0 {
+            if let Some(old_buf) = slot.as_ref() {
+                let copy_n = old_u32s.min(old_buf.capacity_floats).min(new_cap);
+                unsafe {
+                    ptr::copy_nonoverlapping(old_buf.mapped, new_buf.mapped, copy_n);
+                }
+            }
+        }
+        *slot = Some(new_buf);
+        Ok(())
+    }
+
+    /// Pack newly computed F32 K/V slices into interleaved F16 (`u32` pairs) directly in host-visible Vulkan KV buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_kv_f16(
+        &self,
+        kv_buf: &GpuBuffer,
+        new_k: &[f32],
+        new_v: &[f32],
+        past_len: usize,
+        add_tokens: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        ring_cap: usize,
+    ) {
+        let half_hd = head_dim / 2;
+        let kv_ptr = kv_buf.mapped as *mut u32;
+        for t in 0..add_tokens {
+            let slot = if ring_cap > 0 {
+                (past_len + t) % ring_cap
+            } else {
+                past_len + t
+            };
+            for kvh in 0..num_kv_heads {
+                let src_base = (t * num_kv_heads + kvh) * head_dim;
+                let dst_base = (slot * num_kv_heads + kvh) * head_dim;
+                unsafe {
+                    let dst = std::slice::from_raw_parts_mut(kv_ptr.add(dst_base), head_dim);
+                    for p in 0..half_hd {
+                        let k0 = crate::formats::safetensors::f32_to_f16(new_k[src_base + p * 2]);
+                        let k1 =
+                            crate::formats::safetensors::f32_to_f16(new_k[src_base + p * 2 + 1]);
+                        dst[p] = (k0 as u32) | ((k1 as u32) << 16);
+
+                        let v0 = crate::formats::safetensors::f32_to_f16(new_v[src_base + p * 2]);
+                        let v1 =
+                            crate::formats::safetensors::f32_to_f16(new_v[src_base + p * 2 + 1]);
+                        dst[half_hd + p] = (v0 as u32) | ((v1 as u32) << 16);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Extract separate F16 K and V byte vectors from the interleaved Vulkan KV buffer (for `KvSnapshot`).
+    pub(crate) fn read_kv_f16_bytes(
+        &self,
+        kv_buf: &GpuBuffer,
+        stored_slots: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let half_hd = head_dim / 2;
+        let total_u32 = stored_slots * num_kv_heads * head_dim;
+        let n_bytes = stored_slots * num_kv_heads * head_dim * 2;
+        let mut k_bytes = Vec::with_capacity(n_bytes);
+        let mut v_bytes = Vec::with_capacity(n_bytes);
+        if total_u32 == 0 || total_u32 > kv_buf.capacity_floats {
+            return (k_bytes, v_bytes);
+        }
+        let kv_ptr = kv_buf.mapped as *const u32;
+        for slot in 0..stored_slots {
+            for kvh in 0..num_kv_heads {
+                let base = (slot * num_kv_heads + kvh) * head_dim;
+                unsafe {
+                    let src = std::slice::from_raw_parts(kv_ptr.add(base), head_dim);
+                    for &w in &src[..half_hd] {
+                        k_bytes.extend_from_slice(&w.to_le_bytes());
+                    }
+                    for &w in &src[half_hd..head_dim] {
+                        v_bytes.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+        }
+        (k_bytes, v_bytes)
+    }
+
+    /// Restore separate F16 K and V byte slices into the interleaved Vulkan KV buffer.
+    pub(crate) fn write_kv_f16_bytes(
+        &self,
+        kv_buf: &GpuBuffer,
+        k_bytes: &[u8],
+        v_bytes: &[u8],
+        stored_slots: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) {
+        let half_hd = head_dim / 2;
+        let kv_ptr = kv_buf.mapped as *mut u32;
+        let k_u32 = k_bytes.as_chunks::<4>().0;
+        let v_u32 = v_bytes.as_chunks::<4>().0;
+        for slot in 0..stored_slots {
+            for kvh in 0..num_kv_heads {
+                let src_idx = (slot * num_kv_heads + kvh) * half_hd;
+                let dst_base = (slot * num_kv_heads + kvh) * head_dim;
+                if src_idx + half_hd > k_u32.len() || src_idx + half_hd > v_u32.len() {
+                    break;
+                }
+                unsafe {
+                    let dst = std::slice::from_raw_parts_mut(kv_ptr.add(dst_base), head_dim);
+                    for p in 0..half_hd {
+                        dst[p] = u32::from_le_bytes(k_u32[src_idx + p]);
+                        dst[half_hd + p] = u32::from_le_bytes(v_u32[src_idx + p]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// GPU-accelerated causal / sliding-window GQA attention over persistent packed-F16 Vulkan KV cache.
+    /// Uses FlashDecoding Split-KV for single-token decode (`seq_len == 1`) with `kv_len >= 128`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gqa_attention(
+        &self,
+        q: &[f32],
+        kv_buf: &GpuBuffer,
+        seq_len: usize,
+        past_len: usize,
+        total_kv: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        sliding_window: Option<usize>,
+        kv_ring_cap: usize,
+    ) -> Result<Vec<f32>> {
+        if head_dim > 512 || !head_dim.is_multiple_of(2) {
+            return Err(Error::Backend(format!(
+                "Vulkan gqa_attn requires even head_dim <= 512, got {head_dim}"
+            )));
+        }
+
+        let kv_len = match sliding_window {
+            Some(w) => (past_len + 1).min(total_kv).min(w),
+            None => (past_len + 1).min(total_kv),
+        };
+        let num_splits = if seq_len == 1 && kv_len >= 128 {
+            (kv_len / 64).clamp(2, 32)
+        } else {
+            1
+        };
+
+        let mut scratch = self.dispatch_lock.lock().unwrap();
+        let buf_q = self.ensure_scratch(&mut scratch.a, q.len().max(4))?.buffer;
+        let q_ptr = scratch.a.as_ref().unwrap().mapped;
+
+        #[repr(C)]
+        struct GqaPc {
+            seq_len: u32,
+            past_len: u32,
+            total_kv: u32,
+            num_heads: u32,
+            num_kv_heads: u32,
+            head_dim: u32,
+            sliding_window: u32,
+            kv_ring_cap: u32,
+            num_splits: u32,
+        }
+        let pc = GqaPc {
+            seq_len: seq_len as u32,
+            past_len: past_len as u32,
+            total_kv: total_kv as u32,
+            num_heads: num_heads as u32,
+            num_kv_heads: num_kv_heads as u32,
+            head_dim: head_dim as u32,
+            sliding_window: sliding_window.unwrap_or(0) as u32,
+            kv_ring_cap: kv_ring_cap as u32,
+            num_splits: num_splits as u32,
+        };
+
+        unsafe {
+            ptr::copy_nonoverlapping(q.as_ptr(), q_ptr, q.len());
+            let pc_bytes = std::slice::from_raw_parts(
+                &pc as *const GqaPc as *const u8,
+                std::mem::size_of::<GqaPc>(),
+            );
+
+            if num_splits > 1 {
+                let split_floats = num_heads * num_splits * (2 + head_dim);
+                let buf_sp = self.ensure_scratch(&mut scratch.b, split_floats)?.buffer;
+                let buf_o = self.ensure_scratch(&mut scratch.c, q.len().max(4))?.buffer;
+                let o_ptr = scratch.c.as_ref().unwrap().mapped;
+
+                // Stage 1: Split-KV attention
+                self.dispatch_3buf(
+                    self.pl_gqa_attn,
+                    buf_q,
+                    kv_buf.buffer,
+                    buf_sp,
+                    pc_bytes,
+                    num_splits as u32,
+                    num_heads as u32,
+                    1,
+                )?;
+
+                // Stage 2: Log-sum-exp reduction across splits
+                let rpc = [num_heads as u32, head_dim as u32, num_splits as u32];
+                let rpc_bytes = std::slice::from_raw_parts(rpc.as_ptr() as *const u8, 12);
+                self.dispatch_3buf(
+                    self.pl_gqa_attn_reduce,
+                    buf_sp,
+                    buf_q,
+                    buf_o,
+                    rpc_bytes,
+                    num_heads as u32,
+                    1,
+                    1,
+                )?;
+
+                let mut out = vec![0.0f32; q.len()];
+                ptr::copy_nonoverlapping(o_ptr, out.as_mut_ptr(), q.len());
+                Ok(out)
+            } else {
+                let buf_o = self.ensure_scratch(&mut scratch.c, q.len().max(4))?.buffer;
+                let o_ptr = scratch.c.as_ref().unwrap().mapped;
+                self.dispatch_3buf(
+                    self.pl_gqa_attn,
+                    buf_q,
+                    kv_buf.buffer,
+                    buf_o,
+                    pc_bytes,
+                    seq_len as u32,
+                    num_heads as u32,
+                    1,
+                )?;
+                let mut out = vec![0.0f32; q.len()];
+                ptr::copy_nonoverlapping(o_ptr, out.as_mut_ptr(), q.len());
+                Ok(out)
+            }
         }
     }
 }
@@ -1586,6 +1836,8 @@ impl Drop for VulkanBackend {
                 self.pl_matvec_quant,
                 self.pl_rmsnorm,
                 self.pl_geglu,
+                self.pl_gqa_attn,
+                self.pl_gqa_attn_reduce,
             ] {
                 (self.fns.vkDestroyPipeline)(self.device, pl, ptr::null());
                 (self.fns.vkDestroyPipelineLayout)(self.device, layout, ptr::null());
@@ -1685,4 +1937,198 @@ unsafe fn create_pipeline(
     check_vk(res)?;
 
     Ok((layout, pipeline))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_gqa_attention_matches_cpu_full_and_split_kv() {
+        let Ok(vk) = VulkanBackend::new() else {
+            return; // No Vulkan GPU available
+        };
+        let num_heads = 8;
+        let num_kv_heads = 2;
+        let head_dim = 64;
+        let total_kv = 400;
+        let kv_dim = num_kv_heads * head_dim;
+
+        let q_pre: Vec<f32> = (0..17 * num_heads * head_dim)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.25)
+            .collect();
+        let k_f32: Vec<f32> = (0..total_kv * kv_dim)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.2)
+            .collect();
+        let v_f32: Vec<f32> = (0..total_kv * kv_dim)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+            .collect();
+
+        // Round K/V to F16 for exact CPU reference comparison
+        let k_q: Vec<f32> = k_f32
+            .iter()
+            .map(|&x| {
+                crate::formats::safetensors::f16_to_f32(crate::formats::safetensors::f32_to_f16(x))
+            })
+            .collect();
+        let v_q: Vec<f32> = v_f32
+            .iter()
+            .map(|&x| {
+                crate::formats::safetensors::f16_to_f32(crate::formats::safetensors::f32_to_f16(x))
+            })
+            .collect();
+
+        let mut kv_buf = None;
+        vk.ensure_kv_buf(&mut kv_buf, 0, total_kv * kv_dim, 512 * kv_dim)
+            .unwrap();
+        vk.append_kv_f16(
+            kv_buf.as_ref().unwrap(),
+            &k_f32,
+            &v_f32,
+            0,
+            total_kv,
+            num_kv_heads,
+            head_dim,
+            0,
+        );
+
+        // 1. Prefill (seq_len = 17, past_len = 0)
+        let got_pre = vk
+            .gqa_attention(
+                &q_pre,
+                kv_buf.as_ref().unwrap(),
+                17,
+                0,
+                17,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                None,
+                0,
+            )
+            .unwrap();
+        let exp_pre = crate::backend::cpu::causal_gqa_attention(
+            &q_pre,
+            &k_q,
+            &v_q,
+            17,
+            0,
+            17,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            None,
+            None,
+            0,
+            4,
+        );
+        let max_pre = got_pre
+            .iter()
+            .zip(exp_pre.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_pre < 1e-5, "vulkan prefill gqa max_diff={max_pre}");
+
+        // 2. Split-KV decode (seq_len = 1, past_len = 399, total_kv = 400)
+        let q_dec = &q_pre[..num_heads * head_dim];
+        let got_dec = vk
+            .gqa_attention(
+                q_dec,
+                kv_buf.as_ref().unwrap(),
+                1,
+                total_kv - 1,
+                total_kv,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                None,
+                0,
+            )
+            .unwrap();
+        let exp_dec = crate::backend::cpu::causal_gqa_attention(
+            q_dec,
+            &k_q,
+            &v_q,
+            1,
+            total_kv - 1,
+            total_kv,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            None,
+            None,
+            0,
+            4,
+        );
+        let max_dec = got_dec
+            .iter()
+            .zip(exp_dec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_dec < 1e-5,
+            "vulkan split-kv decode gqa max_diff={max_dec}"
+        );
+
+        // 3. Sliding-window ring buffer with wrap-around + Split-KV decode
+        let sw = 256;
+        let ring_cap = 320;
+        let mut ring_buf = None;
+        vk.ensure_kv_buf(&mut ring_buf, 0, ring_cap * kv_dim, ring_cap * kv_dim)
+            .unwrap();
+        vk.append_kv_f16(
+            ring_buf.as_ref().unwrap(),
+            &k_f32,
+            &v_f32,
+            0,
+            total_kv,
+            num_kv_heads,
+            head_dim,
+            ring_cap,
+        );
+        let mut k_ring = vec![0.0f32; ring_cap * kv_dim];
+        let mut v_ring = vec![0.0f32; ring_cap * kv_dim];
+        for ki in 0..total_kv {
+            let slot = ki % ring_cap;
+            k_ring[slot * kv_dim..(slot + 1) * kv_dim]
+                .copy_from_slice(&k_q[ki * kv_dim..(ki + 1) * kv_dim]);
+            v_ring[slot * kv_dim..(slot + 1) * kv_dim]
+                .copy_from_slice(&v_q[ki * kv_dim..(ki + 1) * kv_dim]);
+        }
+        let got_sw = vk
+            .gqa_attention(
+                q_dec,
+                ring_buf.as_ref().unwrap(),
+                1,
+                total_kv - 1,
+                total_kv,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                Some(sw),
+                ring_cap,
+            )
+            .unwrap();
+        let exp_sw = crate::backend::cpu::causal_gqa_attention(
+            q_dec,
+            &k_ring,
+            &v_ring,
+            1,
+            total_kv - 1,
+            total_kv,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            Some(sw),
+            None,
+            ring_cap,
+            4,
+        );
+        let max_sw = got_sw
+            .iter()
+            .zip(exp_sw.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_sw < 1e-5, "vulkan sliding ring gqa max_diff={max_sw}");
+    }
 }
