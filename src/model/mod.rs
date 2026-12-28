@@ -946,58 +946,60 @@ impl Gemma4Model {
         // Reuse the shared KV prefix for both pure-text and multimodal prompts (via content-hashed
         // media cache keys) whenever sliding-window ring buffers remain intact.
         let cache_keys = multimodal_cache_keys(prompt_ids, &self.config, images, audios);
-        let (prefill_slice, prefill_keys, rem_images, rem_audios) =
-            if cache.seq_len == cached_tokens.len() {
-                let (common, skip_imgs, skip_auds) = multimodal_common_prefix(
-                    prompt_ids,
-                    &cache_keys,
-                    cached_tokens,
-                    &self.config,
-                    images,
-                    audios,
-                );
-                let suffix_len = prompt_ids.len().saturating_sub(common);
-                let suffix_has_media = skip_imgs < images.len() || skip_auds < audios.len();
-                let batch_fits_ring = !suffix_has_media || cache.can_append_batch(common, suffix_len);
-                if batch_fits_ring && cache.try_truncate(common) {
-                    cached_tokens.truncate(common);
-                    (
-                        &prompt_ids[common..],
-                        &cache_keys[common..],
-                        &images[skip_imgs..],
-                        &audios[skip_auds..],
-                    )
-                } else {
-                    cache.clear();
-                    cached_tokens.clear();
-                    (prompt_ids, cache_keys.as_slice(), images, audios)
-                }
+        let (prefill_slice, prefill_keys, rem_images, rem_audios) = if cache.seq_len
+            == cached_tokens.len()
+        {
+            let (common, skip_imgs, skip_auds) = multimodal_common_prefix(
+                prompt_ids,
+                &cache_keys,
+                cached_tokens,
+                &self.config,
+                images,
+                audios,
+            );
+            let suffix_len = prompt_ids.len().saturating_sub(common);
+            let suffix_has_media = skip_imgs < images.len() || skip_auds < audios.len();
+            let batch_fits_ring = !suffix_has_media || cache.can_append_batch(common, suffix_len);
+            if batch_fits_ring && cache.try_truncate(common) {
+                cached_tokens.truncate(common);
+                (
+                    &prompt_ids[common..],
+                    &cache_keys[common..],
+                    &images[skip_imgs..],
+                    &audios[skip_auds..],
+                )
             } else {
                 cache.clear();
                 cached_tokens.clear();
                 (prompt_ids, cache_keys.as_slice(), images, audios)
-            };
+            }
+        } else {
+            cache.clear();
+            cached_tokens.clear();
+            (prompt_ids, cache_keys.as_slice(), images, audios)
+        };
 
         let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut generated = Vec::new();
 
         // Chunk long text-only suffix prefills into 512-token slices to bound CUDA activation scratch VRAM
         const PREFILL_CHUNK: usize = 512;
-        let (final_prefill, final_prefill_keys) =
-            if rem_images.is_empty() && rem_audios.is_empty() && prefill_slice.len() > PREFILL_CHUNK
-            {
-                let mut offset = 0usize;
-                while prefill_slice.len() - offset > PREFILL_CHUNK {
-                    let chunk = &prefill_slice[offset..offset + PREFILL_CHUNK];
-                    let chunk_keys = &prefill_keys[offset..offset + PREFILL_CHUNK];
-                    self.prefill_hidden_only(chunk, cache)?;
-                    cached_tokens.extend_from_slice(chunk_keys);
-                    offset += PREFILL_CHUNK;
-                }
-                (&prefill_slice[offset..], &prefill_keys[offset..])
-            } else {
-                (prefill_slice, prefill_keys)
-            };
+        let (final_prefill, final_prefill_keys) = if rem_images.is_empty()
+            && rem_audios.is_empty()
+            && prefill_slice.len() > PREFILL_CHUNK
+        {
+            let mut offset = 0usize;
+            while prefill_slice.len() - offset > PREFILL_CHUNK {
+                let chunk = &prefill_slice[offset..offset + PREFILL_CHUNK];
+                let chunk_keys = &prefill_keys[offset..offset + PREFILL_CHUNK];
+                self.prefill_hidden_only(chunk, cache)?;
+                cached_tokens.extend_from_slice(chunk_keys);
+                offset += PREFILL_CHUNK;
+            }
+            (&prefill_slice[offset..], &prefill_keys[offset..])
+        } else {
+            (prefill_slice, prefill_keys)
+        };
 
         // Fast unconstrained greedy path (uses on-GPU argmax + CUDA Graphs when available)
         if params.temperature <= 0.0 && constrained.is_none() {

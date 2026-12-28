@@ -310,7 +310,9 @@ fn lock_engine(state: &ServerState) -> MutexGuard<'_, ServerEngine> {
 /// Read a single `\n`-terminated line up to `max_bytes` to prevent unbounded header allocations.
 fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>> {
     let mut buf = Vec::new();
-    let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', &mut buf)?;
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Ok(None);
     }
@@ -378,7 +380,12 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
         Ok(Some(line)) => line,
         Ok(None) => return Ok(()),
         Err(e) => {
-            return write_json_response(&mut stream, 400, "Bad Request", &error_json(&e.to_string()));
+            return write_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &error_json(&e.to_string()),
+            );
         }
     };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -752,13 +759,9 @@ fn handle_chat_completions(stream: &mut TcpStream, body: &[u8], state: &ServerSt
         match content_val {
             Some(JsonValue::String(s)) => text_parts.push_str(s),
             Some(JsonValue::Array(parts)) => {
-                if let Err(msg) = parse_multimodal_parts(
-                    parts,
-                    cfg,
-                    &mut text_parts,
-                    &mut images,
-                    &mut audios,
-                ) {
+                if let Err(msg) =
+                    parse_multimodal_parts(parts, cfg, &mut text_parts, &mut images, &mut audios)
+                {
                     return write_json_response(stream, 400, "Bad Request", &error_json(&msg));
                 }
             }
@@ -1454,8 +1457,8 @@ fn parse_multimodal_parts(
                     .and_then(|u| u.get("url").or(Some(u)))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let rgb =
-                    load_image_from_url(url).map_err(|e| format!("failed to load image_url: {e}"))?;
+                let rgb = load_image_from_url(url)
+                    .map_err(|e| format!("failed to load image_url: {e}"))?;
                 let vc = cfg
                     .vision_config
                     .as_ref()

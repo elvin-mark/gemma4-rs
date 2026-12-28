@@ -27,8 +27,12 @@ impl MmapFile {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let raw_len = file.metadata()?.len();
-        let len = usize::try_from(raw_len)
-            .map_err(|_| Error::Io(io::Error::other(format!("file too large to mmap: {}", path.display()))))?;
+        let len = usize::try_from(raw_len).map_err(|_| {
+            Error::Io(io::Error::other(format!(
+                "file too large to mmap: {}",
+                path.display()
+            )))
+        })?;
         if len == 0 {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::InvalidData,

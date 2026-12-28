@@ -106,7 +106,11 @@ fn compute_sha256(path: &std::path::Path) -> Option<String> {
         ("sha256sum", vec![path.to_string_lossy().to_string()]),
         (
             "shasum",
-            vec!["-a".to_string(), "256".to_string(), path.to_string_lossy().to_string()],
+            vec![
+                "-a".to_string(),
+                "256".to_string(),
+                path.to_string_lossy().to_string(),
+            ],
         ),
     ] {
         if let Ok(out) = Command::new(cmd).args(&args).output() {
@@ -121,7 +125,11 @@ fn compute_sha256(path: &std::path::Path) -> Option<String> {
     None
 }
 
-fn run_install_script(install_dir: &std::path::Path, version: Option<&str>, from_source: bool) -> Result<()> {
+fn run_install_script(
+    install_dir: &std::path::Path,
+    version: Option<&str>,
+    from_source: bool,
+) -> Result<()> {
     let mut script_args = vec![
         "-s".to_string(),
         "--".to_string(),
@@ -137,7 +145,13 @@ fn run_install_script(install_dir: &std::path::Path, version: Option<&str>, from
     }
 
     let curl_out = Command::new("curl")
-        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", INSTALL_SCRIPT_URL])
+        .args([
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "-fsSL",
+            INSTALL_SCRIPT_URL,
+        ])
         .output()?;
     if !curl_out.status.success() {
         return Err(Error::Config("failed to download install.sh".into()));
@@ -205,7 +219,10 @@ OPTIONS:
         .unwrap_or_else(|| PathBuf::from("."));
 
     if from_source {
-        println!("Updating gemma4 from source into {}...", install_dir.display());
+        println!(
+            "Updating gemma4 from source into {}...",
+            install_dir.display()
+        );
         return run_install_script(&install_dir, target_version.as_deref(), true);
     }
 
@@ -326,7 +343,10 @@ OPTIONS:
         }
         fs::rename(&staged, &current_exe)?;
 
-        println!("Updated gemma4 to {latest_tag} at {}", current_exe.display());
+        println!(
+            "Updated gemma4 to {latest_tag} at {}",
+            current_exe.display()
+        );
         Ok(())
     })();
 

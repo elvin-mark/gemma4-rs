@@ -232,9 +232,7 @@ impl GgufFile {
         }
         let version = r.read_u32()?;
         if version != 2 && version != 3 {
-            return Err(Error::Gguf(format!(
-                "unsupported GGUF version: {version}"
-            )));
+            return Err(Error::Gguf(format!("unsupported GGUF version: {version}")));
         }
         let tensor_count = usize::try_from(r.read_u64()?)
             .map_err(|_| Error::Gguf("GGUF tensor_count overflow".into()))?;
@@ -752,7 +750,11 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("gemma4_bad_gguf_{}.gguf", std::process::id()));
 
         // Bad magic
-        std::fs::write(&tmp, b"NOPE\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        std::fs::write(
+            &tmp,
+            b"NOPE\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
         assert!(GgufFile::open(&tmp).is_err());
 
         // Valid v3 header with general.alignment = 0 -> must return Err, not div-by-zero panic

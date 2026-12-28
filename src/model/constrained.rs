@@ -233,7 +233,9 @@ impl<'a> SchemaBuilder<'a> {
 
     fn compile(&mut self, schema: &'a JsonValue, depth: usize) -> Result<SchemaId> {
         if depth > MAX_JSON_DEPTH {
-            return Err(Error::InvalidArg("JSON schema exceeds maximum depth".into()));
+            return Err(Error::InvalidArg(
+                "JSON schema exceeds maximum depth".into(),
+            ));
         }
         match schema {
             JsonValue::Bool(true) => return Ok(self.any_id),
@@ -327,12 +329,7 @@ impl<'a> SchemaBuilder<'a> {
         Ok(self.any_id)
     }
 
-    fn compile_typed(
-        &mut self,
-        ty: &str,
-        schema: &'a JsonValue,
-        depth: usize,
-    ) -> Result<SchemaId> {
+    fn compile_typed(&mut self, ty: &str, schema: &'a JsonValue, depth: usize) -> Result<SchemaId> {
         match ty {
             "null" => Ok(self.push(SchemaNode::Null)),
             "boolean" => Ok(self.push(SchemaNode::Bool)),
@@ -367,7 +364,9 @@ impl<'a> SchemaBuilder<'a> {
                 if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
                     for (name, sub) in props {
                         let sub_id = self.compile(sub, depth + 1)?;
-                        let quoted = JsonValue::String(name.clone()).to_json_string().into_bytes();
+                        let quoted = JsonValue::String(name.clone())
+                            .to_json_string()
+                            .into_bytes();
                         properties.push((quoted, name.clone(), sub_id));
                     }
                 }
@@ -1092,9 +1091,7 @@ impl JsonParserState {
                         } else if max_items.is_none_or(|m| *count < m) {
                             let mut st = th.stack.clone();
                             if let Some(Frame::Array {
-                                count: c,
-                                phase: p,
-                                ..
+                                count: c, phase: p, ..
                             }) = st.last_mut()
                             {
                                 *c += 1;
@@ -1121,9 +1118,7 @@ impl JsonParserState {
                     ArrPhase::ExpectElem => {
                         let mut st = th.stack.clone();
                         if let Some(Frame::Array {
-                            count: c,
-                            phase: p,
-                            ..
+                            count: c, phase: p, ..
                         }) = st.last_mut()
                         {
                             *c += 1;
@@ -1274,10 +1269,8 @@ impl JsonParserState {
                                     let mut full_key = buf.clone();
                                     full_key.push(b'"');
                                     // Match declared property or additionalProperties
-                                    if let Some(idx) = obj
-                                        .properties
-                                        .iter()
-                                        .position(|(q, _, _)| *q == full_key)
+                                    if let Some(idx) =
+                                        obj.properties.iter().position(|(q, _, _)| *q == full_key)
                                     {
                                         if Frame::is_prop_seen(*seen_mask, seen_overflow, idx) {
                                             return; // reject duplicate key
@@ -1803,7 +1796,10 @@ mod tests {
     #[test]
     fn json_object_mode_accepts_objects_and_rejects_primitives() {
         let schema = CompiledSchema::from_response_format(&ResponseFormat::JsonObject).unwrap();
-        assert!(accepts_full(&schema, r#"{"a": 1, "b": [true, null, "hi"]}"#));
+        assert!(accepts_full(
+            &schema,
+            r#"{"a": 1, "b": [true, null, "hi"]}"#
+        ));
         assert!(accepts_full(&schema, "{}"));
         assert!(!accepts_full(&schema, "[1, 2, 3]"));
         assert!(!accepts_full(&schema, r#""hello""#));
@@ -1874,7 +1870,10 @@ mod tests {
             }"##,
         );
         assert!(accepts_full(&schema, r#"[{"id": 1, "tag": "ok"}]"#));
-        assert!(accepts_full(&schema, r#"[{"id": 1}, {"id": 2, "tag": null}]"#));
+        assert!(accepts_full(
+            &schema,
+            r#"[{"id": 1}, {"id": 2, "tag": null}]"#
+        ));
         assert!(!accepts_full(&schema, r#"[]"#));
         assert!(!accepts_full(&schema, r#"[{"id":1},{"id":2},{"id":3}]"#));
     }
@@ -1935,11 +1934,13 @@ mod tests {
 
         // Walk through "ok":true}
         for &tok_id in &[6u32, 7, 8, 9] {
-            assert!(dec.is_token_allowed(tok_id), "token {tok_id} should be allowed");
+            assert!(
+                dec.is_token_allowed(tok_id),
+                "token {tok_id} should be allowed"
+            );
             dec.accept_token(tok_id);
         }
         // Now complete -> <eos> (1) is allowed and wins!
         assert_eq!(dec.pick_greedy(&logits), 1);
     }
 }
-

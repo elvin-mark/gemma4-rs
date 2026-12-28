@@ -1,2 +1,5 @@
 /target
 /dummy_models
+__pycache__/
+*.pyc
+

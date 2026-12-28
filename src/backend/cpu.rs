@@ -3,7 +3,7 @@
 //! (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::formats::gguf::{dequantize_row, GgmlType};
@@ -50,12 +50,11 @@ pub fn default_cpu_threads() -> usize {
 struct PoolTask {
     func: *const (dyn Fn(usize) + Sync),
     num_tasks: usize,
-    active_workers: usize,
 }
 
-// SAFETY: `PoolTask.func` is written by the caller under `dispatch_lock` BEFORE
-// `generation.store(..., SeqCst)` and only dereferenced by workers `0..active_workers`
-// for that generation while `PoolWaitGuard` blocks until `remaining == 0`.
+// SAFETY: `PoolTask` is written by the caller under `dispatch_lock` BEFORE
+// `gen_and_active.store(..., SeqCst)` and is ONLY read by workers `0..active_workers`
+// for that exact generation while `PoolWaitGuard` blocks until `remaining == 0`.
 unsafe impl Send for PoolTask {}
 unsafe impl Sync for PoolTask {}
 
@@ -70,8 +69,20 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
+/// Packs `(generation << 16) | active_workers` so inactive workers never touch `PoolShared::task`
+/// or `remaining` and can never race with a subsequent generation overwriting `task`.
+#[inline]
+fn pack_gen_active(gen: u64, active_workers: usize) -> u64 {
+    (gen << 16) | (active_workers as u64 & 0xFFFF)
+}
+
+#[inline]
+fn unpack_gen_active(state: u64) -> (u64, usize) {
+    (state >> 16, (state & 0xFFFF) as usize)
+}
+
 struct PoolShared {
-    generation: CachePadded<AtomicUsize>,
+    gen_and_active: CachePadded<AtomicU64>,
     next_task: CachePadded<AtomicUsize>,
     remaining: CachePadded<AtomicUsize>,
     parked_workers: CachePadded<AtomicUsize>,
@@ -138,10 +149,10 @@ fn noop_task(_: usize) {}
 
 impl CpuPool {
     fn new(max_threads: usize) -> Self {
-        let target_workers = max_threads.saturating_sub(1);
+        let target_workers = max_threads.saturating_sub(1).min(u16::MAX as usize);
         let noop: &(dyn Fn(usize) + Sync) = &noop_task;
         let shared = Arc::new(PoolShared {
-            generation: CachePadded(AtomicUsize::new(0)),
+            gen_and_active: CachePadded(AtomicU64::new(0)),
             next_task: CachePadded(AtomicUsize::new(0)),
             remaining: CachePadded(AtomicUsize::new(0)),
             parked_workers: CachePadded(AtomicUsize::new(0)),
@@ -150,7 +161,6 @@ impl CpuPool {
             task: UnsafeCell::new(PoolTask {
                 func: noop as *const _,
                 num_tasks: 0,
-                active_workers: 0,
             }),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
@@ -167,13 +177,15 @@ impl CpuPool {
                 .name(format!("gemma4-cpu-{worker_id}"))
                 .spawn(move || {
                     const WORKER_SPIN_ITERS: usize = 32_768;
-                    let mut seen_gen = 0usize;
+                    let mut seen_gen = 0u64;
                     loop {
-                        let mut cur_gen = sh.generation.load(Ordering::Acquire);
+                        let mut state = sh.gen_and_active.load(Ordering::Acquire);
+                        let (mut cur_gen, mut active_workers) = unpack_gen_active(state);
                         if cur_gen == seen_gen {
                             for _ in 0..WORKER_SPIN_ITERS {
                                 std::hint::spin_loop();
-                                cur_gen = sh.generation.load(Ordering::Acquire);
+                                state = sh.gen_and_active.load(Ordering::Acquire);
+                                (cur_gen, active_workers) = unpack_gen_active(state);
                                 if cur_gen != seen_gen {
                                     break;
                                 }
@@ -183,7 +195,8 @@ impl CpuPool {
                             let mut guard = sh.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
                             sh.parked_workers.fetch_add(1, Ordering::SeqCst);
                             loop {
-                                cur_gen = sh.generation.load(Ordering::SeqCst);
+                                state = sh.gen_and_active.load(Ordering::SeqCst);
+                                (cur_gen, active_workers) = unpack_gen_active(state);
                                 if cur_gen != seen_gen {
                                     break;
                                 }
@@ -193,11 +206,11 @@ impl CpuPool {
                         }
                         seen_gen = cur_gen;
 
-                        // SAFETY: `task` was written before `generation.store(cur_gen, SeqCst)`
-                        // and remains immutable until all active workers decrement `remaining`.
-                        let task = unsafe { *sh.task.get() };
-
-                        if worker_id < task.active_workers {
+                        if worker_id < active_workers {
+                            // SAFETY: `worker_id < active_workers` for `cur_gen`, so this worker
+                            // is counted in `remaining` and the caller cannot overwrite `task`
+                            // until `remaining` reaches 0.
+                            let task = unsafe { *sh.task.get() };
                             let res =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     loop {
@@ -280,16 +293,19 @@ impl CpuPool {
         };
 
         // Publish task snapshot lock-free; only touch wake_lock/wake_cv if any worker parked.
-        // SAFETY: Holding `dispatch_lock` and previous generation finished (`remaining == 0`).
+        // SAFETY: Holding `dispatch_lock` and previous generation finished (`remaining == 0`),
+        // and inactive workers never read `task`.
         unsafe {
             *self.shared.task.get() = PoolTask {
                 func: func_ptr,
                 num_tasks,
-                active_workers,
             };
         }
-        let next_gen = self.shared.generation.load(Ordering::Relaxed) + 1;
-        self.shared.generation.store(next_gen, Ordering::SeqCst);
+        let prev_gen = unpack_gen_active(self.shared.gen_and_active.load(Ordering::Relaxed)).0;
+        let next_state = pack_gen_active(prev_gen + 1, active_workers);
+        self.shared
+            .gen_and_active
+            .store(next_state, Ordering::SeqCst);
         if self.shared.parked_workers.load(Ordering::SeqCst) > 0 {
             let _g = self
                 .shared

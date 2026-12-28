@@ -58,7 +58,10 @@ pub fn decode_wav_16khz(bytes: &[u8]) -> Result<Vec<f32>> {
                 break;
             }
         }
-        let Some(next_pos) = start.checked_add(size).and_then(|v| v.checked_add(size & 1)) else {
+        let Some(next_pos) = start
+            .checked_add(size)
+            .and_then(|v| v.checked_add(size & 1))
+        else {
             break;
         };
         if next_pos <= pos {

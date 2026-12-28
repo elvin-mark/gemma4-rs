@@ -390,9 +390,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage> {
                     let tc = (info >> 4) as usize;
                     let th = (info & 0x0F) as usize;
                     if tc > 1 || th >= 4 {
-                        return Err(Error::Media(format!(
-                            "invalid JPEG DHT class={tc} id={th}"
-                        )));
+                        return Err(Error::Media(format!("invalid JPEG DHT class={tc} id={th}")));
                     }
                     let mut counts = [0u8; 16];
                     counts.copy_from_slice(&seg[sp..sp + 16]);
@@ -659,8 +657,8 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage> {
                     let c0 = sample_plane(&planes[0], &components[0], x, y, max_h, max_v);
                     let c1 = sample_plane(&planes[1], &components[1], x, y, max_h, max_v);
                     let c2 = sample_plane(&planes[2], &components[2], x, y, max_h, max_v);
-                    let k = sample_plane(&planes[3], &components[3], x, y, max_h, max_v) as f32
-                        / 255.0;
+                    let k =
+                        sample_plane(&planes[3], &components[3], x, y, max_h, max_v) as f32 / 255.0;
                     let (c, m, yy) = if adobe_transform == Some(2) {
                         ycbcr_to_rgb(c0, c1, c2)
                     } else {
@@ -772,7 +770,9 @@ fn decode_sequential_block(
         } else {
             k += run;
             if k >= 64 {
-                return Err(Error::Media("JPEG AC coefficient index out of bounds".into()));
+                return Err(Error::Media(
+                    "JPEG AC coefficient index out of bounds".into(),
+                ));
             }
             block[k] = receive_extend(reader.read_bits(size), size);
             k += 1;
@@ -816,12 +816,21 @@ fn decode_sequential_scan(
 
         for by in 0..actual_by {
             for bx in 0..actual_bx {
-                if restart_interval > 0 && mcu_count > 0 && mcu_count.is_multiple_of(restart_interval) {
+                if restart_interval > 0
+                    && mcu_count > 0
+                    && mcu_count.is_multiple_of(restart_interval)
+                {
                     reader.consume_restart()?;
                     dc_pred[0] = 0;
                 }
                 let idx = by * comp.blocks_x + bx;
-                decode_sequential_block(reader, dc_t, ac_t, &mut dc_pred[0], &mut comp.blocks[idx])?;
+                decode_sequential_block(
+                    reader,
+                    dc_t,
+                    ac_t,
+                    &mut dc_pred[0],
+                    &mut comp.blocks[idx],
+                )?;
                 mcu_count += 1;
             }
         }
@@ -829,7 +838,10 @@ fn decode_sequential_scan(
         // Interleaved scan
         for my in 0..mcus_y {
             for mx in 0..mcus_x {
-                if restart_interval > 0 && mcu_count > 0 && mcu_count.is_multiple_of(restart_interval) {
+                if restart_interval > 0
+                    && mcu_count > 0
+                    && mcu_count.is_multiple_of(restart_interval)
+                {
                     reader.consume_restart()?;
                     dc_pred.fill(0);
                 }
@@ -897,7 +909,10 @@ fn decode_progressive_scan(
                 .min(comp.blocks_y);
             for by in 0..actual_by {
                 for bx in 0..actual_bx {
-                    if restart_interval > 0 && mcu_count > 0 && mcu_count.is_multiple_of(restart_interval) {
+                    if restart_interval > 0
+                        && mcu_count > 0
+                        && mcu_count.is_multiple_of(restart_interval)
+                    {
                         reader.consume_restart()?;
                         dc_pred[0] = 0;
                     }
@@ -924,7 +939,10 @@ fn decode_progressive_scan(
         } else {
             for my in 0..mcus_y {
                 for mx in 0..mcus_x {
-                    if restart_interval > 0 && mcu_count > 0 && mcu_count.is_multiple_of(restart_interval) {
+                    if restart_interval > 0
+                        && mcu_count > 0
+                        && mcu_count.is_multiple_of(restart_interval)
+                    {
                         reader.consume_restart()?;
                         dc_pred.fill(0);
                     }
@@ -932,12 +950,13 @@ fn decode_progressive_scan(
                         let comp = &mut components[sc.comp_idx];
                         for v in 0..comp.v_samp {
                             for h in 0..comp.h_samp {
-                                let idx = (my * comp.v_samp + v) * comp.blocks_x
-                                    + (mx * comp.h_samp + h);
+                                let idx =
+                                    (my * comp.v_samp + v) * comp.blocks_x + (mx * comp.h_samp + h);
                                 if ah == 0 {
-                                    let dc_t = dc_tables[sc.dc_table].as_ref().ok_or_else(
-                                        || Error::Media("missing JPEG DC Huffman table".into()),
-                                    )?;
+                                    let dc_t =
+                                        dc_tables[sc.dc_table].as_ref().ok_or_else(|| {
+                                            Error::Media("missing JPEG DC Huffman table".into())
+                                        })?;
                                     let s = reader.decode_huffman(dc_t)? as u32;
                                     let diff = if s == 0 {
                                         0
@@ -976,7 +995,10 @@ fn decode_progressive_scan(
 
         for by in 0..actual_by {
             for bx in 0..actual_bx {
-                if restart_interval > 0 && mcu_count > 0 && mcu_count.is_multiple_of(restart_interval) {
+                if restart_interval > 0
+                    && mcu_count > 0
+                    && mcu_count.is_multiple_of(restart_interval)
+                {
                     reader.consume_restart()?;
                     eobrun = 0;
                 }
@@ -1215,7 +1237,10 @@ mod tests {
             assert_eq!(img.data.len(), img.width * img.height * 3);
             let min_v = *img.data.iter().min().unwrap();
             let max_v = *img.data.iter().max().unwrap();
-            assert!(max_v - min_v > 50, "decoded banner should have real pixel range");
+            assert!(
+                max_v - min_v > 50,
+                "decoded banner should have real pixel range"
+            );
         }
     }
 

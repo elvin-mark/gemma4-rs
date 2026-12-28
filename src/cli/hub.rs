@@ -272,7 +272,9 @@ fn list_repo_ggufs(repo: &str) -> Result<Vec<String>> {
     let siblings = json
         .get("siblings")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| Error::Config(format!("unexpected HuggingFace API response for '{repo}'")))?;
+        .ok_or_else(|| {
+            Error::Config(format!("unexpected HuggingFace API response for '{repo}'"))
+        })?;
 
     let mut files = Vec::new();
     for entry in siblings {
@@ -643,7 +645,9 @@ ENVIRONMENT:
                 return Ok(());
             }
             ModelSpec::Url { .. } => {
-                return Err(Error::InvalidArg("--list is only supported for HuggingFace repos".into()));
+                return Err(Error::InvalidArg(
+                    "--list is only supported for HuggingFace repos".into(),
+                ));
             }
         }
     }
@@ -659,7 +663,10 @@ ENVIRONMENT:
             mm.display()
         );
     } else {
-        println!("\nRun with:\n  gemma4 chat --model {}", model_path.display());
+        println!(
+            "\nRun with:\n  gemma4 chat --model {}",
+            model_path.display()
+        );
     }
     Ok(())
 }
@@ -758,7 +765,10 @@ mod tests {
             "model-Q4_0.gguf".to_string(),
         ];
         assert_eq!(select_main_gguf(&files, None), Some("model-Q4_K_M.gguf"));
-        assert_eq!(select_main_gguf(&files, Some("Q4_0")), Some("model-Q4_0.gguf"));
+        assert_eq!(
+            select_main_gguf(&files, Some("Q4_0")),
+            Some("model-Q4_0.gguf")
+        );
         assert_eq!(select_mmproj_gguf(&files), Some("mmproj-BF16.gguf"));
     }
 

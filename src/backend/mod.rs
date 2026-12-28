@@ -205,7 +205,13 @@ impl WeightMatrix {
         raw: Vec<u8>,
         backend: &Backend,
     ) -> Result<Self> {
-        Self::from_shared_quantized(out_features, in_features, ggml_type, Arc::from(raw), backend)
+        Self::from_shared_quantized(
+            out_features,
+            in_features,
+            ggml_type,
+            Arc::from(raw),
+            backend,
+        )
     }
 
     /// Construct a quantized weight matrix backed by a shared `Arc<[u8]>` (e.g. tied `token_embd`/`lm_head`).

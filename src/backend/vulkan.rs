@@ -1,7 +1,7 @@
 //! Zero-dependency Vulkan 1.1+ Compute GPU backend via dynamic `libvulkan.so.1` loading.
 //!
-//! Dispatches compiled SPIR-V compute shaders (`matmul`, `matvec`, `rmsnorm`, `geglu`, `elementwise`)
-//! on any Vulkan-capable GPU (AMD, NVIDIA, Intel, Apple via MoltenVK).
+//! Dispatches compiled SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`,
+//! `geglu`, `gqa_attn`, `gqa_attn_reduce`) on any Vulkan-capable GPU (AMD, NVIDIA, Intel, Apple via MoltenVK).
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 

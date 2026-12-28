@@ -36,9 +36,12 @@ impl EmbeddingTable {
         backend: &Backend,
     ) -> Result<WeightMatrix> {
         match self {
-            Self::F32 { data, .. } => {
-                WeightMatrix::from_shared_f32(out_features, in_features, std::sync::Arc::clone(data), backend)
-            }
+            Self::F32 { data, .. } => WeightMatrix::from_shared_f32(
+                out_features,
+                in_features,
+                std::sync::Arc::clone(data),
+                backend,
+            ),
             Self::Quantized {
                 ggml_type, data, ..
             } => WeightMatrix::from_shared_quantized(
@@ -130,4 +133,3 @@ impl EmbeddingTable {
         }
     }
 }
-

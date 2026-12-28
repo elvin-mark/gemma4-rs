@@ -1007,7 +1007,8 @@ mod tests {
         assert!(p_deep.parse_value().is_err());
 
         // Bare identifiers starting with true/false/null must not collide with boolean/null literals
-        let mut p_bare = Gemma4ValParser::new("{a: true_story, b: false_alarm, c: nullable, d: true}");
+        let mut p_bare =
+            Gemma4ValParser::new("{a: true_story, b: false_alarm, c: nullable, d: true}");
         let vb = p_bare.parse_value().unwrap();
         assert_eq!(vb.get("a").and_then(|s| s.as_str()), Some("true_story"));
         assert_eq!(vb.get("b").and_then(|s| s.as_str()), Some("false_alarm"));

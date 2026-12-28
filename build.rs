@@ -34,7 +34,6 @@ fn main() {
         ("matvec_quant.comp", "matvec_quant.spv"),
         ("rmsnorm.comp", "rmsnorm.spv"),
         ("geglu.comp", "geglu.spv"),
-        ("elementwise.comp", "elementwise.spv"),
         ("gqa_attn.comp", "gqa_attn.spv"),
         ("gqa_attn_reduce.comp", "gqa_attn_reduce.spv"),
     ];

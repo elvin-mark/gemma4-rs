@@ -484,7 +484,9 @@ fn inflate_raw(data: &[u8], max_out_len: usize) -> Result<Vec<u8>> {
                 return Err(Error::Media("DEFLATE stored block length mismatch".into()));
             }
             if out.len().saturating_add(len) > max_out_len {
-                return Err(Error::Media("DEFLATE output exceeds expected image size".into()));
+                return Err(Error::Media(
+                    "DEFLATE output exceeds expected image size".into(),
+                ));
             }
             for _ in 0..len {
                 out.push(br.read_bits(8)? as u8);
@@ -553,7 +555,9 @@ fn inflate_raw(data: &[u8], max_out_len: usize) -> Result<Vec<u8>> {
                 let sym = lit_tree.decode(&mut br)? as usize;
                 if sym < 256 {
                     if out.len() >= max_out_len {
-                        return Err(Error::Media("DEFLATE output exceeds expected image size".into()));
+                        return Err(Error::Media(
+                            "DEFLATE output exceeds expected image size".into(),
+                        ));
                     }
                     out.push(sym as u8);
                 } else if sym == 256 {
@@ -573,7 +577,9 @@ fn inflate_raw(data: &[u8], max_out_len: usize) -> Result<Vec<u8>> {
                         return Err(Error::Media("DEFLATE distance out of range".into()));
                     }
                     if out.len().saturating_add(length) > max_out_len {
-                        return Err(Error::Media("DEFLATE output exceeds expected image size".into()));
+                        return Err(Error::Media(
+                            "DEFLATE output exceeds expected image size".into(),
+                        ));
                     }
                     for _ in 0..length {
                         let b = out[out.len() - dist];

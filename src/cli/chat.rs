@@ -98,9 +98,10 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
             }
             "--max-tokens" => {
                 i += 1;
-                cfg.params.max_new_tokens = crate::cli::req_arg(args, i, "--max-tokens")?
-                    .parse()
-                    .map_err(|_| Error::InvalidArg("invalid --max-tokens".into()))?;
+                cfg.params.max_new_tokens =
+                    crate::cli::req_arg(args, i, "--max-tokens")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --max-tokens".into()))?;
             }
             "--temperature" => {
                 i += 1;
@@ -206,7 +207,11 @@ fn format_prompt(
         format!("{} ", style.prompt_arrow(">>>"))
     } else {
         let badge = format!("[{}]", parts.join(" · "));
-        format!("{} {} ", style.prompt_badge(&badge), style.prompt_arrow(">>>"))
+        format!(
+            "{} {} ",
+            style.prompt_badge(&badge),
+            style.prompt_arrow(">>>")
+        )
     }
 }
 
@@ -214,7 +219,10 @@ fn print_help(style: Style) {
     println!("{}", style.bold("Chat REPL commands:"));
     let rows = [
         ("/help", "Show this help message"),
-        ("/image <path>", "Attach an image (JPEG, PNG, BMP, PPM) to next turn"),
+        (
+            "/image <path>",
+            "Attach an image (JPEG, PNG, BMP, PPM) to next turn",
+        ),
         ("/audio <path>", "Attach a 16kHz WAV file to next turn"),
         ("/unattach", "Discard pending un-sent media attachments"),
         ("/undo", "Remove the last user/assistant exchange"),
@@ -514,15 +522,22 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                         let drop_imgs = u.content.matches("<|image|>").count();
                         let drop_auds = u.content.matches("<|audio|>").count();
                         let keep_imgs = all_images.len().saturating_sub(drop_imgs + pending_imgs);
-                        all_images.drain(keep_imgs..keep_imgs + drop_imgs.min(all_images.len() - keep_imgs));
+                        all_images.drain(
+                            keep_imgs..keep_imgs + drop_imgs.min(all_images.len() - keep_imgs),
+                        );
                         let keep_auds = all_audios.len().saturating_sub(drop_auds + pending_auds);
-                        all_audios.drain(keep_auds..keep_auds + drop_auds.min(all_audios.len() - keep_auds));
+                        all_audios.drain(
+                            keep_auds..keep_auds + drop_auds.min(all_audios.len() - keep_auds),
+                        );
                     }
                     removed += 1;
                 }
                 if removed > 0 {
                     session_tokens.clear();
-                    println!("{}", style.dim(&format!("Undid last turn ({removed} message(s)).")));
+                    println!(
+                        "{}",
+                        style.dim(&format!("Undid last turn ({removed} message(s))."))
+                    );
                 } else {
                     println!("{}", style.dim("Nothing to undo."));
                 }
