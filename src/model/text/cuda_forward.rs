@@ -489,7 +489,8 @@ impl Gemma4TextModel {
                 .down_proj
                 .cuda_desc()
                 .ok_or_else(|| Error::Backend("missing CUDA mlp.down_proj".into()))?;
-            if gd.quant == ud.quant {
+            let use_batched_kquant_mlp = seq_len >= 2 && matches!(gd.quant, Some((12..=14, _)));
+            if gd.quant == ud.quant && !use_batched_kquant_mlp {
                 sess.mlp_gate_up_geglu(
                     ptrs.normed_ptr,
                     gd,
@@ -584,6 +585,7 @@ impl Gemma4TextModel {
                     ptrs.mlp_act_ptr,
                     ptrs.tmp_ptr,
                     seq_len,
+                    moe.num_experts,
                     moe.top_k,
                     hidden,
                     moe.moe_inter,

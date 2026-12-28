@@ -321,7 +321,7 @@ pub struct CudaWeightDesc<'a> {
     pub in_features: usize,
 }
 
-pub(super) const NUM_SCRATCH_SLOTS: usize = 24;
+pub(super) const NUM_SCRATCH_SLOTS: usize = 25;
 pub(super) const PINNED_STAGING_BYTES: usize = 128 * 1024;
 pub(super) const PINNED_OFF_H: usize = 0; // [0 .. 32 KB) for single-token inputs_embeds
 pub(super) const PINNED_MAX_H: usize = 32 * 1024;

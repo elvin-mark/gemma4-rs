@@ -3436,4 +3436,357 @@ __global__ void diffusion_step_sample_f32(
     }
 }
 
+__global__ void zero_f32(float* __restrict__ out, unsigned int n) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = 0.0f;
+}
+
+// Group `(token, top_k_slot)` pairs by expert ID into 8-token tiles completely on GPU.
+// Supports `num_experts <= 256` (Gemma 4 26B-A4B uses 128).
+__global__ void moe_group_tokens_by_expert(
+    const unsigned int* __restrict__ ids,
+    const float* __restrict__ wts,
+    unsigned int* __restrict__ tile_expert,
+    unsigned int* __restrict__ tile_start,
+    unsigned int* __restrict__ tile_len,
+    unsigned int* __restrict__ sorted_tok,
+    unsigned int* __restrict__ sorted_slot,
+    float* __restrict__ sorted_wt,
+    unsigned int* __restrict__ d_num_tiles,
+    unsigned int seq_len,
+    unsigned int top_k,
+    unsigned int num_experts
+) {
+    unsigned int tid = threadIdx.x;
+    unsigned int total = seq_len * top_k;
+    __shared__ unsigned int sm_cnt[256];
+    __shared__ unsigned int sm_cur[256];
+
+    if (tid < num_experts) sm_cnt[tid] = 0u;
+    __syncthreads();
+
+    for (unsigned int i = tid; i < total; i += 256u) {
+        unsigned int e = ids[i];
+        if (e < num_experts) atomicAdd(&sm_cnt[e], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        unsigned int off = 0u;
+        unsigned int nt = 0u;
+        for (unsigned int e = 0u; e < num_experts; ++e) {
+            unsigned int c = sm_cnt[e];
+            sm_cur[e] = off;
+            unsigned int pos = off;
+            unsigned int rem = c;
+            while (rem > 0u) {
+                unsigned int take = (rem < 8u) ? rem : 8u;
+                tile_expert[nt] = e;
+                tile_start[nt] = pos;
+                tile_len[nt] = take;
+                nt++;
+                pos += take;
+                rem -= take;
+            }
+            off += c;
+        }
+        *d_num_tiles = nt;
+    }
+    __syncthreads();
+
+    for (unsigned int i = tid; i < total; i += 256u) {
+        unsigned int e = ids[i];
+        if (e < num_experts) {
+            unsigned int dst = atomicAdd(&sm_cur[e], 1u);
+            sorted_tok[dst] = i / top_k;
+            sorted_slot[dst] = i % top_k;
+            sorted_wt[dst] = wts[i];
+        }
+    }
+}
+
+// Compute 1 quantized weight row against up to 8 indexed Q8_1 activation rows, loading each
+// weight block ONCE across all `mt` tokens (supports Q4_0=2, Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14).
+__device__ __forceinline__ void dot_q8_1_dp4a_grouped_8(
+    const BlockQ8_1* __restrict__ Xq_base,
+    unsigned int nb_k,
+    const unsigned int row_idx[8],
+    unsigned int mt,
+    const unsigned char* __restrict__ wrow,
+    unsigned int K,
+    unsigned int qtype,
+    unsigned int tid,
+    float acc[8]
+) {
+    #pragma unroll
+    for (unsigned int t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+
+    if (qtype == 2u) {
+        unsigned int nb = K >> 5;
+        unsigned int grp = tid >> 2;
+        unsigned int lane4 = tid & 3u;
+        for (unsigned int b = grp; b < nb; b += 8u) {
+            const unsigned char* blk = wrow + (size_t)b * 18u;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            unsigned int v = read_u32_2b(blk + 2u + lane4 * 4u);
+            unsigned int v_lo = v & 0x0F0F0F0Fu;
+            unsigned int v_hi = (v >> 4) & 0x0F0F0F0Fu;
+            #pragma unroll
+            for (unsigned int t = 0u; t < 8u; ++t) {
+                if (t < mt) {
+                    const BlockQ8_1* xqb = Xq_base + (size_t)row_idx[t] * nb_k + b;
+                    int sumi = dp4a_u32_s32(v_lo, xqb->qs[lane4], 0);
+                    sumi = dp4a_u32_s32(v_hi, xqb->qs[lane4 + 4u], sumi);
+                    acc[t] = fmaf(dw, fmaf(xqb->d, (float)sumi, -2.0f * xqb->s), acc[t]);
+                }
+            }
+        }
+    } else if (qtype == 8u) {
+        unsigned int nb = K >> 5;
+        unsigned int grp = tid >> 3;
+        unsigned int lane8 = tid & 7u;
+        for (unsigned int b = grp; b < nb; b += 4u) {
+            const unsigned char* blk = wrow + (size_t)b * 34u;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            int vw = (int)read_u32_2b(blk + 2u + lane8 * 4u);
+            #pragma unroll
+            for (unsigned int t = 0u; t < 8u; ++t) {
+                if (t < mt) {
+                    const BlockQ8_1* xqb = Xq_base + (size_t)row_idx[t] * nb_k + b;
+                    int sumi = dp4a_s32(vw, xqb->qs[lane8], 0);
+                    acc[t] = fmaf(dw * xqb->d, (float)sumi, acc[t]);
+                }
+            }
+        }
+    } else if (qtype == 12u) {
+        unsigned int nb = K >> 8;
+        unsigned int g = tid >> 3;
+        unsigned int l8 = tid & 7u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 144u;
+            float d = f16_to_f32(read_u16(blk));
+            float dmin = f16_to_f32(read_u16(blk + 2u));
+            unsigned char sc1, m1, sc2, m2;
+            get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
+            get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
+            unsigned int v = read_u32_2b(blk + 16u + g * 32u + l8 * 4u);
+            unsigned int v_lo = v & 0x0F0F0F0Fu;
+            unsigned int v_hi = (v >> 4) & 0x0F0F0F0Fu;
+            float d_sc1 = d * (float)sc1;
+            float d_sc2 = d * (float)sc2;
+            float dm1 = dmin * (float)m1 * 0.125f;
+            float dm2 = dmin * (float)m2 * 0.125f;
+            unsigned int xb1 = b * 8u + g * 2u;
+            #pragma unroll
+            for (unsigned int t = 0u; t < 8u; ++t) {
+                if (t < mt) {
+                    const BlockQ8_1* xqt = Xq_base + (size_t)row_idx[t] * nb_k;
+                    int s1 = dp4a_u32_s32(v_lo, xqt[xb1].qs[l8], 0);
+                    int s2 = dp4a_u32_s32(v_hi, xqt[xb1 + 1u].qs[l8], 0);
+                    acc[t] += d_sc1 * xqt[xb1].d * (float)s1
+                            + d_sc2 * xqt[xb1 + 1u].d * (float)s2
+                            - dm1 * xqt[xb1].s
+                            - dm2 * xqt[xb1 + 1u].s;
+                }
+            }
+        }
+    } else if (qtype == 13u) {
+        unsigned int nb = K >> 8;
+        unsigned int g = tid >> 3;
+        unsigned int l8 = tid & 7u;
+        unsigned int sh1 = g * 2u;
+        unsigned int sh2 = g * 2u + 1u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 176u;
+            float d = f16_to_f32(read_u16(blk));
+            float dmin = f16_to_f32(read_u16(blk + 2u));
+            unsigned char sc1, m1, sc2, m2;
+            get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
+            get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
+            unsigned int qh4 = read_u32_2b(blk + 16u + l8 * 4u);
+            unsigned int v = read_u32_2b(blk + 48u + g * 32u + l8 * 4u);
+            unsigned int v1 = (v & 0x0F0F0F0Fu) | (((qh4 >> sh1) & 0x01010101u) << 4);
+            unsigned int v2 = ((v >> 4) & 0x0F0F0F0Fu) | (((qh4 >> sh2) & 0x01010101u) << 4);
+            float d_sc1 = d * (float)sc1;
+            float d_sc2 = d * (float)sc2;
+            float dm1 = dmin * (float)m1 * 0.125f;
+            float dm2 = dmin * (float)m2 * 0.125f;
+            unsigned int xb1 = b * 8u + g * 2u;
+            #pragma unroll
+            for (unsigned int t = 0u; t < 8u; ++t) {
+                if (t < mt) {
+                    const BlockQ8_1* xqt = Xq_base + (size_t)row_idx[t] * nb_k;
+                    int s1 = dp4a_u32_s32(v1, xqt[xb1].qs[l8], 0);
+                    int s2 = dp4a_u32_s32(v2, xqt[xb1 + 1u].qs[l8], 0);
+                    acc[t] += d_sc1 * xqt[xb1].d * (float)s1
+                            + d_sc2 * xqt[xb1 + 1u].d * (float)s2
+                            - dm1 * xqt[xb1].s
+                            - dm2 * xqt[xb1 + 1u].s;
+                }
+            }
+        }
+    } else if (qtype == 14u) {
+        unsigned int nb = K >> 8;
+        unsigned int h = tid >> 4;
+        unsigned int q_pair = (tid >> 3) & 1u;
+        unsigned int l8 = tid & 7u;
+        unsigned int is = l8 >> 2;
+        unsigned int qh_sh_a = q_pair * 2u;
+        unsigned int qh_sh_b = 4u + q_pair * 2u;
+        unsigned int sc_off_a = h * 8u + q_pair * 2u + is;
+        unsigned int sc_off_b = sc_off_a + 4u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 210u;
+            unsigned int ql4 = read_u32_2b(blk + h * 64u + q_pair * 32u + l8 * 4u);
+            unsigned int qh4 = read_u32_2b(blk + 128u + h * 32u + l8 * 4u);
+            const signed char* sc = (const signed char*)(blk + 192u);
+            float d = f16_to_f32(read_u16(blk + 208u));
+            unsigned int va = (ql4 & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_a) & 0x03030303u) << 4);
+            unsigned int vb = ((ql4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_b) & 0x03030303u) << 4);
+            float d_sca = d * (float)sc[sc_off_a];
+            float d_scb = d * (float)sc[sc_off_b];
+            unsigned int blk_a = b * 8u + h * 4u + q_pair;
+            unsigned int blk_b = blk_a + 2u;
+            #pragma unroll
+            for (unsigned int t = 0u; t < 8u; ++t) {
+                if (t < mt) {
+                    const BlockQ8_1* xqt = Xq_base + (size_t)row_idx[t] * nb_k;
+                    int qxa = xqt[blk_a].qs[l8];
+                    int qxb = xqt[blk_b].qs[l8];
+                    int sa = dp4a_u32_s32(va, qxa, 0) - 32 * dp4a_s32(0x01010101, qxa, 0);
+                    int sb = dp4a_u32_s32(vb, qxb, 0) - 32 * dp4a_s32(0x01010101, qxb, 0);
+                    acc[t] += d_sca * xqt[blk_a].d * (float)sa
+                            + d_scb * xqt[blk_b].d * (float)sb;
+                }
+            }
+        }
+    }
+}
+
+__global__ void moe_gate_up_geglu_dp4a_grouped(
+    const BlockQ8_1* __restrict__ Xq,
+    const unsigned char* __restrict__ W_gu,
+    const unsigned int* __restrict__ tile_expert,
+    const unsigned int* __restrict__ tile_start,
+    const unsigned int* __restrict__ tile_len,
+    const unsigned int* __restrict__ sorted_tok,
+    const unsigned int* __restrict__ sorted_slot,
+    const unsigned int* __restrict__ d_num_tiles,
+    float* __restrict__ Act,
+    unsigned int top_k,
+    unsigned int moe_inter,
+    unsigned int hidden,
+    unsigned int qtype,
+    unsigned int row_bytes,
+    unsigned long long expert_stride,
+    unsigned int act_mode
+) {
+    unsigned int tile = blockIdx.y;
+    if (tile >= *d_num_tiles) return;
+    unsigned int r = blockIdx.x * 4u + threadIdx.y;
+    if (r >= moe_inter) return;
+    unsigned int tid = threadIdx.x;
+
+    unsigned int exp_id = tile_expert[tile];
+    unsigned int start = tile_start[tile];
+    unsigned int mt = tile_len[tile];
+
+    unsigned int tok_idx[8];
+    unsigned int slot_idx[8];
+    #pragma unroll
+    for (unsigned int t = 0u; t < 8u; ++t) {
+        if (t < mt) {
+            tok_idx[t] = sorted_tok[start + t];
+            slot_idx[t] = sorted_slot[start + t];
+        } else {
+            tok_idx[t] = 0u;
+            slot_idx[t] = 0u;
+        }
+    }
+
+    const unsigned char* exp_base = W_gu + (size_t)exp_id * (size_t)expert_stride;
+    const unsigned char* w_gate = exp_base + (size_t)r * row_bytes;
+    const unsigned char* w_up = exp_base + (size_t)(moe_inter + r) * row_bytes;
+    unsigned int nb_k = hidden >> 5;
+
+    float g_acc[8], u_acc[8];
+    dot_q8_1_dp4a_grouped_8(Xq, nb_k, tok_idx, mt, w_gate, hidden, qtype, tid, g_acc);
+    dot_q8_1_dp4a_grouped_8(Xq, nb_k, tok_idx, mt, w_up, hidden, qtype, tid, u_acc);
+
+    #pragma unroll
+    for (unsigned int t = 0u; t < 8u; ++t) {
+        if (t < mt) {
+            float gv = warp_sum(g_acc[t]);
+            float uv = warp_sum(u_acc[t]);
+            if (tid == 0u) {
+                size_t out_off = ((size_t)tok_idx[t] * top_k + slot_idx[t]) * moe_inter + r;
+                Act[out_off] = apply_act(gv, act_mode) * uv;
+            }
+        }
+    }
+}
+
+__global__ void moe_down_reduce_dp4a_grouped(
+    const BlockQ8_1* __restrict__ Act_q,
+    const unsigned char* __restrict__ W_down,
+    const unsigned int* __restrict__ tile_expert,
+    const unsigned int* __restrict__ tile_start,
+    const unsigned int* __restrict__ tile_len,
+    const unsigned int* __restrict__ sorted_tok,
+    const unsigned int* __restrict__ sorted_slot,
+    const float* __restrict__ sorted_wt,
+    const unsigned int* __restrict__ d_num_tiles,
+    float* __restrict__ Out,
+    unsigned int top_k,
+    unsigned int moe_inter,
+    unsigned int hidden,
+    unsigned int qtype,
+    unsigned int row_bytes,
+    unsigned long long expert_stride
+) {
+    unsigned int tile = blockIdx.y;
+    if (tile >= *d_num_tiles) return;
+    unsigned int r = blockIdx.x * 4u + threadIdx.y;
+    if (r >= hidden) return;
+    unsigned int tid = threadIdx.x;
+
+    unsigned int exp_id = tile_expert[tile];
+    unsigned int start = tile_start[tile];
+    unsigned int mt = tile_len[tile];
+
+    unsigned int tok_idx[8];
+    unsigned int act_row[8];
+    float wt[8];
+    #pragma unroll
+    for (unsigned int t = 0u; t < 8u; ++t) {
+        if (t < mt) {
+            unsigned int tk = sorted_tok[start + t];
+            unsigned int sl = sorted_slot[start + t];
+            tok_idx[t] = tk;
+            act_row[t] = tk * top_k + sl;
+            wt[t] = sorted_wt[start + t];
+        } else {
+            tok_idx[t] = 0u;
+            act_row[t] = 0u;
+            wt[t] = 0.0f;
+        }
+    }
+
+    const unsigned char* w_down = W_down + (size_t)exp_id * (size_t)expert_stride + (size_t)r * row_bytes;
+    unsigned int nb_k = moe_inter >> 5;
+
+    float d_acc[8];
+    dot_q8_1_dp4a_grouped_8(Act_q, nb_k, act_row, mt, w_down, moe_inter, qtype, tid, d_acc);
+
+    #pragma unroll
+    for (unsigned int t = 0u; t < 8u; ++t) {
+        if (t < mt) {
+            float dv = warp_sum(d_acc[t]);
+            if (tid == 0u) {
+                atomicAdd(&Out[(size_t)tok_idx[t] * hidden + r], wt[t] * dv);
+            }
+        }
+    }
+}
+
 }

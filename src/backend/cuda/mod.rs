@@ -69,6 +69,7 @@ pub(crate) const SCRATCH_XQ8: usize = 20;
 pub(crate) const SCRATCH_STEP_POS: usize = 21;
 pub(crate) const SCRATCH_ATTN_SPLIT: usize = 22;
 pub(crate) const SCRATCH_DIFF_IO: usize = 23;
+pub(crate) const SCRATCH_MOE_GROUP: usize = 24;
 
 pub struct CudaBackend {
     fns: CudaFns,
@@ -102,9 +103,13 @@ pub struct CudaBackend {
     pub(super) fn_moe_gate_up_geglu: CUfunction,
     pub(super) fn_moe_gate_up_geglu_q4_0_smem: CUfunction,
     pub(super) fn_moe_gate_up_geglu_dp4a: CUfunction,
+    pub(super) fn_moe_gate_up_geglu_dp4a_grouped: CUfunction,
     pub(super) fn_moe_down_reduce: CUfunction,
     pub(super) fn_moe_down_reduce_q4_0_smem: CUfunction,
     pub(super) fn_moe_down_reduce_dp4a: CUfunction,
+    pub(super) fn_moe_down_reduce_dp4a_grouped: CUfunction,
+    pub(super) fn_moe_group_tokens: CUfunction,
+    pub(super) fn_zero_f32: CUfunction,
     pub(super) fn_rope_inplace: CUfunction,
     pub(super) fn_gqa_attn: CUfunction,
     pub(super) fn_gqa_attn_q8_0: CUfunction,
@@ -217,9 +222,13 @@ impl CudaBackend {
             let fn_moe_gate_up_geglu = get_fn("moe_gate_up_geglu_quant")?;
             let fn_moe_gate_up_geglu_q4_0_smem = get_fn("moe_gate_up_geglu_q4_0_smem")?;
             let fn_moe_gate_up_geglu_dp4a = get_fn("moe_gate_up_geglu_dp4a")?;
+            let fn_moe_gate_up_geglu_dp4a_grouped = get_fn("moe_gate_up_geglu_dp4a_grouped")?;
             let fn_moe_down_reduce = get_fn("moe_down_reduce_quant")?;
             let fn_moe_down_reduce_q4_0_smem = get_fn("moe_down_reduce_q4_0_smem")?;
             let fn_moe_down_reduce_dp4a = get_fn("moe_down_reduce_dp4a")?;
+            let fn_moe_down_reduce_dp4a_grouped = get_fn("moe_down_reduce_dp4a_grouped")?;
+            let fn_moe_group_tokens = get_fn("moe_group_tokens_by_expert")?;
+            let fn_zero_f32 = get_fn("zero_f32")?;
             let fn_rope_inplace = get_fn("rope_inplace_f32")?;
             let fn_gqa_attn = get_fn("gqa_attn_f32")?;
             let fn_gqa_attn_q8_0 = get_fn("gqa_attn_q8_0")?;
@@ -299,9 +308,13 @@ impl CudaBackend {
                 fn_moe_gate_up_geglu,
                 fn_moe_gate_up_geglu_q4_0_smem,
                 fn_moe_gate_up_geglu_dp4a,
+                fn_moe_gate_up_geglu_dp4a_grouped,
                 fn_moe_down_reduce,
                 fn_moe_down_reduce_q4_0_smem,
                 fn_moe_down_reduce_dp4a,
+                fn_moe_down_reduce_dp4a_grouped,
+                fn_moe_group_tokens,
+                fn_zero_f32,
                 fn_rope_inplace,
                 fn_gqa_attn,
                 fn_gqa_attn_q8_0,
@@ -836,6 +849,7 @@ impl CudaBackend {
             act_ptr,
             out_ptr,
             1,
+            0,
             top_k,
             hidden,
             moe_inter,

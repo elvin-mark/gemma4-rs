@@ -7,7 +7,7 @@ use std::sync::{Arc, MutexGuard};
 use crate::backend::cuda::ffi::*;
 use crate::backend::cuda::{
     CudaBackend, CudaScratch, SCRATCH_ARGMAX_OUT, SCRATCH_ARGMAX_TMP, SCRATCH_ATTN_SPLIT,
-    SCRATCH_DIFF_IO, SCRATCH_XQ8,
+    SCRATCH_DIFF_IO, SCRATCH_MOE_GROUP, SCRATCH_XQ8,
 };
 use crate::error::{Error, Result};
 
@@ -1554,6 +1554,7 @@ impl<'a> CudaSession<'a> {
         act_ptr: CUdeviceptr,
         out_ptr: CUdeviceptr,
         seq_len: usize,
+        num_experts: usize,
         top_k: usize,
         hidden: usize,
         moe_inter: usize,
@@ -1574,7 +1575,112 @@ impl<'a> CudaSession<'a> {
         self.invalidate_xq8_if(act_ptr);
         self.invalidate_xq8_if(out_ptr);
 
-        if seq_len == 1 && self.supports_dp4a_qtype(gu_qtype, hidden) {
+        // Grouped 8-token-per-tile dp4a fast path for `seq_len >= 2` (DiffusionGemma & long prefills):
+        // groups `(token, slot)` pairs by expert ID on GPU so each expert's weights are loaded once
+        // per 8 tokens instead of once per token (~8x less MoE VRAM bandwidth).
+        let use_grouped_gu =
+            seq_len >= 2 && num_experts <= 256 && self.supports_dp4a_qtype(gu_qtype, hidden);
+        let use_grouped_dn =
+            seq_len >= 2 && num_experts <= 256 && self.supports_dp4a_qtype(dn_qtype, moe_inter);
+        let grouped_ptrs = if use_grouped_gu || use_grouped_dn {
+            let total_pairs = seq_len * top_k;
+            let max_tiles = num_experts + total_pairs / 8;
+            let te_off = 0usize;
+            let ts_off = te_off + max_tiles * 4;
+            let tl_off = ts_off + max_tiles * 4;
+            let st_off = tl_off + max_tiles * 4;
+            let ss_off = st_off + total_pairs * 4;
+            let sw_off = ss_off + total_pairs * 4;
+            let nt_off = sw_off + total_pairs * 4;
+            let total_bytes = nt_off + 16;
+            let base = self.ensure_slot(SCRATCH_MOE_GROUP, total_bytes)?;
+            let mut te_a = base + te_off as u64;
+            let mut ts_a = base + ts_off as u64;
+            let mut tl_a = base + tl_off as u64;
+            let mut st_a = base + st_off as u64;
+            let mut ss_a = base + ss_off as u64;
+            let mut sw_a = base + sw_off as u64;
+            let mut nt_a = base + nt_off as u64;
+            let mut wts_g = wts_ptr;
+            let mut ne_u = num_experts as u32;
+            let mut pg: [*mut c_void; 12] = [
+                &mut ids_arg as *mut _ as *mut c_void,
+                &mut wts_g as *mut _ as *mut c_void,
+                &mut te_a as *mut _ as *mut c_void,
+                &mut ts_a as *mut _ as *mut c_void,
+                &mut tl_a as *mut _ as *mut c_void,
+                &mut st_a as *mut _ as *mut c_void,
+                &mut ss_a as *mut _ as *mut c_void,
+                &mut sw_a as *mut _ as *mut c_void,
+                &mut nt_a as *mut _ as *mut c_void,
+                &mut sl_u as *mut _ as *mut c_void,
+                &mut tk_u as *mut _ as *mut c_void,
+                &mut ne_u as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (self.cu.fns.cuLaunchKernel)(
+                        self.cu.fn_moe_group_tokens,
+                        1,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        self.stream(),
+                        pg.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(moe_group_tokens_by_expert)",
+                )?;
+            }
+            Some((te_a, ts_a, tl_a, st_a, ss_a, sw_a, nt_a, max_tiles as u32))
+        } else {
+            None
+        };
+
+        if use_grouped_gu {
+            let (mut te_a, mut ts_a, mut tl_a, mut st_a, mut ss_a, _, mut nt_a, max_tiles_u) =
+                grouped_ptrs.unwrap();
+            let mut xq_arg = self.ensure_xq8(x_ptr, seq_len * hidden)?;
+            let mut p1: [*mut c_void; 16] = [
+                &mut xq_arg as *mut _ as *mut c_void,
+                &mut wgu_arg as *mut _ as *mut c_void,
+                &mut te_a as *mut _ as *mut c_void,
+                &mut ts_a as *mut _ as *mut c_void,
+                &mut tl_a as *mut _ as *mut c_void,
+                &mut st_a as *mut _ as *mut c_void,
+                &mut ss_a as *mut _ as *mut c_void,
+                &mut nt_a as *mut _ as *mut c_void,
+                &mut act_arg as *mut _ as *mut c_void,
+                &mut tk_u as *mut _ as *mut c_void,
+                &mut mi_u as *mut _ as *mut c_void,
+                &mut hid_u as *mut _ as *mut c_void,
+                &mut gqt_u as *mut _ as *mut c_void,
+                &mut grb_u as *mut _ as *mut c_void,
+                &mut gstride_u as *mut _ as *mut c_void,
+                &mut mode_u as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (self.cu.fns.cuLaunchKernel)(
+                        self.cu.fn_moe_gate_up_geglu_dp4a_grouped,
+                        mi_u.div_ceil(4),
+                        max_tiles_u,
+                        1,
+                        32,
+                        4,
+                        1,
+                        0,
+                        self.stream(),
+                        p1.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(moe_gate_up_geglu_dp4a_grouped)",
+                )?;
+            }
+        } else if seq_len == 1 && self.supports_dp4a_qtype(gu_qtype, hidden) {
             let mut xq_arg = self.ensure_xq8(x_ptr, hidden)?;
             let mut p1: [*mut c_void; 11] = [
                 &mut xq_arg as *mut _ as *mut c_void,
@@ -1654,6 +1760,71 @@ impl<'a> CudaSession<'a> {
         let mut dqt_u = dn_qtype;
         let mut drb_u = dn_row_bytes as u32;
         let mut dstride_u = dn_expert_stride as u64;
+
+        if use_grouped_dn {
+            let (mut te_a, mut ts_a, mut tl_a, mut st_a, mut ss_a, mut sw_a, mut nt_a, max_tiles_u) =
+                grouped_ptrs.unwrap();
+            let mut n_out_u = (seq_len * hidden) as u32;
+            let mut pz: [*mut c_void; 2] = [
+                &mut out_arg as *mut _ as *mut c_void,
+                &mut n_out_u as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (self.cu.fns.cuLaunchKernel)(
+                        self.cu.fn_zero_f32,
+                        n_out_u.div_ceil(256),
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        self.stream(),
+                        pz.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(zero_f32)",
+                )?;
+            }
+            let mut act_q_arg = self.ensure_xq8(act_ptr, seq_len * top_k * moe_inter)?;
+            let mut p2: [*mut c_void; 16] = [
+                &mut act_q_arg as *mut _ as *mut c_void,
+                &mut wdn_arg as *mut _ as *mut c_void,
+                &mut te_a as *mut _ as *mut c_void,
+                &mut ts_a as *mut _ as *mut c_void,
+                &mut tl_a as *mut _ as *mut c_void,
+                &mut st_a as *mut _ as *mut c_void,
+                &mut ss_a as *mut _ as *mut c_void,
+                &mut sw_a as *mut _ as *mut c_void,
+                &mut nt_a as *mut _ as *mut c_void,
+                &mut out_arg as *mut _ as *mut c_void,
+                &mut tk_u as *mut _ as *mut c_void,
+                &mut mi_u as *mut _ as *mut c_void,
+                &mut hid_u as *mut _ as *mut c_void,
+                &mut dqt_u as *mut _ as *mut c_void,
+                &mut drb_u as *mut _ as *mut c_void,
+                &mut dstride_u as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                return check_cu(
+                    (self.cu.fns.cuLaunchKernel)(
+                        self.cu.fn_moe_down_reduce_dp4a_grouped,
+                        hid_u.div_ceil(4),
+                        max_tiles_u,
+                        1,
+                        32,
+                        4,
+                        1,
+                        0,
+                        self.stream(),
+                        p2.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(moe_down_reduce_dp4a_grouped)",
+                );
+            }
+        }
 
         if seq_len == 1 && self.supports_dp4a_qtype(dn_qtype, moe_inter) {
             let mut act_q_arg = self.ensure_xq8(act_ptr, top_k * moe_inter)?;
