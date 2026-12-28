@@ -13,6 +13,31 @@ pub struct RopeParams {
 }
 
 #[derive(Debug, Clone)]
+pub struct DiffusionConfig {
+    pub canvas_length: usize,
+    pub max_denoising_steps: usize,
+    pub t_min: f32,
+    pub t_max: f32,
+    pub entropy_bound: f32,
+    pub stability_threshold: usize,
+    pub confidence_threshold: f32,
+}
+
+impl Default for DiffusionConfig {
+    fn default() -> Self {
+        Self {
+            canvas_length: 256,
+            max_denoising_steps: 48,
+            t_min: 0.4,
+            t_max: 0.8,
+            entropy_bound: 0.1,
+            stability_threshold: 1,
+            confidence_threshold: 0.005,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Gemma4TextConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -49,6 +74,8 @@ pub struct Gemma4TextConfig {
     pub is_bidirectional_encoder: bool,
     /// Output embedding dimension for embedding models (`None` for causal LMs).
     pub embedding_dim: Option<usize>,
+    /// Block-diffusion configuration for DiffusionGemma models (`None` for autoregressive LMs).
+    pub diffusion: Option<DiffusionConfig>,
 }
 
 impl Gemma4TextConfig {
@@ -78,6 +105,10 @@ impl Gemma4TextConfig {
 
     pub fn is_kv_shared_layer(&self, layer_idx: usize) -> bool {
         self.num_kv_shared_layers > 0 && layer_idx >= self.first_kv_shared_layer_idx()
+    }
+
+    pub fn is_diffusion(&self) -> bool {
+        self.diffusion.is_some()
     }
 }
 
@@ -140,7 +171,62 @@ impl Gemma4Config {
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)?;
-        Self::from_json_str(&text)
+        let mut cfg = Self::from_json_str(&text)?;
+        let gen_path = dir.join("generation_config.json");
+        if gen_path.is_file() {
+            if let Ok(gen_text) = std::fs::read_to_string(&gen_path) {
+                if let Ok(gen_root) = JsonValue::parse(&gen_text) {
+                    cfg.apply_generation_config(&gen_root);
+                }
+            }
+        }
+        Ok(cfg)
+    }
+
+    fn apply_generation_config(&mut self, gen_root: &JsonValue) {
+        let gen_eos = parse_eos_ids(gen_root.get("eos_token_id"));
+        for id in gen_eos {
+            if !self.eos_token_ids.contains(&id) {
+                self.eos_token_ids.push(id);
+            }
+            if !self.text_config.eos_token_ids.contains(&id) {
+                self.text_config.eos_token_ids.push(id);
+            }
+        }
+        if let Some(diff) = &mut self.text_config.diffusion {
+            if let Some(steps) = gen_root
+                .get("max_denoising_steps")
+                .and_then(|v| v.as_usize())
+                .filter(|&s| s > 0)
+            {
+                diff.max_denoising_steps = steps;
+            }
+            if let Some(v) = gen_root.get("t_min").and_then(|v| v.as_f64()) {
+                diff.t_min = v as f32;
+            }
+            if let Some(v) = gen_root.get("t_max").and_then(|v| v.as_f64()) {
+                diff.t_max = v as f32;
+            }
+            if let Some(v) = gen_root
+                .get("sampler_config")
+                .and_then(|s| s.get("entropy_bound"))
+                .and_then(|v| v.as_f64())
+            {
+                diff.entropy_bound = v as f32;
+            }
+            if let Some(v) = gen_root
+                .get("stability_threshold")
+                .and_then(|v| v.as_usize())
+            {
+                diff.stability_threshold = v;
+            }
+            if let Some(v) = gen_root
+                .get("confidence_threshold")
+                .and_then(|v| v.as_f64())
+            {
+                diff.confidence_threshold = v as f32;
+            }
+        }
     }
 
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
@@ -148,12 +234,13 @@ impl Gemma4Config {
             .get_meta("general.architecture")
             .and_then(|v| v.as_str())
             .unwrap_or("gemma4");
-        if arch != "gemma4" && arch != "gemma-embedding2" {
+        if arch != "gemma4" && arch != "gemma-embedding2" && arch != "diffusion-gemma" {
             return Err(Error::Config(format!(
-                "GGUF architecture '{arch}' is not 'gemma4' or 'gemma-embedding2'"
+                "GGUF architecture '{arch}' is not 'gemma4', 'gemma-embedding2', or 'diffusion-gemma'"
             )));
         }
         let is_embedding2 = arch == "gemma-embedding2";
+        let is_diffusion = arch == "diffusion-gemma";
 
         let k = |suffix: &str| format!("{arch}.{suffix}");
         let meta_usize = |suffix: &str, default: usize| -> usize {
@@ -318,6 +405,40 @@ impl Gemma4Config {
 
         let tie_word_embeddings = !is_embedding2 && !gguf.contains("output.weight");
 
+        let diffusion = if is_diffusion {
+            let meta_diff_usize = |suffix: &str, default: usize| -> usize {
+                gguf.get_meta(&k(&format!("diffusion.{suffix}")))
+                    .or_else(|| gguf.get_meta(&format!("diffusion.{suffix}")))
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(default)
+            };
+            let meta_diff_f32 = |suffix: &str, default: f32| -> f32 {
+                gguf.get_meta(&k(&format!("diffusion.{suffix}")))
+                    .or_else(|| gguf.get_meta(&format!("diffusion.{suffix}")))
+                    .and_then(|v| v.as_f32())
+                    .unwrap_or(default)
+            };
+            let def = DiffusionConfig::default();
+            Some(DiffusionConfig {
+                canvas_length: meta_diff_usize("canvas_length", def.canvas_length).max(1),
+                max_denoising_steps: meta_diff_usize("eb_max_steps", def.max_denoising_steps)
+                    .max(1),
+                t_min: meta_diff_f32("eb_t_min", def.t_min),
+                t_max: meta_diff_f32("eb_t_max", def.t_max),
+                entropy_bound: meta_diff_f32("eb_entropy_bound", def.entropy_bound),
+                stability_threshold: meta_diff_usize(
+                    "eb_stability_threshold",
+                    def.stability_threshold,
+                ),
+                confidence_threshold: meta_diff_f32(
+                    "eb_confidence_threshold",
+                    def.confidence_threshold,
+                ),
+            })
+        } else {
+            None
+        };
+
         let text_config = Gemma4TextConfig {
             vocab_size,
             hidden_size,
@@ -372,6 +493,7 @@ impl Gemma4Config {
             },
             is_bidirectional_encoder: is_embedding2,
             embedding_dim,
+            diffusion,
         };
 
         Ok(Self {
@@ -396,6 +518,9 @@ impl Gemma4Config {
         let is_embedding2 = root.get("model_type").and_then(|v| v.as_str())
             == Some("embedding_gemma2")
             || tc.get("model_type").and_then(|v| v.as_str()) == Some("embedding_gemma2_text");
+        let is_diffusion = root.get("model_type").and_then(|v| v.as_str())
+            == Some("diffusion_gemma")
+            || tc.get("model_type").and_then(|v| v.as_str()) == Some("diffusion_gemma_text");
 
         let top_eos = parse_eos_ids(root.get("eos_token_id"));
         let text_eos = parse_eos_ids(tc.get("eos_token_id"));
@@ -486,6 +611,15 @@ impl Gemma4Config {
             .and_then(|v| v.as_usize())
             .or(if is_embedding2 { Some(768) } else { None });
 
+        let num_experts = get_usize(tc, "num_experts", 0);
+        let diffusion = if is_diffusion {
+            let mut def = DiffusionConfig::default();
+            def.canvas_length = get_usize(&root, "canvas_length", def.canvas_length).max(1);
+            Some(def)
+        } else {
+            None
+        };
+
         let text_config = Gemma4TextConfig {
             vocab_size: get_usize(tc, "vocab_size", 262_144),
             hidden_size: get_usize(tc, "hidden_size", if is_embedding2 { 512 } else { 2304 }),
@@ -529,17 +663,18 @@ impl Gemma4Config {
             },
             vocab_size_per_layer_input: get_usize(tc, "vocab_size_per_layer_input", 262_144),
             hidden_size_per_layer_input: get_usize(tc, "hidden_size_per_layer_input", 0),
-            attention_k_eq_v: get_bool(tc, "attention_k_eq_v", false),
+            attention_k_eq_v: get_bool(tc, "attention_k_eq_v", is_diffusion),
             num_kv_shared_layers: get_usize(tc, "num_kv_shared_layers", 0),
-            enable_moe_block: get_bool(tc, "enable_moe_block", false),
+            enable_moe_block: get_bool(tc, "enable_moe_block", num_experts > 0),
             use_double_wide_mlp: get_bool(tc, "use_double_wide_mlp", false),
-            num_experts: get_usize(tc, "num_experts", 0),
+            num_experts,
             top_k_experts: get_usize(tc, "top_k_experts", 0),
             moe_intermediate_size: get_usize(tc, "moe_intermediate_size", 0),
             sliding_rope,
             full_rope,
             is_bidirectional_encoder: is_embedding2,
             embedding_dim,
+            diffusion,
         };
 
         let vision_config = match root.get("vision_config") {

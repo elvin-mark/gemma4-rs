@@ -600,12 +600,79 @@ pub fn causal_gqa_attention_kv(
     kv_ring_cap: usize,
     num_threads: usize,
 ) -> Vec<f32> {
+    gqa_attention_kv_inner(
+        q,
+        kv_cache,
+        seq_len,
+        past_len,
+        total_kv,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        sliding_window,
+        vision_block_ids,
+        false,
+        kv_ring_cap,
+        num_threads,
+    )
+}
+
+/// Multi-threaded DiffusionGemma canvas GQA attention (`scaling = 1.0`):
+/// every canvas query attends bidirectionally to all canvas keys `[past_len..total_kv)`
+/// and to prefix keys `[past_len.saturating_sub(sliding_window - 1)..past_len)` (or all prefix keys when `sliding_window` is `None`).
+#[allow(clippy::too_many_arguments)]
+pub fn diffusion_canvas_gqa_attention_kv(
+    q: &[f32],
+    kv_cache: CpuKvRef<'_>,
+    seq_len: usize,
+    past_len: usize,
+    total_kv: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    sliding_window: Option<usize>,
+    kv_ring_cap: usize,
+    num_threads: usize,
+) -> Vec<f32> {
+    gqa_attention_kv_inner(
+        q,
+        kv_cache,
+        seq_len,
+        past_len,
+        total_kv,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        sliding_window,
+        None,
+        true,
+        kv_ring_cap,
+        num_threads,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gqa_attention_kv_inner(
+    q: &[f32],
+    kv_cache: CpuKvRef<'_>,
+    seq_len: usize,
+    past_len: usize,
+    total_kv: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    sliding_window: Option<usize>,
+    vision_block_ids: Option<&[i32]>,
+    diffusion_canvas: bool,
+    kv_ring_cap: usize,
+    num_threads: usize,
+) -> Vec<f32> {
     let kv_groups = num_heads / num_kv_heads;
     let mut attn_out = vec![0.0f32; seq_len * num_heads * head_dim];
-    let use_vision_bidir = vision_block_ids.is_some();
+    let use_vision_bidir = !diffusion_canvas && vision_block_ids.is_some();
 
     // Fast path: single-token causal/sliding decode with Split-KV + GQA KV-head grouping.
-    if seq_len == 1 && !use_vision_bidir {
+    if seq_len == 1 && !use_vision_bidir && !diffusion_canvas {
         let q_pos = past_len;
         let ki_end = (q_pos + 1).min(total_kv);
         let ki_start = match sliding_window {
@@ -803,6 +870,12 @@ pub fn causal_gqa_attention_kv(
 
             let (ki_start, ki_end) = if use_vision_bidir {
                 (0usize, total_kv)
+            } else if diffusion_canvas {
+                let start = match sliding_window {
+                    Some(w) if w > 0 && past_len >= w => past_len + 1 - w,
+                    _ => 0,
+                };
+                (start, total_kv)
             } else {
                 let end = (q_pos + 1).min(total_kv);
                 let start = match sliding_window {

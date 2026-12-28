@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod config;
 pub mod constrained;
+pub mod diffusion;
 mod generate;
 pub mod mtp;
 mod multimodal;
@@ -68,8 +69,11 @@ impl Gemma4Model {
         let st = SafeTensors::load_dir(model_path)?;
 
         // Support Gemma4ForConditionalGeneration (`model.language_model.*`),
+        // DiffusionGemmaForBlockDiffusion (`model.decoder.*`),
         // EmbeddingGemma2Model (`language_model.*`), and standalone CausalLM (`model.*`).
-        let text_prefix = if st.contains("model.language_model.embed_tokens.weight") {
+        let text_prefix = if st.contains("model.decoder.embed_tokens.weight") {
+            "model.decoder"
+        } else if st.contains("model.language_model.embed_tokens.weight") {
             "model.language_model"
         } else if st.contains("language_model.embed_tokens.weight") {
             "language_model"
@@ -82,7 +86,12 @@ impl Gemma4Model {
 
         let (vision_tower, embed_vision) = if let Some(vc) = &config.vision_config {
             let (vt_prefix, ev_prefix) =
-                if st.contains("model.vision_tower.patch_embedder.input_proj.weight") {
+                if st.contains("model.encoder.vision_tower.patch_embedder.input_proj.weight") {
+                    (
+                        Some("model.encoder.vision_tower"),
+                        Some("model.encoder.embed_vision"),
+                    )
+                } else if st.contains("model.vision_tower.patch_embedder.input_proj.weight") {
                     (Some("model.vision_tower"), Some("model.embed_vision"))
                 } else if st.contains("vision_tower.patch_embedder.input_proj.weight") {
                     (Some("vision_tower"), Some("embed_vision"))

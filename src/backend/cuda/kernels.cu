@@ -1889,7 +1889,7 @@ __global__ void gqa_attn_f32(
     __shared__ float sm_l[4];
     __shared__ float sm_o[4][512];
 
-    if (has_vis_bidir) {
+    if (has_vis_bidir == 1u) {
         int qb = vis_bids[qi];
         for (unsigned int ki = w; ki < total_kv; ki += 4u) {
             bool causal = (ki <= q_pos);
@@ -1938,9 +1938,16 @@ __global__ void gqa_attn_f32(
             }
         }
     } else {
-        unsigned int ki_end = (q_pos + 1u < total_kv) ? (q_pos + 1u) : total_kv;
-        unsigned int ki_start = (sliding_window > 0u && q_pos + 1u > sliding_window)
-                              ? (q_pos + 1u - sliding_window) : 0u;
+        unsigned int ki_end, ki_start;
+        if (has_vis_bidir == 2u) {
+            ki_end = total_kv;
+            ki_start = (sliding_window > 0u && past_len >= sliding_window)
+                     ? (past_len + 1u - sliding_window) : 0u;
+        } else {
+            ki_end = (q_pos + 1u < total_kv) ? (q_pos + 1u) : total_kv;
+            ki_start = (sliding_window > 0u && q_pos + 1u > sliding_window)
+                     ? (q_pos + 1u - sliding_window) : 0u;
+        }
         if (kv_is_f16 && ((head_dim & 7u) == 0u)) {
             unsigned int n_vec = (head_dim / 8u + 31u) / 32u;
             for (unsigned int v = 0u; v < n_vec; ++v) {
@@ -2868,7 +2875,7 @@ __global__ void gqa_attn_q8_0(
     __shared__ float sm_l[4];
     __shared__ float sm_o[4][512];
 
-    if (has_vis_bidir) {
+    if (has_vis_bidir == 1u) {
         int qb = vis_bids[qi];
         for (unsigned int ki = w; ki < total_kv; ki += 4u) {
             bool causal = (ki <= q_pos);
@@ -2907,9 +2914,16 @@ __global__ void gqa_attn_q8_0(
             }
         }
     } else {
-        unsigned int ki_end = (q_pos + 1u < total_kv) ? (q_pos + 1u) : total_kv;
-        unsigned int ki_start = (sliding_window > 0u && q_pos + 1u > sliding_window)
-                              ? (q_pos + 1u - sliding_window) : 0u;
+        unsigned int ki_end, ki_start;
+        if (has_vis_bidir == 2u) {
+            ki_end = total_kv;
+            ki_start = (sliding_window > 0u && past_len >= sliding_window)
+                     ? (past_len + 1u - sliding_window) : 0u;
+        } else {
+            ki_end = (q_pos + 1u < total_kv) ? (q_pos + 1u) : total_kv;
+            ki_start = (sliding_window > 0u && q_pos + 1u > sliding_window)
+                     ? (q_pos + 1u - sliding_window) : 0u;
+        }
         for (unsigned int ki = ki_start + w; ki < ki_end; ki += 4u) {
             unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
             size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * row_bytes;

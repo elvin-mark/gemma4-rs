@@ -300,6 +300,10 @@ impl LayerKvCache {
         need_oldest + self.ring_cap >= self.seq_len
     }
 
+    pub(crate) fn truncate_to(&mut self, new_seq_len: usize) {
+        self.truncate(new_seq_len);
+    }
+
     fn truncate(&mut self, new_seq_len: usize) {
         if new_seq_len < self.seq_len {
             if self.ring_cap == 0 {
@@ -349,6 +353,8 @@ impl KvCache {
 
     pub fn new_with_type(config: &Gemma4TextConfig, kv_type: KvCacheType) -> Self {
         const RING_PREFILL_MARGIN: usize = 512;
+        let ring_margin =
+            RING_PREFILL_MARGIN.max(config.diffusion.as_ref().map_or(0, |d| d.canvas_length));
         let layers = (0..config.num_hidden_layers)
             .map(|i| {
                 if config.is_kv_shared_layer(i) {
@@ -358,10 +364,7 @@ impl KvCache {
                         && config.layer_types[i] == "sliding_attention"
                         && config.sliding_window > 0;
                     let (sw, ring_cap) = if is_sliding {
-                        (
-                            config.sliding_window,
-                            config.sliding_window + RING_PREFILL_MARGIN,
-                        )
+                        (config.sliding_window, config.sliding_window + ring_margin)
                     } else {
                         (0, 0)
                     };

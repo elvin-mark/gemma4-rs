@@ -621,7 +621,7 @@ kernel void gqa_attn_f16(
     threadgroup float sm_l[4];
     threadgroup float sm_o[4][512];
 
-    if (p.has_vis_bidir == 0u && ((hd & 3u) == 0u)) {
+    if (p.has_vis_bidir != 1u && ((hd & 3u) == 0u)) {
         uint n_vec = (hd / 4u + 31u) / 32u;
         for (uint v = 0u; v < n_vec; ++v) {
             uint d0 = (tid + v * 32u) * 4u;
@@ -631,9 +631,16 @@ kernel void gqa_attn_f16(
                 q_reg[v * 4u + 2u] = qv.z; q_reg[v * 4u + 3u] = qv.w;
             }
         }
-        uint ki_end = min(q_pos + 1u, p.total_kv);
-        uint ki_start = (p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
-                      ? (q_pos + 1u - p.sliding_window) : 0u;
+        uint ki_end, ki_start;
+        if (p.has_vis_bidir == 2u) {
+            ki_end = p.total_kv;
+            ki_start = (p.sliding_window > 0u && p.past_len >= p.sliding_window)
+                     ? (p.past_len + 1u - p.sliding_window) : 0u;
+        } else {
+            ki_end = min(q_pos + 1u, p.total_kv);
+            ki_start = (p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
+                     ? (q_pos + 1u - p.sliding_window) : 0u;
+        }
         for (uint ki = ki_start + w; ki < ki_end; ki += 4u) {
             uint slot = (p.kv_ring_cap > 0u) ? (ki % p.kv_ring_cap) : ki;
             size_t kv_off = (size_t(slot) * p.num_kv_heads + kvh) * hd;
@@ -683,12 +690,18 @@ kernel void gqa_attn_f16(
             uint d = tid + i * 32u;
             q_reg[i] = (d < hd) ? q_vec[d] : 0.0f;
         }
-        int qb = (p.has_vis_bidir != 0u) ? vis_bids[qi] : -1;
+        int qb = (p.has_vis_bidir == 1u) ? vis_bids[qi] : -1;
         uint ki_end = (p.has_vis_bidir != 0u) ? p.total_kv : min(q_pos + 1u, p.total_kv);
-        uint ki_start = (p.has_vis_bidir == 0u && p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
-                      ? (q_pos + 1u - p.sliding_window) : 0u;
+        uint ki_start;
+        if (p.has_vis_bidir == 2u) {
+            ki_start = (p.sliding_window > 0u && p.past_len >= p.sliding_window)
+                     ? (p.past_len + 1u - p.sliding_window) : 0u;
+        } else {
+            ki_start = (p.has_vis_bidir == 0u && p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
+                     ? (q_pos + 1u - p.sliding_window) : 0u;
+        }
         for (uint ki = ki_start + w; ki < ki_end; ki += 4u) {
-            if (p.has_vis_bidir != 0u) {
+            if (p.has_vis_bidir == 1u) {
                 bool causal = (ki <= q_pos);
                 bool same_block = (qb >= 0 && ki >= p.past_len && qb == vis_bids[ki - p.past_len]);
                 uint dist = (q_pos >= ki) ? (q_pos - ki) : (ki - q_pos);
@@ -997,7 +1010,7 @@ kernel void gqa_attn_q8_0(
     threadgroup float sm_l[4];
     threadgroup float sm_o[4][512];
 
-    if (p.has_vis_bidir != 0u) {
+    if (p.has_vis_bidir == 1u) {
         int qb = vis_bids[qi];
         for (uint ki = w; ki < p.total_kv; ki += 4u) {
             bool causal = (ki <= q_pos);
@@ -1030,9 +1043,16 @@ kernel void gqa_attn_q8_0(
             }
         }
     } else {
-        uint ki_end = min(q_pos + 1u, p.total_kv);
-        uint ki_start = (p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
-                      ? (q_pos + 1u - p.sliding_window) : 0u;
+        uint ki_end, ki_start;
+        if (p.has_vis_bidir == 2u) {
+            ki_end = p.total_kv;
+            ki_start = (p.sliding_window > 0u && p.past_len >= p.sliding_window)
+                     ? (p.past_len + 1u - p.sliding_window) : 0u;
+        } else {
+            ki_end = min(q_pos + 1u, p.total_kv);
+            ki_start = (p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
+                     ? (q_pos + 1u - p.sliding_window) : 0u;
+        }
         for (uint ki = ki_start + w; ki < ki_end; ki += 4u) {
             uint slot = (p.kv_ring_cap > 0u) ? (ki % p.kv_ring_cap) : ki;
             size_t kv_off = (size_t(slot) * p.num_kv_heads + kvh) * head_bytes;

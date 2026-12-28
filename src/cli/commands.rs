@@ -113,6 +113,60 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
                     .parse()
                     .map_err(|_| Error::InvalidArg("invalid --seed".into()))?;
             }
+            "--diffusion-steps" => {
+                i += 1;
+                params.diffusion_steps = Some(
+                    req_arg(args, i, "--diffusion-steps")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --diffusion-steps".into()))?,
+                );
+            }
+            "--diffusion-entropy-bound" => {
+                i += 1;
+                params.diffusion_entropy_bound = Some(
+                    req_arg(args, i, "--diffusion-entropy-bound")?
+                        .parse()
+                        .map_err(|_| {
+                            Error::InvalidArg("invalid --diffusion-entropy-bound".into())
+                        })?,
+                );
+            }
+            "--diffusion-t-min" => {
+                i += 1;
+                params.diffusion_t_min = Some(
+                    req_arg(args, i, "--diffusion-t-min")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --diffusion-t-min".into()))?,
+                );
+            }
+            "--diffusion-t-max" => {
+                i += 1;
+                params.diffusion_t_max = Some(
+                    req_arg(args, i, "--diffusion-t-max")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --diffusion-t-max".into()))?,
+                );
+            }
+            "--diffusion-confidence-threshold" => {
+                i += 1;
+                params.diffusion_confidence_threshold = Some(
+                    req_arg(args, i, "--diffusion-confidence-threshold")?
+                        .parse()
+                        .map_err(|_| {
+                            Error::InvalidArg("invalid --diffusion-confidence-threshold".into())
+                        })?,
+                );
+            }
+            "--diffusion-stability-threshold" => {
+                i += 1;
+                params.diffusion_stability_threshold = Some(
+                    req_arg(args, i, "--diffusion-stability-threshold")?
+                        .parse()
+                        .map_err(|_| {
+                            Error::InvalidArg("invalid --diffusion-stability-threshold".into())
+                        })?,
+                );
+            }
             "--image" => {
                 i += 1;
                 image_paths.push(PathBuf::from(req_arg(args, i, "--image")?));
@@ -600,6 +654,8 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<()> {
     let mut out_hnext_path: Option<PathBuf> = None;
     let mut mtp_gen_tokens: usize = 0;
     let mut input_ids_str: Option<String> = None;
+    let mut canvas_ids_str: Option<String> = None;
+    let mut self_cond_logits_bin: Option<PathBuf> = None;
     let mut out_logits_path: Option<PathBuf> = None;
     let mut device = DevicePreference::Cpu;
     let mut image_bin: Option<PathBuf> = None;
@@ -625,6 +681,14 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<()> {
             "--input-ids" => {
                 i += 1;
                 input_ids_str = Some(req_arg(args, i, "--input-ids")?.to_string());
+            }
+            "--canvas-ids" => {
+                i += 1;
+                canvas_ids_str = Some(req_arg(args, i, "--canvas-ids")?.to_string());
+            }
+            "--self-cond-logits" => {
+                i += 1;
+                self_cond_logits_bin = Some(PathBuf::from(req_arg(args, i, "--self-cond-logits")?));
             }
             "--out-logits" => {
                 i += 1;
@@ -793,7 +857,32 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<()> {
     }
 
     let mut cache = model.new_cache();
-    let (mut logits, h_last) = if let Some(drafter) = &model.mtp_drafter {
+    let (mut logits, h_last) = if let Some(cid_str) = canvas_ids_str {
+        let canvas_ids: Vec<u32> = cid_str
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.trim()
+                    .parse::<u32>()
+                    .map_err(|_| Error::InvalidArg(format!("invalid canvas token id '{s}'")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        model.prefill_diffusion_encoder(&input_ids, &images, &audios, &mut cache)?;
+        let soft_embeds = if let Some(sc_path) = self_cond_logits_bin {
+            let sc_bytes = std::fs::read(&sc_path)?;
+            let sc_logits: Vec<f32> = sc_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            Some(model.compute_soft_embeddings_from_logits(&sc_logits, canvas_ids.len()))
+        } else {
+            None
+        };
+        let l = model.forward_diffusion_decoder(&canvas_ids, soft_embeds.as_deref(), &mut cache)?;
+        (l, None)
+    } else if let Some(drafter) = &model.mtp_drafter {
         // Prefill target model, take greedy next token + post-norm hidden state, then run 1 MTP step
         let (t_logits, h_target) =
             model.forward_with_hidden(&input_ids, &images, &audios, &mut cache, false)?;

@@ -11,9 +11,10 @@ mod pool;
 mod quant;
 
 pub use ops::{
-    axpy_f32, axpy_f32_f16, axpy_f32_q8_0, causal_gqa_attention, causal_gqa_attention_kv, dot_f32,
-    dot_f32_f16, dot_f32_q8_0, geglu, gelu_pytorch_tanh, layernorm_no_bias, matmul_nt,
-    quantize_row_q8_0_bytes, rmsnorm, silu, softmax_inplace, vision_attention, CpuKvRef,
+    axpy_f32, axpy_f32_f16, axpy_f32_q8_0, causal_gqa_attention, causal_gqa_attention_kv,
+    diffusion_canvas_gqa_attention_kv, dot_f32, dot_f32_f16, dot_f32_q8_0, geglu,
+    gelu_pytorch_tanh, layernorm_no_bias, matmul_nt, quantize_row_q8_0_bytes, rmsnorm, silu,
+    softmax_inplace, vision_attention, CpuKvRef,
 };
 pub use pool::{default_cpu_threads, parallel_for};
 pub use quant::{argmax_matvec_quantized, matmul_nt_quantized, mlp_gate_up_geglu_quantized};

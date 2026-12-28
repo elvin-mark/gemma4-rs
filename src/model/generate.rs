@@ -18,6 +18,13 @@ pub struct SamplingParams {
     pub top_k: usize,
     pub seed: u64,
     pub mtp_steps: usize,
+    /// Optional DiffusionGemma overrides (`None` uses model/generation_config defaults).
+    pub diffusion_steps: Option<usize>,
+    pub diffusion_entropy_bound: Option<f32>,
+    pub diffusion_t_min: Option<f32>,
+    pub diffusion_t_max: Option<f32>,
+    pub diffusion_confidence_threshold: Option<f32>,
+    pub diffusion_stability_threshold: Option<usize>,
 }
 
 impl Default for SamplingParams {
@@ -29,6 +36,12 @@ impl Default for SamplingParams {
             top_k: 40,
             seed: 42,
             mtp_steps: 4,
+            diffusion_steps: None,
+            diffusion_entropy_bound: None,
+            diffusion_t_min: None,
+            diffusion_t_max: None,
+            diffusion_confidence_threshold: None,
+            diffusion_stability_threshold: None,
         }
     }
 }
@@ -69,7 +82,7 @@ impl Gemma4Model {
 
     /// Compute the end index of the next prefill chunk (`<= PREFILL_CHUNK` unless a single
     /// contiguous media block is larger) without splitting any image/video/audio block.
-    fn next_prefill_chunk_end(&self, ids: &[u32], offset: usize, max_chunk: usize) -> usize {
+    pub fn next_prefill_chunk_end(&self, ids: &[u32], offset: usize, max_chunk: usize) -> usize {
         next_prefill_chunk_end_with_ids(
             ids,
             offset,
@@ -80,7 +93,7 @@ impl Gemma4Model {
         )
     }
 
-    fn split_chunk_media<'a>(
+    pub(crate) fn split_chunk_media<'a>(
         &self,
         chunk: &[u32],
         rem_images: &'a [ProcessedImage],
@@ -126,6 +139,23 @@ impl Gemma4Model {
     where
         F: FnMut(u32),
     {
+        if self.config.text_config.is_diffusion() {
+            let mut cache = self.new_cache();
+            let mut cached_tokens = Vec::new();
+            return self.generate_diffusion_with_cache(
+                prompt_ids,
+                images,
+                audios,
+                params,
+                &mut cache,
+                &mut cached_tokens,
+                |tok| {
+                    on_token(tok);
+                    true
+                },
+            );
+        }
+
         if let Some(drafter) = &self.mtp_drafter {
             if params.mtp_steps > 0 {
                 return self
@@ -253,6 +283,17 @@ impl Gemma4Model {
     {
         if prompt_ids.is_empty() || params.max_new_tokens == 0 {
             return Ok(Vec::new());
+        }
+        if self.config.text_config.is_diffusion() {
+            return self.generate_diffusion_with_cache(
+                prompt_ids,
+                images,
+                audios,
+                params,
+                cache,
+                cached_tokens,
+                on_token,
+            );
         }
         self.check_ctx_capacity(0, prompt_ids.len())?;
 

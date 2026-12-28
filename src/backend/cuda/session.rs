@@ -1014,6 +1014,7 @@ impl<'a> CudaSession<'a> {
             k_cache_ptr,
             v_cache_ptr,
             vis_bids_ptr,
+            false,
             o_ptr,
             seq_len,
             past_len,
@@ -1035,6 +1036,7 @@ impl<'a> CudaSession<'a> {
         k_cache_ptr: CUdeviceptr,
         v_cache_ptr: CUdeviceptr,
         vis_bids_ptr: Option<CUdeviceptr>,
+        is_diffusion_canvas: bool,
         o_ptr: CUdeviceptr,
         seq_len: usize,
         past_len: usize,
@@ -1054,7 +1056,7 @@ impl<'a> CudaSession<'a> {
             )));
         }
         // FlashDecoding Split-KV fast path for single-token causal/sliding decode.
-        if seq_len == 1 && vis_bids_ptr.is_none() {
+        if seq_len == 1 && vis_bids_ptr.is_none() && !is_diffusion_canvas {
             let num_splits: usize = if d_pos_ptr.is_some() {
                 // Fixed split count for CUDA Graph capture/replay (dynamic d_pos on GPU).
                 if sliding_window.is_some_and(|w| w <= 512) {
@@ -1177,7 +1179,13 @@ impl<'a> CudaSession<'a> {
         let mut nkvh_u = num_kv_heads as u32;
         let mut hd_u = head_dim as u32;
         let mut sw_u = sliding_window.unwrap_or(0) as u32;
-        let mut hvb_u = if vis_bids_ptr.is_some() { 1u32 } else { 0u32 };
+        let mut hvb_u = if is_diffusion_canvas {
+            2u32
+        } else if vis_bids_ptr.is_some() {
+            1u32
+        } else {
+            0u32
+        };
         let mut f16_u = kv_mode;
         let mut ring_u = kv_ring_cap as u32;
         let mut params: [*mut c_void; 16] = [

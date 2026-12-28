@@ -16,6 +16,18 @@ use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
 use crate::model::config::{Gemma4TextConfig, RopeParams};
 
+/// Execution mode for `Gemma4TextModel` forward passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardMode {
+    /// Standard Gemma 4 causal (or EmbeddingGemma 2 bidirectional) forward pass.
+    Standard,
+    /// DiffusionGemma encoder mode: causal prefill with `encoder_layer_scalar`, commits KV to cache.
+    DiffusionEncoder,
+    /// DiffusionGemma decoder mode: bidirectional canvas over `[prefix_window | canvas]` with
+    /// `layer_scalar`; does not permanently advance `cache.seq_len`.
+    DiffusionDecoder,
+}
+
 /// 1D f32 parameter vector (RMSNorm weights, router scales, RoPE inv_freq) kept on host
 /// and optionally uploaded once to CUDA VRAM for zero-PCIe-bounce GPU-resident decoding.
 pub(crate) struct GpuNorm {
@@ -86,6 +98,14 @@ struct PerLayerInputBlock {
     post_norm: GpuNorm,
 }
 
+/// Self-conditioning gated MLP for DiffusionGemma (`pre_norm -> GeGLU MLP -> residual + post_norm(no_scale)`).
+struct SelfConditioningBlock {
+    pre_norm: GpuNorm,
+    gate_proj: WeightMatrix,
+    up_proj: WeightMatrix,
+    down_proj: WeightMatrix,
+}
+
 struct DecoderLayer {
     input_layernorm: GpuNorm,
     post_attention_layernorm: GpuNorm,
@@ -96,6 +116,9 @@ struct DecoderLayer {
     moe: Option<TextMoE>,
     ple: Option<PerLayerInputBlock>,
     layer_scalar: f32,
+    /// Separate per-layer scalar for DiffusionGemma encoder (causal prefill) mode.
+    /// Equal to `layer_scalar` for standard Gemma 4 models.
+    encoder_layer_scalar: f32,
 }
 
 /// Compact row-addressable embedding table that keeps GGUF embeddings quantized in RAM
@@ -111,6 +134,7 @@ pub struct Gemma4TextModel {
     pub config: Gemma4TextConfig,
     pub embed_tokens: EmbeddingTable, // [vocab_size, hidden_size]
     ple_weights: Option<PleModelWeights>,
+    self_conditioning: Option<SelfConditioningBlock>,
     layers: Vec<DecoderLayer>,
     norm: GpuNorm,
     sliding_inv_freq: GpuNorm,
@@ -149,6 +173,46 @@ impl Gemma4TextModel {
         Some(out)
     }
 
+    /// Apply DiffusionGemma self-conditioning to canvas token embeddings:
+    /// `post_norm_no_scale(inputs_embeds + MLP(pre_norm(soft_embeddings)))`.
+    /// When `soft_embeddings` is `None` (first denoising step, zero signal), the MLP output is zero
+    /// and this simplifies to `post_norm_no_scale(inputs_embeds)`.
+    pub fn apply_self_conditioning(
+        &self,
+        inputs_embeds: &[f32],
+        soft_embeddings: Option<&[f32]>,
+        seq_len: usize,
+        backend: &Backend,
+    ) -> Vec<f32> {
+        let Some(sc) = &self.self_conditioning else {
+            return inputs_embeds.to_vec();
+        };
+        let hidden = self.config.hidden_size;
+        let eps = self.config.rms_norm_eps;
+        let is_silu = self.config.hidden_activation == "silu";
+
+        let combined = if let Some(soft) = soft_embeddings {
+            let normed = backend.rmsnorm(soft, Some(sc.pre_norm.as_slice()), seq_len, hidden, eps);
+            let sc_sig = backend.mlp_geglu(
+                &normed,
+                &sc.gate_proj,
+                &sc.up_proj,
+                &sc.down_proj,
+                seq_len,
+                is_silu,
+            );
+            inputs_embeds
+                .iter()
+                .zip(sc_sig.iter())
+                .map(|(&a, &b)| a + b)
+                .collect::<Vec<f32>>()
+        } else {
+            inputs_embeds.to_vec()
+        };
+
+        backend.rmsnorm(&combined, None, seq_len, hidden, eps)
+    }
+
     /// Forward pass through the text decoder stack.
     ///
     /// - `inputs_embeds`: `[seq_len, hidden_size]`
@@ -163,14 +227,37 @@ impl Gemma4TextModel {
         cache: &mut KvCache,
         backend: &Backend,
     ) -> Result<Vec<f32>> {
+        self.forward_with_mode(
+            inputs_embeds,
+            token_ple,
+            vision_block_ids,
+            seq_len,
+            cache,
+            backend,
+            ForwardMode::Standard,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_mode(
+        &self,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+        backend: &Backend,
+        mode: ForwardMode,
+    ) -> Result<Vec<f32>> {
         if let Backend::Cuda(cu) = backend {
-            match self.forward_cuda_hidden(
+            match self.forward_cuda_hidden_with_mode(
                 inputs_embeds,
                 token_ple,
                 vision_block_ids,
                 seq_len,
                 cache,
                 cu,
+                mode,
             ) {
                 Ok(out) => return Ok(out),
                 Err(e) => {
@@ -266,6 +353,7 @@ impl Gemma4TextModel {
                 seq_len,
                 past_len,
                 vision_block_ids,
+                mode == ForwardMode::DiffusionDecoder,
                 cache,
                 backend,
             )?;
@@ -352,15 +440,27 @@ impl Gemma4TextModel {
                 }
             }
 
-            // Layer scalar
-            if layer.layer_scalar != 1.0 {
+            // Layer scalar (DiffusionGemma encoder uses `encoder_layer_scalar`)
+            let scalar = if mode == ForwardMode::DiffusionEncoder {
+                layer.encoder_layer_scalar
+            } else {
+                layer.layer_scalar
+            };
+            if scalar != 1.0 {
                 for v in &mut hidden_states {
-                    *v *= layer.layer_scalar;
+                    *v *= scalar;
                 }
             }
         }
 
-        cache.seq_len += seq_len;
+        if mode == ForwardMode::DiffusionDecoder {
+            // Canvas KV is ephemeral: restore each layer's seq_len back to `past_len`.
+            for kv in cache.layers.iter_mut().flatten() {
+                kv.truncate_to(past_len);
+            }
+        } else {
+            cache.seq_len += seq_len;
+        }
         Ok(backend.rmsnorm(
             &hidden_states,
             Some(self.norm.as_slice()),
@@ -381,6 +481,7 @@ impl Gemma4TextModel {
         seq_len: usize,
         past_len: usize,
         vision_block_ids: Option<&[i32]>,
+        is_diffusion_canvas: bool,
         cache: &mut KvCache,
         backend: &Backend,
     ) -> Result<Vec<f32>> {
@@ -574,7 +675,9 @@ impl Gemma4TextModel {
                 && self.config.use_bidirectional_attention.as_deref() == Some("vision")
                 && vision_block_ids.is_some()
         };
-        let bidir_ids = if self.config.is_bidirectional_encoder {
+        let bidir_ids = if is_diffusion_canvas {
+            None
+        } else if self.config.is_bidirectional_encoder {
             all_bidir_vec.as_deref()
         } else if use_vision_bidir {
             vision_block_ids
@@ -601,11 +704,15 @@ impl Gemma4TextModel {
                 head_dim,
                 sliding_window,
                 bidir_ids,
+                is_diffusion_canvas,
                 kv.ring_cap,
                 kv_is_q8,
             )?,
             (Backend::Vulkan(vk), _, _, Some(vk_kv))
-                if head_dim <= 512 && head_dim.is_multiple_of(2) && bidir_ids.is_none() =>
+                if head_dim <= 512
+                    && head_dim.is_multiple_of(2)
+                    && bidir_ids.is_none()
+                    && !is_diffusion_canvas =>
             {
                 vk.gqa_attention(
                     &q,
@@ -622,7 +729,7 @@ impl Gemma4TextModel {
                 )?
             }
             (Backend::Vulkan(vk), _, _, Some(vk_kv)) => {
-                // Rare multimodal vision-bidirectional prefill on Vulkan: unpack F16/Q8_0 KV once for CPU bidir mask.
+                // Multimodal vision-bidirectional or diffusion-canvas on Vulkan: unpack F16/Q8_0 KV for CPU mask.
                 let stored_slots = if kv.ring_cap > 0 {
                     total_kv.min(kv.ring_cap)
                 } else {
@@ -634,20 +741,37 @@ impl Gemma4TextModel {
                 if kv_is_q8 {
                     let (kb, vb) =
                         vk.read_kv_q8_0_bytes(vk_kv, stored_slots, num_kv_heads, head_dim);
-                    crate::backend::cpu::causal_gqa_attention_kv(
-                        &q,
-                        crate::backend::cpu::CpuKvRef::Q8_0(&kb, &vb),
-                        seq_len,
-                        past_len,
-                        total_kv,
-                        num_heads,
-                        num_kv_heads,
-                        head_dim,
-                        sliding_window,
-                        bidir_ids,
-                        kv.ring_cap,
-                        num_threads,
-                    )
+                    let kv_ref = crate::backend::cpu::CpuKvRef::Q8_0(&kb, &vb);
+                    if is_diffusion_canvas {
+                        crate::backend::cpu::diffusion_canvas_gqa_attention_kv(
+                            &q,
+                            kv_ref,
+                            seq_len,
+                            past_len,
+                            total_kv,
+                            num_heads,
+                            num_kv_heads,
+                            head_dim,
+                            sliding_window,
+                            kv.ring_cap,
+                            num_threads,
+                        )
+                    } else {
+                        crate::backend::cpu::causal_gqa_attention_kv(
+                            &q,
+                            kv_ref,
+                            seq_len,
+                            past_len,
+                            total_kv,
+                            num_heads,
+                            num_kv_heads,
+                            head_dim,
+                            sliding_window,
+                            bidir_ids,
+                            kv.ring_cap,
+                            num_threads,
+                        )
+                    }
                 } else {
                     let (kb, vb) =
                         vk.read_kv_f16_bytes(vk_kv, stored_slots, num_kv_heads, head_dim);
@@ -663,9 +787,64 @@ impl Gemma4TextModel {
                         .iter()
                         .map(|&b| u16::from_le_bytes(b))
                         .collect();
+                    let kv_ref = crate::backend::cpu::CpuKvRef::F16(&k_u16, &v_u16);
+                    if is_diffusion_canvas {
+                        crate::backend::cpu::diffusion_canvas_gqa_attention_kv(
+                            &q,
+                            kv_ref,
+                            seq_len,
+                            past_len,
+                            total_kv,
+                            num_heads,
+                            num_kv_heads,
+                            head_dim,
+                            sliding_window,
+                            kv.ring_cap,
+                            num_threads,
+                        )
+                    } else {
+                        crate::backend::cpu::causal_gqa_attention_kv(
+                            &q,
+                            kv_ref,
+                            seq_len,
+                            past_len,
+                            total_kv,
+                            num_heads,
+                            num_kv_heads,
+                            head_dim,
+                            sliding_window,
+                            bidir_ids,
+                            kv.ring_cap,
+                            num_threads,
+                        )
+                    }
+                }
+            }
+            _ => {
+                let num_threads = match backend {
+                    Backend::Cpu { num_threads } => *num_threads,
+                    _ => std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4),
+                };
+                if is_diffusion_canvas {
+                    crate::backend::cpu::diffusion_canvas_gqa_attention_kv(
+                        &q,
+                        kv.cpu_kv_ref(),
+                        seq_len,
+                        past_len,
+                        total_kv,
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        sliding_window,
+                        kv.ring_cap,
+                        num_threads,
+                    )
+                } else {
                     crate::backend::cpu::causal_gqa_attention_kv(
                         &q,
-                        crate::backend::cpu::CpuKvRef::F16(&k_u16, &v_u16),
+                        kv.cpu_kv_ref(),
                         seq_len,
                         past_len,
                         total_kv,
@@ -678,28 +857,6 @@ impl Gemma4TextModel {
                         num_threads,
                     )
                 }
-            }
-            _ => {
-                let num_threads = match backend {
-                    Backend::Cpu { num_threads } => *num_threads,
-                    _ => std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4),
-                };
-                crate::backend::cpu::causal_gqa_attention_kv(
-                    &q,
-                    kv.cpu_kv_ref(),
-                    seq_len,
-                    past_len,
-                    total_kv,
-                    num_heads,
-                    num_kv_heads,
-                    head_dim,
-                    sliding_window,
-                    bidir_ids,
-                    kv.ring_cap,
-                    num_threads,
-                )
             }
         };
 

@@ -75,6 +75,14 @@ COMMON OPTIONS:
   --top-k <N>            Top-K sampling cutoff [default: 40]
   --seed <N>             RNG seed [default: 42]
 
+DIFFUSION OPTIONS (DiffusionGemma):
+  --diffusion-steps <N>              Max denoising steps per canvas [default: 48]
+  --diffusion-entropy-bound <F>      Entropy-bound token acceptance budget [default: 0.1]
+  --diffusion-t-min <F>              Final linear schedule temperature [default: 0.4]
+  --diffusion-t-max <F>              Initial linear schedule temperature [default: 0.8]
+  --diffusion-confidence-threshold F Adaptive early-stop mean entropy [default: 0.005]
+  --diffusion-stability-threshold N  Consecutive identical argmax steps to stop [default: 1]
+
 MULTIMODAL OPTIONS (generate / embed / chat):
   --image <PATH>         Attach image (JPEG, PNG, BMP, PPM); repeatable (generate/embed)
   --audio <PATH>         Attach WAV audio; repeatable (generate/embed)
@@ -185,9 +193,23 @@ pub(crate) fn load_model_and_tokenizer(
             .map(|s| s.eq_ignore_ascii_case("gguf"))
             .unwrap_or(false);
     let mut model = Gemma4Model::load_with_mmproj(model_path, effective_mmproj, backend)?;
+    if let Some(diff) = &model.config.text_config.diffusion {
+        eprintln!(
+            "Mode: block-diffusion (canvas={}, steps={}, entropy_bound={}, t={}..{})",
+            diff.canvas_length,
+            diff.max_denoising_steps,
+            diff.entropy_bound,
+            diff.t_max,
+            diff.t_min
+        );
+    }
     if let Some(mp) = mtp_path {
-        model.attach_mtp(mp)?;
-        eprintln!("Attached MTP drafter from {}", mp.display());
+        if model.config.text_config.is_diffusion() {
+            eprintln!("Warning: --mtp is ignored for DiffusionGemma models");
+        } else {
+            model.attach_mtp(mp)?;
+            eprintln!("Attached MTP drafter from {}", mp.display());
+        }
     }
     let tok = if is_gguf {
         let gguf = GgufFile::open(model_path)?;

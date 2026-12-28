@@ -1368,6 +1368,7 @@ impl MetalBackend {
         head_dim: usize,
         sliding_window: Option<usize>,
         vision_block_ids: Option<&[i32]>,
+        is_diffusion_canvas: bool,
         kv_ring_cap: usize,
         kv_is_q8: bool,
     ) -> Result<Vec<f32>> {
@@ -1391,7 +1392,7 @@ impl MetalBackend {
             ptr::copy_nonoverlapping(q.as_ptr() as *const u8, q_buf.contents_mut(), q.len() * 4);
 
             // FlashDecoding Split-KV fast path for single-token decode.
-            if seq_len == 1 && vision_block_ids.is_none() {
+            if seq_len == 1 && vision_block_ids.is_none() && !is_diffusion_canvas {
                 let kv_len = match sliding_window {
                     Some(w) => (past_len + 1).min(total_kv).min(w),
                     None => (past_len + 1).min(total_kv),
@@ -1540,7 +1541,13 @@ impl MetalBackend {
                 num_kv_heads: num_kv_heads as u32,
                 head_dim: head_dim as u32,
                 sliding_window: sw_u,
-                has_vis_bidir: if vision_block_ids.is_some() { 1 } else { 0 },
+                has_vis_bidir: if is_diffusion_canvas {
+                    2
+                } else if vision_block_ids.is_some() {
+                    1
+                } else {
+                    0
+                },
                 kv_ring_cap: ring_u,
                 _pad: 0,
             };

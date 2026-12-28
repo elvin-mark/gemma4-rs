@@ -11,7 +11,7 @@ use crate::backend::WeightMatrix;
 use crate::error::{Error, Result};
 use crate::model::text::kv_cache::{KvCache, KvCacheType};
 
-use super::Gemma4TextModel;
+use super::{ForwardMode, Gemma4TextModel};
 
 struct CudaCorePtrs {
     h_ptr: CUdeviceptr,
@@ -209,6 +209,7 @@ impl Gemma4TextModel {
         past_len: usize,
         d_pos_ptr: Option<CUdeviceptr>,
         cache: &KvCache,
+        mode: ForwardMode,
     ) -> Result<CUdeviceptr> {
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
@@ -410,7 +411,10 @@ impl Gemma4TextModel {
             } else {
                 None
             };
-            let use_vis_bidir = if cfg.is_bidirectional_encoder {
+            let is_diffusion_canvas = mode == ForwardMode::DiffusionDecoder;
+            let use_vis_bidir = if is_diffusion_canvas {
+                false
+            } else if cfg.is_bidirectional_encoder {
                 ptrs.vis_bids_ptr.is_some()
             } else {
                 attn.is_sliding
@@ -431,6 +435,7 @@ impl Gemma4TextModel {
                 } else {
                     None
                 },
+                is_diffusion_canvas,
                 ptrs.attn_out_ptr,
                 seq_len,
                 past_len,
@@ -600,8 +605,13 @@ impl Gemma4TextModel {
             };
 
             // Fused post-FFN RMSNorm + residual add (+ layer_scalar when no PLE block)
-            let ff_scale = if layer.ple.is_none() {
+            let eff_layer_scalar = if mode == ForwardMode::DiffusionEncoder {
+                layer.encoder_layer_scalar
+            } else {
                 layer.layer_scalar
+            };
+            let ff_scale = if layer.ple.is_none() {
+                eff_layer_scalar
             } else {
                 1.0
             };
@@ -644,7 +654,7 @@ impl Gemma4TextModel {
                     seq_len,
                     hidden,
                     eps,
-                    layer.layer_scalar,
+                    eff_layer_scalar,
                 )?;
             }
         }
@@ -672,13 +682,38 @@ impl Gemma4TextModel {
         seq_len: usize,
         cache: &mut KvCache,
     ) -> Result<CUdeviceptr> {
+        self.forward_cuda_core_with_mode(
+            sess,
+            inputs_embeds,
+            token_ple,
+            vision_block_ids,
+            seq_len,
+            cache,
+            ForwardMode::Standard,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_cuda_core_with_mode(
+        &self,
+        sess: &mut CudaSession<'_>,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+        mode: ForwardMode,
+    ) -> Result<CUdeviceptr> {
         let past_len = cache.seq_len;
-        let all_bidir_vec = if self.config.is_bidirectional_encoder {
+        let all_bidir_vec = if self.config.is_bidirectional_encoder && mode == ForwardMode::Standard
+        {
             Some(vec![0i32; seq_len])
         } else {
             None
         };
-        let eff_vis_bids = if self.config.is_bidirectional_encoder {
+        let eff_vis_bids = if mode == ForwardMode::DiffusionDecoder {
+            None
+        } else if self.config.is_bidirectional_encoder {
             all_bidir_vec.as_deref()
         } else {
             vision_block_ids
@@ -704,15 +739,19 @@ impl Gemma4TextModel {
             sess.htod_i32(vp, bids)?;
         }
 
-        let out_ptr = self.forward_cuda_core_launch(sess, &ptrs, seq_len, past_len, None, cache)?;
-        for kv in cache.layers.iter_mut().flatten() {
-            kv.seq_len = past_len + seq_len;
+        let out_ptr =
+            self.forward_cuda_core_launch(sess, &ptrs, seq_len, past_len, None, cache, mode)?;
+        if mode != ForwardMode::DiffusionDecoder {
+            for kv in cache.layers.iter_mut().flatten() {
+                kv.seq_len = past_len + seq_len;
+            }
+            cache.seq_len = past_len + seq_len;
         }
-        cache.seq_len = past_len + seq_len;
         Ok(out_ptr)
     }
 
-    pub(super) fn forward_cuda_hidden(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_cuda_hidden_with_mode(
         &self,
         inputs_embeds: &[f32],
         token_ple: Option<&[f32]>,
@@ -720,15 +759,17 @@ impl Gemma4TextModel {
         seq_len: usize,
         cache: &mut KvCache,
         cu: &CudaBackend,
+        mode: ForwardMode,
     ) -> Result<Vec<f32>> {
         let mut sess = cu.begin_session()?;
-        let h_ptr = self.forward_cuda_core(
+        let h_ptr = self.forward_cuda_core_with_mode(
             &mut sess,
             inputs_embeds,
             token_ple,
             vision_block_ids,
             seq_len,
             cache,
+            mode,
         )?;
         sess.dtoh_f32(h_ptr, seq_len * self.config.hidden_size)
     }
@@ -743,16 +784,72 @@ impl Gemma4TextModel {
         cache: &mut KvCache,
         cu: &CudaBackend,
     ) -> Result<()> {
+        self.forward_cuda_prefill_only_with_mode(
+            inputs_embeds,
+            token_ple,
+            vision_block_ids,
+            seq_len,
+            cache,
+            cu,
+            ForwardMode::Standard,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_cuda_prefill_only_with_mode(
+        &self,
+        inputs_embeds: &[f32],
+        token_ple: Option<&[f32]>,
+        vision_block_ids: Option<&[i32]>,
+        seq_len: usize,
+        cache: &mut KvCache,
+        cu: &CudaBackend,
+        mode: ForwardMode,
+    ) -> Result<()> {
         let mut sess = cu.begin_session()?;
-        let _ = self.forward_cuda_core(
+        let _ = self.forward_cuda_core_with_mode(
             &mut sess,
             inputs_embeds,
             token_ple,
             vision_block_ids,
             seq_len,
             cache,
+            mode,
         )?;
         Ok(())
+    }
+
+    /// DiffusionGemma GPU-resident decoder pass + `lm_head` + `softcap` for all `seq_len` canvas tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_cuda_diffusion_logits(
+        &self,
+        inputs_embeds: &[f32],
+        seq_len: usize,
+        cache: &mut KvCache,
+        lm_head: &WeightMatrix,
+        softcap: Option<f32>,
+        cu: &CudaBackend,
+    ) -> Result<Vec<f32>> {
+        let vocab = lm_head.out_features;
+        let lm_desc = lm_head
+            .cuda_desc()
+            .ok_or_else(|| Error::Backend("missing CUDA lm_head".into()))?;
+        let mut sess = cu.begin_session()?;
+        let h_ptr = self.forward_cuda_core_with_mode(
+            &mut sess,
+            inputs_embeds,
+            None,
+            None,
+            seq_len,
+            cache,
+            ForwardMode::DiffusionDecoder,
+        )?;
+        let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, seq_len * vocab * 4)?;
+        sess.linear(h_ptr, lm_desc, logits_ptr, seq_len)?;
+        if let Some(cap) = softcap {
+            sess.softcap_inplace(logits_ptr, seq_len * vocab, cap)?;
+        }
+        sess.dtoh_f32(logits_ptr, seq_len * vocab)
     }
 
     /// Full GPU-resident forward pass + `lm_head` + `softcap`, copying only the final
@@ -922,6 +1019,7 @@ impl Gemma4TextModel {
                         past_len,
                         Some(step_pos_ptr),
                         cache,
+                        ForwardMode::Standard,
                     )?;
                     sess.linear(h_ptr, lm_desc, logits_ptr, 1)?;
                     // `tanh(x / cap) * cap` is strictly monotonic for cap > 0, so argmax is identical without softcap.

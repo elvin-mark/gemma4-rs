@@ -9,7 +9,7 @@ use crate::model::text::embedding::EmbeddingTable;
 
 use super::{
     compute_inv_freq, DecoderLayer, Gemma4TextModel, GpuNorm, PerLayerInputBlock, PleModelWeights,
-    TextAttention, TextMlp, TextMoE,
+    SelfConditioningBlock, TextAttention, TextMlp, TextMoE,
 };
 
 impl Gemma4TextModel {
@@ -89,10 +89,11 @@ impl Gemma4TextModel {
                     st.load_f32(&format!("{lp}.self_attn.k_norm.weight"))?.1,
                     backend,
                 )?;
-                let vp = if use_k_eq_v {
+                let v_key = format!("{lp}.self_attn.v_proj.weight");
+                let vp = if use_k_eq_v || !st.contains(&v_key) {
                     None
                 } else {
-                    let (vs, vw) = st.load_f32(&format!("{lp}.self_attn.v_proj.weight"))?;
+                    let (vs, vw) = st.load_f32(&v_key)?;
                     Some(WeightMatrix::new(vs[0], vs[1], vw, backend)?)
                 };
                 (Some(kp), Some(kn), vp, None)
@@ -103,7 +104,7 @@ impl Gemma4TextModel {
                 head_dim,
                 num_heads: config.num_attention_heads,
                 num_kv_heads,
-                use_k_eq_v,
+                use_k_eq_v: k_proj.is_some() && v_proj.is_none(),
                 kv_source_layer,
                 q_proj,
                 q_norm,
@@ -206,6 +207,11 @@ impl Gemma4TextModel {
             let layer_scalar = st
                 .load_scalar_f32(&format!("{lp}.layer_scalar"))
                 .unwrap_or(1.0);
+            let encoder_layer_scalar = st
+                .load_scalar_f32(&format!(
+                    "model.encoder.language_model.layers.{i}.layer_scalar"
+                ))
+                .unwrap_or(layer_scalar);
 
             layers.push(DecoderLayer {
                 input_layernorm: GpuNorm::new(
@@ -232,8 +238,28 @@ impl Gemma4TextModel {
                 moe,
                 ple,
                 layer_scalar,
+                encoder_layer_scalar,
             });
         }
+
+        let sc_prefix = format!("{prefix}.self_conditioning");
+        let self_conditioning = if st.contains(&format!("{sc_prefix}.pre_norm.weight")) {
+            let pre_norm = GpuNorm::new(
+                st.load_f32(&format!("{sc_prefix}.pre_norm.weight"))?.1,
+                backend,
+            )?;
+            let (gs, gw) = st.load_f32(&format!("{sc_prefix}.gate_proj.weight"))?;
+            let (us, uw) = st.load_f32(&format!("{sc_prefix}.up_proj.weight"))?;
+            let (ds, dw) = st.load_f32(&format!("{sc_prefix}.down_proj.weight"))?;
+            Some(SelfConditioningBlock {
+                pre_norm,
+                gate_proj: WeightMatrix::new(gs[0], gs[1], gw, backend)?,
+                up_proj: WeightMatrix::new(us[0], us[1], uw, backend)?,
+                down_proj: WeightMatrix::new(ds[0], ds[1], dw, backend)?,
+            })
+        } else {
+            None
+        };
 
         let norm = GpuNorm::new(st.load_f32(&format!("{prefix}.norm.weight"))?.1, backend)?;
         let sliding_inv_freq = GpuNorm::new(
@@ -249,6 +275,7 @@ impl Gemma4TextModel {
             config,
             embed_tokens,
             ple_weights,
+            self_conditioning,
             layers,
             norm,
             sliding_inv_freq,
@@ -460,7 +487,12 @@ impl Gemma4TextModel {
 
             let layer_scalar = gguf
                 .load_scalar_f32(&format!("blk.{i}.layer_output_scale.weight"))
+                .or_else(|_| gguf.load_scalar_f32(&format!("blk.{i}.layer_output_scale")))
                 .unwrap_or(1.0);
+            let encoder_layer_scalar = gguf
+                .load_scalar_f32(&format!("blk.{i}.enc_layer_output_scale.weight"))
+                .or_else(|_| gguf.load_scalar_f32(&format!("blk.{i}.enc_layer_output_scale")))
+                .unwrap_or(layer_scalar);
 
             layers.push(DecoderLayer {
                 input_layernorm: GpuNorm::new(
@@ -485,8 +517,20 @@ impl Gemma4TextModel {
                 moe,
                 ple,
                 layer_scalar,
+                encoder_layer_scalar,
             });
         }
+
+        let self_conditioning = if gguf.contains("self_cond_pre_norm.weight") {
+            Some(SelfConditioningBlock {
+                pre_norm: GpuNorm::new(gguf.load_f32("self_cond_pre_norm.weight")?.1, backend)?,
+                gate_proj: load_wm("self_cond_gate.weight")?,
+                up_proj: load_wm("self_cond_up.weight")?,
+                down_proj: load_wm("self_cond_down.weight")?,
+            })
+        } else {
+            None
+        };
 
         let norm = GpuNorm::new(gguf.load_f32("output_norm.weight")?.1, backend)?;
         let sliding_inv_freq = GpuNorm::new(
@@ -518,6 +562,7 @@ impl Gemma4TextModel {
             config,
             embed_tokens,
             ple_weights,
+            self_conditioning,
             layers,
             norm,
             sliding_inv_freq,
