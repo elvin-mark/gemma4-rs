@@ -490,37 +490,71 @@ impl Gemma4Model {
                     .as_deref()
                     .map(|sp| self.compute_soft_embeddings(sp));
 
-                let raw_logits =
-                    self.forward_diffusion_decoder(&current_canvas, soft_embeds.as_deref(), cache)?;
-
                 let inv_temp = 1.0 / diff.temperature_for_step(cur_step);
                 let step_base_seed = xorshift64(&mut rng_state);
 
-                // Process all `canvas_len` vocab distributions in parallel
-                let mut stats: Vec<Option<PositionStepStats>> =
-                    (0..canvas_len).map(|_| None).collect();
-                let stats_ptr = stats.as_mut_ptr() as usize;
-                parallel_for(canvas_len, num_threads, |pos| {
-                    let row = &raw_logits[pos * vocab_size..(pos + 1) * vocab_size];
-                    let pos_seed = step_base_seed
-                        .wrapping_add((pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                    let st = process_position_logits(row, inv_temp, pos_seed);
-                    // SAFETY: Each `pos` writes to its own distinct slot in `stats`.
-                    unsafe {
-                        *(stats_ptr as *mut Option<PositionStepStats>).add(pos) = Some(st);
-                    }
-                });
+                // GPU-resident fast path on CUDA: keeps `[canvas_len, vocab]` logits in VRAM
+                // and copies back only `(argmax, sampled, entropies, top-64 sparse probs)` (~135 KB).
+                let (new_argmax, denoiser_canvas, entropies, next_sparse_probs) =
+                    if let Backend::Cuda(cu) = &self.backend {
+                        let raw_embeds = self.language_model.embed_ids(&current_canvas);
+                        let inputs_embeds = self.language_model.apply_self_conditioning(
+                            &raw_embeds,
+                            soft_embeds.as_deref(),
+                            canvas_len,
+                            &self.backend,
+                        );
+                        let u_rand: Vec<f32> = (0..canvas_len)
+                            .map(|pos| {
+                                let mut s = step_base_seed
+                                    .wrapping_add((pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                                next_uniform_f32(&mut s)
+                            })
+                            .collect();
+                        self.language_model.forward_cuda_diffusion_step(
+                            &inputs_embeds,
+                            canvas_len,
+                            cache,
+                            &self.lm_head,
+                            self.config.text_config.final_logit_softcapping,
+                            &u_rand,
+                            inv_temp,
+                            cu,
+                        )?
+                    } else {
+                        let raw_logits = self.forward_diffusion_decoder(
+                            &current_canvas,
+                            soft_embeds.as_deref(),
+                            cache,
+                        )?;
 
-                let mut new_argmax = Vec::with_capacity(canvas_len);
-                let mut denoiser_canvas = Vec::with_capacity(canvas_len);
-                let mut entropies = Vec::with_capacity(canvas_len);
-                let mut next_sparse_probs = Vec::with_capacity(canvas_len);
-                for st in stats.into_iter().flatten() {
-                    new_argmax.push(st.argmax);
-                    denoiser_canvas.push(st.sampled);
-                    entropies.push(st.entropy);
-                    next_sparse_probs.push(st.top_probs);
-                }
+                        // Process all `canvas_len` vocab distributions in parallel on CPU
+                        let mut stats: Vec<Option<PositionStepStats>> =
+                            (0..canvas_len).map(|_| None).collect();
+                        let stats_ptr = stats.as_mut_ptr() as usize;
+                        parallel_for(canvas_len, num_threads, |pos| {
+                            let row = &raw_logits[pos * vocab_size..(pos + 1) * vocab_size];
+                            let pos_seed = step_base_seed
+                                .wrapping_add((pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                            let st = process_position_logits(row, inv_temp, pos_seed);
+                            // SAFETY: Each `pos` writes to its own distinct slot in `stats`.
+                            unsafe {
+                                *(stats_ptr as *mut Option<PositionStepStats>).add(pos) = Some(st);
+                            }
+                        });
+
+                        let mut new_argmax = Vec::with_capacity(canvas_len);
+                        let mut denoiser_canvas = Vec::with_capacity(canvas_len);
+                        let mut entropies = Vec::with_capacity(canvas_len);
+                        let mut next_sparse_probs = Vec::with_capacity(canvas_len);
+                        for st in stats.into_iter().flatten() {
+                            new_argmax.push(st.argmax);
+                            denoiser_canvas.push(st.sampled);
+                            entropies.push(st.entropy);
+                            next_sparse_probs.push(st.top_probs);
+                        }
+                        (new_argmax, denoiser_canvas, entropies, next_sparse_probs)
+                    };
 
                 // Entropy-bound acceptance + uniform renoising of non-accepted positions
                 let accept_mask = entropy_bound_accept_mask(&entropies, diff.entropy_bound);

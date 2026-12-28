@@ -905,7 +905,17 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
 
         if show_stats {
             let dt = t0.elapsed().as_secs_f64();
-            if let (Some(t1), true) = (first_tok_at, gen.len() > 1) {
+            if model.config.text_config.is_diffusion() && !gen.is_empty() {
+                eprintln!(
+                    "{}",
+                    style.dim(&format!(
+                        "  [diffusion {} tok ({:.1} t/s) · {:.2}s]",
+                        gen.len(),
+                        gen.len() as f64 / dt.max(1e-6),
+                        dt,
+                    ))
+                );
+            } else if let (Some(t1), true) = (first_tok_at, gen.len() > 1) {
                 let prefill_s = t1.duration_since(t0).as_secs_f64();
                 let decode_s = t1.elapsed().as_secs_f64();
                 let decode_toks = gen.len() - 1;

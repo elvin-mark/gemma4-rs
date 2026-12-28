@@ -3118,4 +3118,322 @@ __global__ void gqa_attn_split_q8_0(
     }
 }
 
+// 8-token weight-reusing dp4a GEMM for K-quants (Q4_K=12, Q5_K=13, Q6_K=14):
+// each warp computes 1 output row across up to 8 tokens, loading each super-block ONCE per 8 tokens.
+__global__ void matvec_q8_1_dp4a_batch(
+    const BlockQ8_1* __restrict__ Xq,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K,
+    unsigned int qtype,
+    unsigned int row_bytes
+) {
+    unsigned int row = blockIdx.x * 4u + threadIdx.y;
+    unsigned int m0 = blockIdx.y * 8u;
+    if (row >= N || m0 >= M) return;
+    unsigned int mt = (M - m0 < 8u) ? (M - m0) : 8u;
+    unsigned int tid = threadIdx.x;
+    unsigned int nb_k = K >> 5;
+    const unsigned char* wrow = W + (size_t)row * row_bytes;
+
+    float acc[8];
+    #pragma unroll
+    for (unsigned int t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+
+    if (qtype == 12u) {
+        unsigned int nb = K >> 8;
+        unsigned int g = tid >> 3;
+        unsigned int l8 = tid & 7u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 144u;
+            float d = f16_to_f32(read_u16(blk));
+            float dmin = f16_to_f32(read_u16(blk + 2u));
+            unsigned char sc1, m1, sc2, m2;
+            get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
+            get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
+            unsigned int v = read_u32_2b(blk + 16u + g * 32u + l8 * 4u);
+            unsigned int v_lo = v & 0x0F0F0F0Fu;
+            unsigned int v_hi = (v >> 4) & 0x0F0F0F0Fu;
+            float d_sc1 = d * (float)sc1;
+            float d_sc2 = d * (float)sc2;
+            float dm1 = dmin * (float)m1 * 0.125f;
+            float dm2 = dmin * (float)m2 * 0.125f;
+            unsigned int xb1 = b * 8u + g * 2u;
+            #pragma unroll
+            for (unsigned int t = 0u; t < 8u; ++t) {
+                if (t < mt) {
+                    const BlockQ8_1* xqt = Xq + (size_t)(m0 + t) * nb_k;
+                    int s1 = dp4a_u32_s32(v_lo, xqt[xb1].qs[l8], 0);
+                    int s2 = dp4a_u32_s32(v_hi, xqt[xb1 + 1u].qs[l8], 0);
+                    acc[t] += d_sc1 * xqt[xb1].d * (float)s1
+                            + d_sc2 * xqt[xb1 + 1u].d * (float)s2
+                            - dm1 * xqt[xb1].s
+                            - dm2 * xqt[xb1 + 1u].s;
+                }
+            }
+        }
+    } else if (qtype == 13u) {
+        unsigned int nb = K >> 8;
+        unsigned int g = tid >> 3;
+        unsigned int l8 = tid & 7u;
+        unsigned int sh1 = g * 2u;
+        unsigned int sh2 = g * 2u + 1u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 176u;
+            float d = f16_to_f32(read_u16(blk));
+            float dmin = f16_to_f32(read_u16(blk + 2u));
+            unsigned char sc1, m1, sc2, m2;
+            get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
+            get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
+            unsigned int qh4 = read_u32_2b(blk + 16u + l8 * 4u);
+            unsigned int v = read_u32_2b(blk + 48u + g * 32u + l8 * 4u);
+            unsigned int v1 = (v & 0x0F0F0F0Fu) | (((qh4 >> sh1) & 0x01010101u) << 4);
+            unsigned int v2 = ((v >> 4) & 0x0F0F0F0Fu) | (((qh4 >> sh2) & 0x01010101u) << 4);
+            float d_sc1 = d * (float)sc1;
+            float d_sc2 = d * (float)sc2;
+            float dm1 = dmin * (float)m1 * 0.125f;
+            float dm2 = dmin * (float)m2 * 0.125f;
+            unsigned int xb1 = b * 8u + g * 2u;
+            #pragma unroll
+            for (unsigned int t = 0u; t < 8u; ++t) {
+                if (t < mt) {
+                    const BlockQ8_1* xqt = Xq + (size_t)(m0 + t) * nb_k;
+                    int s1 = dp4a_u32_s32(v1, xqt[xb1].qs[l8], 0);
+                    int s2 = dp4a_u32_s32(v2, xqt[xb1 + 1u].qs[l8], 0);
+                    acc[t] += d_sc1 * xqt[xb1].d * (float)s1
+                            + d_sc2 * xqt[xb1 + 1u].d * (float)s2
+                            - dm1 * xqt[xb1].s
+                            - dm2 * xqt[xb1 + 1u].s;
+                }
+            }
+        }
+    } else if (qtype == 14u) {
+        unsigned int nb = K >> 8;
+        unsigned int h = tid >> 4;
+        unsigned int q_pair = (tid >> 3) & 1u;
+        unsigned int l8 = tid & 7u;
+        unsigned int is = l8 >> 2;
+        unsigned int qh_sh_a = q_pair * 2u;
+        unsigned int qh_sh_b = 4u + q_pair * 2u;
+        unsigned int sc_off_a = h * 8u + q_pair * 2u + is;
+        unsigned int sc_off_b = sc_off_a + 4u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 210u;
+            unsigned int ql4 = read_u32_2b(blk + h * 64u + q_pair * 32u + l8 * 4u);
+            unsigned int qh4 = read_u32_2b(blk + 128u + h * 32u + l8 * 4u);
+            const signed char* sc = (const signed char*)(blk + 192u);
+            float d = f16_to_f32(read_u16(blk + 208u));
+            unsigned int va = (ql4 & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_a) & 0x03030303u) << 4);
+            unsigned int vb = ((ql4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_b) & 0x03030303u) << 4);
+            float d_sca = d * (float)sc[sc_off_a];
+            float d_scb = d * (float)sc[sc_off_b];
+            unsigned int blk_a = b * 8u + h * 4u + q_pair;
+            unsigned int blk_b = blk_a + 2u;
+            #pragma unroll
+            for (unsigned int t = 0u; t < 8u; ++t) {
+                if (t < mt) {
+                    const BlockQ8_1* xqt = Xq + (size_t)(m0 + t) * nb_k;
+                    int qxa = xqt[blk_a].qs[l8];
+                    int qxb = xqt[blk_b].qs[l8];
+                    int sa = dp4a_u32_s32(va, qxa, 0) - 32 * dp4a_s32(0x01010101, qxa, 0);
+                    int sb = dp4a_u32_s32(vb, qxb, 0) - 32 * dp4a_s32(0x01010101, qxb, 0);
+                    acc[t] += d_sca * xqt[blk_a].d * (float)sa
+                            + d_scb * xqt[blk_b].d * (float)sb;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (unsigned int t = 0u; t < 8u; ++t) {
+        if (t < mt) {
+            float s = warp_sum(acc[t]);
+            if (tid == 0u) Y[(size_t)(m0 + t) * N + row] = s;
+        }
+    }
+}
+
+// GPU-resident DiffusionGemma step sampler: 1 CTA (256 threads) per canvas position.
+// Computes temperature-scaled argmax, exact Shannon entropy, exact categorical sample,
+// and up to 64 sparse high-probability `(id, prob)` entries for self-conditioning
+// without copying `[canvas_len, vocab]` logits back to host.
+__global__ void diffusion_step_sample_f32(
+    const float* __restrict__ logits,
+    const float* __restrict__ u_rand,
+    unsigned int* __restrict__ out_argmax,
+    unsigned int* __restrict__ out_sampled,
+    float* __restrict__ out_entropy,
+    unsigned int* __restrict__ out_top_ids,
+    float* __restrict__ out_top_probs,
+    unsigned int* __restrict__ out_top_counts,
+    unsigned int vocab,
+    float inv_temp
+) {
+    unsigned int pos = blockIdx.x;
+    unsigned int tid = threadIdx.x; // 0..255
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;   // 0..7
+    const float* row = logits + (size_t)pos * vocab;
+
+    __shared__ float sm_max[8];
+    __shared__ unsigned int sm_idx[8];
+    __shared__ float sm_sum[8];
+    __shared__ float sm_ent[8];
+    __shared__ float sm_tid_sum[256];
+    __shared__ unsigned int sm_win_tid;
+    __shared__ float sm_win_rem;
+    __shared__ unsigned int sm_sampled;
+    __shared__ unsigned int sm_top_cnt;
+    __shared__ unsigned int sm_top_ids[64];
+    __shared__ float sm_top_probs[64];
+
+    // Pass 1: coalesced max + argmax
+    float my_max = -1e38f;
+    unsigned int my_idx = 0u;
+    for (unsigned int v = tid; v < vocab; v += 256u) {
+        float s = row[v] * inv_temp;
+        if (s > my_max) {
+            my_max = s;
+            my_idx = v;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_down_sync(0xFFFFFFFFu, my_max, off);
+        unsigned int oi = __shfl_down_sync(0xFFFFFFFFu, my_idx, off);
+        if (om > my_max || (om == my_max && oi < my_idx)) {
+            my_max = om;
+            my_idx = oi;
+        }
+    }
+    if (lane == 0u) {
+        sm_max[warp] = my_max;
+        sm_idx[warp] = my_idx;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float bm = sm_max[0];
+        unsigned int bi = sm_idx[0];
+        for (unsigned int w = 1u; w < 8u; ++w) {
+            if (sm_max[w] > bm || (sm_max[w] == bm && sm_idx[w] < bi)) {
+                bm = sm_max[w];
+                bi = sm_idx[w];
+            }
+        }
+        sm_max[0] = bm;
+        sm_idx[0] = bi;
+        out_argmax[pos] = bi;
+        sm_sampled = bi;
+        sm_top_cnt = 0u;
+    }
+    __syncthreads();
+
+    float m = sm_max[0];
+
+    // Pass 2: coalesced Z = sum(exp(s - m)) and sum((s - m) * exp(s - m)) for exact entropy
+    float my_sum = 0.0f;
+    float my_ent = 0.0f;
+    for (unsigned int v = tid; v < vocab; v += 256u) {
+        float d = row[v] * inv_temp - m;
+        float e = expf(d);
+        my_sum += e;
+        my_ent += e * d;
+    }
+    sm_tid_sum[tid] = my_sum;
+
+    float w_sum = warp_sum(my_sum);
+    float w_ent = warp_sum(my_ent);
+    if (lane == 0u) {
+        sm_sum[warp] = w_sum;
+        sm_ent[warp] = w_ent;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float z = 0.0f;
+        float ent_num = 0.0f;
+        for (unsigned int w = 0u; w < 8u; ++w) {
+            z += sm_sum[w];
+            ent_num += sm_ent[w];
+        }
+        float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+        float h = (z > 0.0f) ? (logf(z) - ent_num * inv_z) : 0.0f;
+        out_entropy[pos] = (h > 0.0f) ? h : 0.0f;
+        sm_sum[0] = inv_z;
+
+        // Pick winning thread lane for exact categorical sampling
+        float target = u_rand[pos] * z;
+        float acc = 0.0f;
+        unsigned int win = 255u;
+        float rem = 0.0f;
+        for (unsigned int t = 0u; t < 256u; ++t) {
+            float ts = sm_tid_sum[t];
+            if (acc + ts >= target) {
+                win = t;
+                rem = target - acc;
+                break;
+            }
+            acc += ts;
+        }
+        sm_win_tid = win;
+        sm_win_rem = rem;
+    }
+    __syncthreads();
+
+    float inv_z = sm_sum[0];
+    unsigned int win_tid = sm_win_tid;
+    float win_rem = sm_win_rem;
+
+    // Pass 3: coalesced categorical lookup (on winning thread) + sparse top-64 probabilities
+    float cdf = 0.0f;
+    bool found = false;
+    for (unsigned int v = tid; v < vocab; v += 256u) {
+        float e = expf(row[v] * inv_temp - m);
+        if (tid == win_tid && !found) {
+            cdf += e;
+            if (cdf >= win_rem) {
+                sm_sampled = v;
+                found = true;
+            }
+        }
+        float p = e * inv_z;
+        if (p >= 1e-4f) {
+            unsigned int slot = atomicAdd(&sm_top_cnt, 1u);
+            if (slot < 64u) {
+                sm_top_ids[slot] = v;
+                sm_top_probs[slot] = p;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        out_sampled[pos] = sm_sampled;
+        unsigned int raw_cnt = sm_top_cnt;
+        if (raw_cnt == 0u) {
+            sm_top_ids[0] = sm_idx[0];
+            sm_top_probs[0] = 1.0f;
+            sm_top_cnt = 1u;
+            sm_sum[1] = 1.0f;
+        } else {
+            unsigned int cnt = (raw_cnt < 64u) ? raw_cnt : 64u;
+            sm_top_cnt = cnt;
+            float psum = 0.0f;
+            for (unsigned int i = 0u; i < cnt; ++i) psum += sm_top_probs[i];
+            sm_sum[1] = (raw_cnt > 64u && psum > 0.0f) ? (1.0f / psum) : 1.0f;
+        }
+        out_top_counts[pos] = sm_top_cnt;
+    }
+    __syncthreads();
+
+    unsigned int cnt = sm_top_cnt;
+    float renorm = sm_sum[1];
+    if (tid < cnt) {
+        out_top_ids[(size_t)pos * 64u + tid] = sm_top_ids[tid];
+        out_top_probs[(size_t)pos * 64u + tid] = sm_top_probs[tid] * renorm;
+    }
+}
+
 }

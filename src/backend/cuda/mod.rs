@@ -68,6 +68,7 @@ pub(crate) const SCRATCH_ARGMAX_OUT: usize = 19;
 pub(crate) const SCRATCH_XQ8: usize = 20;
 pub(crate) const SCRATCH_STEP_POS: usize = 21;
 pub(crate) const SCRATCH_ATTN_SPLIT: usize = 22;
+pub(crate) const SCRATCH_DIFF_IO: usize = 23;
 
 pub struct CudaBackend {
     fns: CudaFns,
@@ -87,6 +88,7 @@ pub struct CudaBackend {
     pub(super) fn_quantize_q8_1: CUfunction,
     pub(super) fn_matvec_q8_1_dp4a_1row: CUfunction,
     pub(super) fn_matvec_q8_1_dp4a_4row: CUfunction,
+    pub(super) fn_matvec_q8_1_dp4a_batch: CUfunction,
     pub(super) fn_mlp_gate_up_geglu: CUfunction,
     pub(super) fn_mlp_gate_up_geglu_q4_0_smem: CUfunction,
     pub(super) fn_mlp_gate_up_geglu_q4_0_smem_batch: CUfunction,
@@ -119,6 +121,7 @@ pub struct CudaBackend {
     pub(super) fn_argmax_stage1: CUfunction,
     pub(super) fn_argmax_stage2: CUfunction,
     pub(super) fn_concat_two: CUfunction,
+    pub(super) fn_diffusion_step_sample: CUfunction,
     pub(super) lock: Mutex<CudaScratch>,
 }
 
@@ -200,6 +203,7 @@ impl CudaBackend {
             let fn_quantize_q8_1 = get_fn("quantize_q8_1_f32")?;
             let fn_matvec_q8_1_dp4a_1row = get_fn("matvec_q8_1_dp4a_1row")?;
             let fn_matvec_q8_1_dp4a_4row = get_fn("matvec_q8_1_dp4a_4row")?;
+            let fn_matvec_q8_1_dp4a_batch = get_fn("matvec_q8_1_dp4a_batch")?;
             let fn_mlp_gate_up_geglu = get_fn("mlp_gate_up_geglu")?;
             let fn_mlp_gate_up_geglu_q4_0_smem = get_fn("mlp_gate_up_geglu_q4_0_smem")?;
             let fn_mlp_gate_up_geglu_q4_0_smem_batch = get_fn("mlp_gate_up_geglu_q4_0_smem_batch")?;
@@ -232,6 +236,7 @@ impl CudaBackend {
             let fn_argmax_stage1 = get_fn("argmax_stage1_f32")?;
             let fn_argmax_stage2 = get_fn("argmax_stage2_f32")?;
             let fn_concat_two = get_fn("concat_two_f32")?;
+            let fn_diffusion_step_sample = get_fn("diffusion_step_sample_f32")?;
 
             let handle = Arc::new(CudaContextHandle {
                 ctx,
@@ -280,6 +285,7 @@ impl CudaBackend {
                 fn_quantize_q8_1,
                 fn_matvec_q8_1_dp4a_1row,
                 fn_matvec_q8_1_dp4a_4row,
+                fn_matvec_q8_1_dp4a_batch,
                 fn_mlp_gate_up_geglu,
                 fn_mlp_gate_up_geglu_q4_0_smem,
                 fn_mlp_gate_up_geglu_q4_0_smem_batch,
@@ -312,6 +318,7 @@ impl CudaBackend {
                 fn_argmax_stage1,
                 fn_argmax_stage2,
                 fn_concat_two,
+                fn_diffusion_step_sample,
                 lock: Mutex::new(CudaScratch::new(pinned)),
             })
         }

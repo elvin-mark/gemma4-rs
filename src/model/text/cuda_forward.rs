@@ -852,6 +852,42 @@ impl Gemma4TextModel {
         sess.dtoh_f32(logits_ptr, seq_len * vocab)
     }
 
+    /// DiffusionGemma GPU-resident decoder pass + `lm_head` + `softcap` + on-GPU softmax/entropy/sampling.
+    /// Avoids copying `[seq_len, vocab]` (268 MB) logits over PCIe on every denoising step.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn forward_cuda_diffusion_step(
+        &self,
+        inputs_embeds: &[f32],
+        seq_len: usize,
+        cache: &mut KvCache,
+        lm_head: &WeightMatrix,
+        softcap: Option<f32>,
+        u_rand: &[f32],
+        inv_temp: f32,
+        cu: &CudaBackend,
+    ) -> Result<(Vec<u32>, Vec<u32>, Vec<f32>, Vec<Vec<(u32, f32)>>)> {
+        let vocab = lm_head.out_features;
+        let lm_desc = lm_head
+            .cuda_desc()
+            .ok_or_else(|| Error::Backend("missing CUDA lm_head".into()))?;
+        let mut sess = cu.begin_session()?;
+        let h_ptr = self.forward_cuda_core_with_mode(
+            &mut sess,
+            inputs_embeds,
+            None,
+            None,
+            seq_len,
+            cache,
+            ForwardMode::DiffusionDecoder,
+        )?;
+        let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, seq_len * vocab * 4)?;
+        sess.linear(h_ptr, lm_desc, logits_ptr, seq_len)?;
+        if let Some(cap) = softcap {
+            sess.softcap_inplace(logits_ptr, seq_len * vocab, cap)?;
+        }
+        sess.diffusion_step_sample(logits_ptr, u_rand, seq_len, vocab, inv_temp)
+    }
+
     /// Full GPU-resident forward pass + `lm_head` + `softcap`, copying only the final
     /// `(logits, hidden)` back to host in a single sync.
     #[allow(clippy::too_many_arguments)]

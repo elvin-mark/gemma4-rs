@@ -7,7 +7,7 @@ use std::sync::{Arc, MutexGuard};
 use crate::backend::cuda::ffi::*;
 use crate::backend::cuda::{
     CudaBackend, CudaScratch, SCRATCH_ARGMAX_OUT, SCRATCH_ARGMAX_TMP, SCRATCH_ATTN_SPLIT,
-    SCRATCH_XQ8,
+    SCRATCH_DIFF_IO, SCRATCH_XQ8,
 };
 use crate::error::{Error, Result};
 
@@ -473,6 +473,49 @@ impl<'a> CudaSession<'a> {
                                 ptr::null_mut(),
                             ),
                             "cuLaunchKernel(matvec_q8_1_dp4a)",
+                        );
+                    }
+                }
+            }
+        } else if m >= 2 {
+            if let Some((qtype_id, row_bytes)) = w.quant {
+                if matches!(qtype_id, 12..=14) && self.supports_dp4a_qtype(qtype_id, w.in_features)
+                {
+                    let xq_ptr = self.ensure_xq8(x_ptr, m * w.in_features)?;
+                    let mut xq_arg = xq_ptr;
+                    let mut w_arg = w.buf.ptr + w.byte_offset as u64;
+                    let mut y_arg = y_ptr;
+                    let mut m_u = m as u32;
+                    let mut n_u = w.out_features as u32;
+                    let mut k_u = w.in_features as u32;
+                    let mut qt_u = qtype_id;
+                    let mut rb_u = row_bytes as u32;
+                    let mut params: [*mut c_void; 8] = [
+                        &mut xq_arg as *mut _ as *mut c_void,
+                        &mut w_arg as *mut _ as *mut c_void,
+                        &mut y_arg as *mut _ as *mut c_void,
+                        &mut m_u as *mut _ as *mut c_void,
+                        &mut n_u as *mut _ as *mut c_void,
+                        &mut k_u as *mut _ as *mut c_void,
+                        &mut qt_u as *mut _ as *mut c_void,
+                        &mut rb_u as *mut _ as *mut c_void,
+                    ];
+                    unsafe {
+                        return check_cu(
+                            (self.cu.fns.cuLaunchKernel)(
+                                self.cu.fn_matvec_q8_1_dp4a_batch,
+                                n_u.div_ceil(4),
+                                m_u.div_ceil(8),
+                                1,
+                                32,
+                                4,
+                                1,
+                                0,
+                                self.stream(),
+                                params.as_mut_ptr(),
+                                ptr::null_mut(),
+                            ),
+                            "cuLaunchKernel(matvec_q8_1_dp4a_batch)",
                         );
                     }
                 }
@@ -1833,5 +1876,113 @@ impl<'a> CudaSession<'a> {
                 "cuLaunchKernel(concat_two_f32)",
             )
         }
+    }
+
+    /// GPU-resident DiffusionGemma step sampler over `[canvas_len, vocab]` logits in VRAM.
+    /// Returns `(argmax, sampled, entropies, sparse_top_probs)` with ~135 KB total PCIe transfer
+    /// instead of copying 268 MB of raw logits back to host.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn diffusion_step_sample(
+        &mut self,
+        logits_ptr: CUdeviceptr,
+        u_rand: &[f32],
+        canvas_len: usize,
+        vocab: usize,
+        inv_temp: f32,
+    ) -> Result<(Vec<u32>, Vec<u32>, Vec<f32>, Vec<Vec<(u32, f32)>>)> {
+        const TOP_K: usize = 64;
+        let u_bytes = canvas_len * 4;
+        let argmax_off = u_bytes;
+        let sampled_off = argmax_off + canvas_len * 4;
+        let entropy_off = sampled_off + canvas_len * 4;
+        let counts_off = entropy_off + canvas_len * 4;
+        let top_ids_off = counts_off + canvas_len * 4;
+        let top_probs_off = top_ids_off + canvas_len * TOP_K * 4;
+        let total_bytes = top_probs_off + canvas_len * TOP_K * 4;
+
+        let base_ptr = self.ensure_slot(SCRATCH_DIFF_IO, total_bytes)?;
+        self.htod_f32(base_ptr, u_rand)?;
+
+        let mut logits_a = logits_ptr;
+        let mut urand_a = base_ptr;
+        let mut argmax_a = base_ptr + argmax_off as u64;
+        let mut sampled_a = base_ptr + sampled_off as u64;
+        let mut entropy_a = base_ptr + entropy_off as u64;
+        let mut top_ids_a = base_ptr + top_ids_off as u64;
+        let mut top_probs_a = base_ptr + top_probs_off as u64;
+        let mut counts_a = base_ptr + counts_off as u64;
+        let mut vocab_u = vocab as u32;
+        let mut inv_t = inv_temp;
+
+        let mut params: [*mut c_void; 10] = [
+            &mut logits_a as *mut _ as *mut c_void,
+            &mut urand_a as *mut _ as *mut c_void,
+            &mut argmax_a as *mut _ as *mut c_void,
+            &mut sampled_a as *mut _ as *mut c_void,
+            &mut entropy_a as *mut _ as *mut c_void,
+            &mut top_ids_a as *mut _ as *mut c_void,
+            &mut top_probs_a as *mut _ as *mut c_void,
+            &mut counts_a as *mut _ as *mut c_void,
+            &mut vocab_u as *mut _ as *mut c_void,
+            &mut inv_t as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_diffusion_step_sample,
+                    canvas_len as u32,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(diffusion_step_sample_f32)",
+            )?;
+        }
+
+        // Single synchronous DtoH of all output arrays (135 KB for canvas_len=256)
+        let out_words = (total_bytes - argmax_off) / 4;
+        let mut raw = vec![0u32; out_words];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                "cuStreamSynchronize(diffusion_step_sample)",
+            )?;
+            check_cu(
+                (self.cu.fns.cuMemcpyDtoH_v2)(
+                    raw.as_mut_ptr() as *mut c_void,
+                    argmax_a,
+                    out_words * 4,
+                ),
+                "cuMemcpyDtoH_v2(diffusion_step_sample)",
+            )?;
+        }
+
+        let argmax = raw[0..canvas_len].to_vec();
+        let sampled = raw[canvas_len..2 * canvas_len].to_vec();
+        let entropies: Vec<f32> = raw[2 * canvas_len..3 * canvas_len]
+            .iter()
+            .map(|&bits| f32::from_bits(bits))
+            .collect();
+        let counts = &raw[3 * canvas_len..4 * canvas_len];
+        let ids_base = 4 * canvas_len;
+        let probs_base = ids_base + canvas_len * TOP_K;
+        let mut sparse_probs = Vec::with_capacity(canvas_len);
+        for pos in 0..canvas_len {
+            let cnt = (counts[pos] as usize).min(TOP_K);
+            let mut v = Vec::with_capacity(cnt);
+            for k in 0..cnt {
+                let id = raw[ids_base + pos * TOP_K + k];
+                let p = f32::from_bits(raw[probs_base + pos * TOP_K + k]);
+                v.push((id, p));
+            }
+            sparse_probs.push(v);
+        }
+        Ok((argmax, sampled, entropies, sparse_probs))
     }
 }
