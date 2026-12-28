@@ -108,15 +108,43 @@ fn decode_ppm(bytes: &[u8]) -> Result<RgbImage> {
     }
 }
 
+fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16> {
+    let slice = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| Error::Media("unexpected EOF reading u16".into()))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| Error::Media("unexpected EOF reading u32".into()))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_i32_le(bytes: &[u8], off: usize) -> Result<i32> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| Error::Media("unexpected EOF reading i32".into()))?;
+    Ok(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u32_be(bytes: &[u8], off: usize) -> Result<u32> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| Error::Media("unexpected EOF reading u32".into()))?;
+    Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
 fn decode_bmp(bytes: &[u8]) -> Result<RgbImage> {
     if bytes.len() < 54 {
         return Err(Error::Media("BMP file too small".into()));
     }
-    let data_offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
-    let width = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
-    let height_signed = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
-    let bpp = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
-    let compression = u32::from_le_bytes(bytes[30..34].try_into().unwrap());
+    let data_offset = read_u32_le(bytes, 10)? as usize;
+    let width = read_i32_le(bytes, 18)?;
+    let height_signed = read_i32_le(bytes, 22)?;
+    let bpp = read_u16_le(bytes, 28)?;
+    let compression = read_u32_le(bytes, 30)?;
 
     if width <= 0 || height_signed == 0 || compression != 0 || (bpp != 24 && bpp != 32) {
         return Err(Error::Media(
@@ -175,7 +203,7 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
     let mut idat = Vec::new();
 
     while pos.checked_add(12).is_some_and(|end| end <= bytes.len()) {
-        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let len = read_u32_be(bytes, pos)? as usize;
         let ctype = &bytes[pos + 4..pos + 8];
         let data_start = pos + 8;
         let data_end = data_start
@@ -193,8 +221,8 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
                 if chunk.len() < 13 {
                     return Err(Error::Media("invalid PNG IHDR".into()));
                 }
-                width = u32::from_be_bytes(chunk[0..4].try_into().unwrap()) as usize;
-                height = u32::from_be_bytes(chunk[4..8].try_into().unwrap()) as usize;
+                width = read_u32_be(chunk, 0)? as usize;
+                height = read_u32_be(chunk, 4)? as usize;
                 let bit_depth = chunk[8];
                 color_type = chunk[9];
                 if bit_depth != 8 || chunk[12] != 0 {

@@ -292,6 +292,7 @@ pub fn argmax_matvec_quantized(
     };
     #[derive(Clone, Copy)]
     struct SyncBestPtr(*mut (f32, u32));
+    // SAFETY: Each chunk worker writes exclusively to its own `partial[chunk_idx]` slot.
     unsafe impl Send for SyncBestPtr {}
     unsafe impl Sync for SyncBestPtr {}
 

@@ -771,10 +771,16 @@ impl PrefixCacheLru {
         best
     }
 
+    /// Remove and return entry `idx` without cloning its KV buffers.
+    pub fn take(&mut self, idx: usize) -> KvSnapshot {
+        self.entries.remove(idx)
+    }
+
     /// Touch entry `idx` as most-recently-used and return a reference to it.
     pub fn touch(&mut self, idx: usize) -> &KvSnapshot {
         let entry = self.entries.remove(idx);
         self.entries.push(entry);
-        self.entries.last().unwrap()
+        // SAFETY: We just pushed `entry` so `self.entries` is guaranteed non-empty.
+        &self.entries[self.entries.len() - 1]
     }
 }

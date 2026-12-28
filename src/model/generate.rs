@@ -56,7 +56,7 @@ impl Gemma4Model {
                 chunk.len(),
                 cache,
                 &self.backend,
-            );
+            )?;
         }
         Ok(())
     }

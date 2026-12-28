@@ -116,27 +116,32 @@ pub(super) struct NvrtcFns {
 }
 
 unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Result<T> {
-    let cname = CString::new(name).unwrap();
+    let cname = CString::new(name)
+        .map_err(|e| Error::Backend(format!("invalid CUDA/NVRTC symbol name '{name}': {e}")))?;
     let ptr = dlsym(lib, cname.as_ptr());
     if ptr.is_null() {
         return Err(Error::Backend(format!("missing CUDA/NVRTC symbol {name}")));
     }
+    // SAFETY: `dlsym` returned a non-null symbol pointer matching the C ABI function pointer type `T`.
     Ok(std::mem::transmute_copy(&ptr))
 }
 
 unsafe fn try_load_sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
-    let cname = CString::new(name).unwrap();
+    let cname = CString::new(name).ok()?;
     let ptr = dlsym(lib, cname.as_ptr());
     if ptr.is_null() {
         None
     } else {
+        // SAFETY: `dlsym` returned a non-null symbol pointer matching the C ABI function pointer type `T`.
         Some(std::mem::transmute_copy(&ptr))
     }
 }
 
 unsafe fn open_first(names: &[&str]) -> Option<*mut c_void> {
     for &name in names {
-        let cs = CString::new(name).unwrap();
+        let Ok(cs) = CString::new(name) else {
+            continue;
+        };
         let h = dlopen(cs.as_ptr(), RTLD_NOW);
         if !h.is_null() {
             return Some(h);
@@ -219,6 +224,8 @@ pub(super) struct CudaContextHandle {
     pub(super) destroy_ctx_fn: unsafe extern "C" fn(CUcontext) -> CUresult,
 }
 
+// SAFETY: CUDA primary contexts and streams are thread-safe handles; all stream submissions
+// on `CudaContextHandle::stream` are serialized by `CudaBackend::lock`.
 unsafe impl Send for CudaContextHandle {}
 unsafe impl Sync for CudaContextHandle {}
 
@@ -242,6 +249,7 @@ pub struct CudaGraphExec {
     pub(super) destroy_fn: unsafe extern "C" fn(CUgraphExec) -> CUresult,
 }
 
+// SAFETY: `CUgraphExec` is an immutable instantiated graph launched only under `CudaBackend::lock`.
 unsafe impl Send for CudaGraphExec {}
 unsafe impl Sync for CudaGraphExec {}
 
@@ -267,6 +275,8 @@ pub struct CudaBuffer {
     pub(super) capacity_bytes: usize,
 }
 
+// SAFETY: `CudaBuffer` holds an Arc to the owning `CudaContextHandle`; mutations are serialized
+// by `CudaBackend::lock` and reads of immutable weight buffers are thread-safe.
 unsafe impl Send for CudaBuffer {}
 unsafe impl Sync for CudaBuffer {}
 
@@ -326,6 +336,7 @@ pub(super) struct CudaPinnedStaging {
     pub(super) free_fn: unsafe extern "C" fn(*mut c_void) -> CUresult,
 }
 
+// SAFETY: `CudaPinnedStaging` is owned inside `CudaScratch` and accessed exclusively while holding `CudaBackend::lock`.
 unsafe impl Send for CudaPinnedStaging {}
 
 impl Drop for CudaPinnedStaging {
@@ -365,8 +376,9 @@ pub(super) unsafe fn compile_cuda_ptx(
     cc_major: c_int,
     cc_minor: c_int,
 ) -> Result<Vec<u8>> {
-    let src = CString::new(CUDA_KERNELS_SRC).unwrap();
-    let name = CString::new("gemma4_kernels.cu").unwrap();
+    let src = CString::new(CUDA_KERNELS_SRC)
+        .map_err(|e| Error::Backend(format!("CUDA kernel source contains NUL byte: {e}")))?;
+    let name = c"gemma4_kernels.cu";
     let mut prog: nvrtcProgram = ptr::null_mut();
     let res = (nvrtc.nvrtcCreateProgram)(
         &mut prog,
@@ -380,9 +392,9 @@ pub(super) unsafe fn compile_cuda_ptx(
         return Err(Error::Backend(format!("nvrtcCreateProgram failed: {res}")));
     }
 
-    let arch_flag =
-        CString::new(format!("--gpu-architecture=compute_{cc_major}{cc_minor}")).unwrap();
-    let fast_math = CString::new("--use_fast_math").unwrap();
+    let arch_flag = CString::new(format!("--gpu-architecture=compute_{cc_major}{cc_minor}"))
+        .map_err(|e| Error::Backend(format!("invalid CUDA arch flag: {e}")))?;
+    let fast_math = c"--use_fast_math";
     let opts = [arch_flag.as_ptr(), fast_math.as_ptr()];
     let cres = (nvrtc.nvrtcCompileProgram)(prog, opts.len() as c_int, opts.as_ptr());
     if cres != NVRTC_SUCCESS {

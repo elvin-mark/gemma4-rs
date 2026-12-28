@@ -64,6 +64,7 @@ pub struct MetalBackend {
     scratch: Mutex<MetalScratch>,
 }
 
+// SAFETY: All pipeline states are immutable after init and scratch buffer access is serialized by `scratch`.
 unsafe impl Send for MetalBackend {}
 unsafe impl Sync for MetalBackend {}
 
@@ -339,7 +340,8 @@ impl MetalBackend {
                 capacity_bytes: cap,
             });
         }
-        Ok(slot.as_ref().unwrap())
+        slot.as_ref()
+            .ok_or_else(|| Error::Backend("Metal scratch buffer missing".into()))
     }
 
     unsafe fn begin_cmd(&self) -> Result<(AutoreleasePoolGuard<'_>, Id, Id)> {
@@ -375,7 +377,10 @@ impl MetalBackend {
         n: usize,
         k: usize,
     ) -> Result<Vec<f32>> {
-        let mut sc = self.scratch.lock().unwrap();
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Error::Backend("Metal scratch mutex poisoned".into()))?;
         let [s0, s1, ..] = &mut sc.slots;
         let x_buf = self.ensure_scratch(s0, x.len() * 4)?;
         let y_buf = self.ensure_scratch(s1, m * n * 4)?;
@@ -472,7 +477,10 @@ impl MetalBackend {
         row_bytes: usize,
     ) -> Result<Vec<f32>> {
         validate_metal_qtype(qtype_id)?;
-        let mut sc = self.scratch.lock().unwrap();
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Error::Backend("Metal scratch mutex poisoned".into()))?;
         let [s0, s1, ..] = &mut sc.slots;
         let x_buf = self.ensure_scratch(s0, x.len() * 4)?;
         let y_buf = self.ensure_scratch(s1, m * n * 4)?;
@@ -587,7 +595,10 @@ impl MetalBackend {
     ) -> Result<Vec<f32>> {
         validate_metal_qtype(gate_qtype)?;
         validate_metal_qtype(down_qtype)?;
-        let mut sc = self.scratch.lock().unwrap();
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Error::Backend("Metal scratch mutex poisoned".into()))?;
         let [s0, s1, s2, ..] = &mut sc.slots;
         let x_buf = self.ensure_scratch(s0, x.len() * 4)?;
         let act_buf = self.ensure_scratch(s1, m * inter * 4)?;
@@ -790,7 +801,10 @@ impl MetalBackend {
         validate_metal_qtype(gu_qtype)?;
         validate_metal_qtype(dn_qtype)?;
         let top_k = expert_ids.len();
-        let mut sc = self.scratch.lock().unwrap();
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Error::Backend("Metal scratch mutex poisoned".into()))?;
         let [s0, s1, s2, s3, s4, ..] = &mut sc.slots;
         let x_buf = self.ensure_scratch(s0, hidden * 4)?;
         let ids_buf = self.ensure_scratch(s1, (top_k * 4).max(16))?;
@@ -947,7 +961,10 @@ impl MetalBackend {
         dim: usize,
         eps: f32,
     ) -> Result<Vec<f32>> {
-        let mut sc = self.scratch.lock().unwrap();
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Error::Backend("Metal scratch mutex poisoned".into()))?;
         let [s0, s1, s2, ..] = &mut sc.slots;
         let x_buf = self.ensure_scratch(s0, x.len() * 4)?;
         let w_buf = self.ensure_scratch(s1, dim.max(4) * 4)?;
@@ -1021,7 +1038,10 @@ impl MetalBackend {
 
     pub fn geglu(&self, gate: &[f32], up: &[f32], is_silu: bool) -> Result<Vec<f32>> {
         let len = gate.len();
-        let mut sc = self.scratch.lock().unwrap();
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Error::Backend("Metal scratch mutex poisoned".into()))?;
         let [s0, s1, s2, ..] = &mut sc.slots;
         let g_buf = self.ensure_scratch(s0, len * 4)?;
         let u_buf = self.ensure_scratch(s1, len * 4)?;
@@ -1092,7 +1112,10 @@ impl MetalBackend {
             .iter()
             .map(|&p| if p { 1u8 } else { 0u8 })
             .collect();
-        let mut sc = self.scratch.lock().unwrap();
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Error::Backend("Metal scratch mutex poisoned".into()))?;
         let [s0, s1, s2, s3, s4, ..] = &mut sc.slots;
         let q_buf = self.ensure_scratch(s0, q.len() * 4)?;
         let k_buf = self.ensure_scratch(s1, k.len() * 4)?;
@@ -1290,7 +1313,10 @@ impl MetalBackend {
                 "Metal gqa_attn requires head_dim <= 512, got {head_dim}"
             )));
         }
-        let mut sc = self.scratch.lock().unwrap();
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Error::Backend("Metal scratch mutex poisoned".into()))?;
         let [s0, s1, s2, s3, ..] = &mut sc.slots;
         let q_buf = self.ensure_scratch(s0, (q.len() * 4).max(16))?;
         let o_buf = self.ensure_scratch(s1, (q.len() * 4).max(16))?;

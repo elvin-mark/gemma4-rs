@@ -29,6 +29,7 @@ extern "C" {
 /// Install a process-wide SIGINT handler that flips [`INTERRUPTED`] instead of killing the REPL.
 pub fn install_sigint_handler() {
     #[cfg(unix)]
+    // SAFETY: `sigint_handler` is async-signal-safe (only performs an atomic store to `INTERRUPTED`).
     unsafe {
         const SIGINT: i32 = 2;
         signal(SIGINT, sigint_handler);

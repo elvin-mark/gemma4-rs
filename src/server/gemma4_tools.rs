@@ -405,14 +405,22 @@ impl<'a> Gemma4ValParser<'a> {
                         self.pos += 1;
                     }
                     _ => {
-                        let ch = self.rest().chars().next().unwrap();
+                        let ch = self
+                            .rest()
+                            .chars()
+                            .next()
+                            .ok_or("unexpected end of string")?;
                         out.push('\\');
                         out.push(ch);
                         self.pos += ch.len_utf8();
                     }
                 }
             } else {
-                let ch = self.rest().chars().next().unwrap();
+                let ch = self
+                    .rest()
+                    .chars()
+                    .next()
+                    .ok_or("unexpected end of string")?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }

@@ -513,25 +513,26 @@ pub(super) struct VkFns {
 }
 
 unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Result<T> {
-    let cname = CString::new(name).unwrap();
+    let cname = CString::new(name)
+        .map_err(|e| Error::Backend(format!("invalid Vulkan symbol name '{name}': {e}")))?;
     let ptr = dlsym(lib, cname.as_ptr());
     if ptr.is_null() {
         return Err(Error::Backend(format!("missing Vulkan symbol {name}")));
     }
+    // SAFETY: `dlsym` returned a non-null symbol pointer matching the C ABI function pointer type `T`.
     Ok(std::mem::transmute_copy(&ptr))
 }
 
 impl VkFns {
     pub(super) unsafe fn load() -> Result<Self> {
         let candidates = [
-            "libvulkan.so.1",
-            "libvulkan.so",
-            "libvulkan.1.dylib",
-            "libMoltenVK.dylib",
+            c"libvulkan.so.1",
+            c"libvulkan.so",
+            c"libvulkan.1.dylib",
+            c"libMoltenVK.dylib",
         ];
         let mut lib = ptr::null_mut();
-        for c in candidates {
-            let cs = CString::new(c).unwrap();
+        for cs in candidates {
             lib = dlopen(cs.as_ptr(), RTLD_NOW);
             if !lib.is_null() {
                 break;
@@ -609,6 +610,8 @@ pub(super) struct VulkanDeviceHandle {
     pub(super) destroy_instance: unsafe extern "C" fn(VkInstance, *const c_void),
 }
 
+// SAFETY: `VkDevice` is externally synchronized via `VulkanBackend::dispatch_lock` for queue/command ops
+// and kept alive by `Arc<VulkanDeviceHandle>` for all child `GpuBuffer` allocations.
 unsafe impl Send for VulkanDeviceHandle {}
 unsafe impl Sync for VulkanDeviceHandle {}
 

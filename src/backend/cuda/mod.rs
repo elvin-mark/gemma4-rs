@@ -119,6 +119,8 @@ pub struct CudaBackend {
     pub(super) lock: Mutex<CudaScratch>,
 }
 
+// SAFETY: All mutable stream/scratch operations are serialized by `CudaBackend::lock`, and
+// `CUmodule`/`CUfunction` handles are immutable after initialization.
 unsafe impl Send for CudaBackend {}
 unsafe impl Sync for CudaBackend {}
 
@@ -174,7 +176,9 @@ impl CudaBackend {
             )?;
 
             let get_fn = |name: &str| -> Result<CUfunction> {
-                let cs = CString::new(name).unwrap();
+                let cs = CString::new(name).map_err(|e| {
+                    Error::Backend(format!("invalid CUDA kernel name '{name}': {e}"))
+                })?;
                 let mut f: CUfunction = ptr::null_mut();
                 check_cu((fns.cuModuleGetFunction)(&mut f, module, cs.as_ptr()), name)?;
                 Ok(f)
@@ -318,7 +322,10 @@ impl CudaBackend {
     }
 
     pub(crate) fn begin_session(&self) -> Result<CudaSession<'_>> {
-        let scratch = self.lock.lock().unwrap();
+        let scratch = self
+            .lock
+            .lock()
+            .map_err(|_| Error::Backend("CUDA dispatch mutex poisoned".into()))?;
         unsafe {
             check_cu(
                 (self.fns.cuCtxSetCurrent)(self.handle.ctx),
@@ -388,7 +395,11 @@ impl CudaBackend {
                 });
             }
         }
-        Ok((slot.as_ref().unwrap().ptr, realloc))
+        let ptr = slot
+            .as_ref()
+            .ok_or_else(|| Error::Backend("CUDA scratch slot missing after allocation".into()))?
+            .ptr;
+        Ok((ptr, realloc))
     }
 
     /// Internal device-to-device linear launch (no host sync/copy).

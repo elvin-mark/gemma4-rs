@@ -593,7 +593,7 @@ impl Gemma4Model {
             seq_len,
             cache,
             &self.backend,
-        );
+        )?;
 
         let (mut logits, h_ret) = if all_logits {
             let l = self
@@ -656,7 +656,7 @@ impl Gemma4Model {
             seq_len,
             cache,
             &self.backend,
-        );
+        )?;
         let last = &hidden_out[(seq_len - 1) * hidden..seq_len * hidden];
         // `tanh(x / cap) * cap` is strictly monotonic for cap > 0, so argmax is identical without softcap.
         Ok(self.backend.argmax_linear(last, &self.lm_head))

@@ -107,9 +107,10 @@ impl ServerEngine {
                 let lru_common =
                     align_prefix_to_media_boundary(prompt_ids, raw_lru_common, &self.model.config);
                 if lru_common > live_common {
-                    // Touch and clone the winning LRU snapshot BEFORE inserting the outgoing live
-                    // cache so `prefix_cache_slots == 1` (or a full LRU) never evicts the match.
-                    let winning_snap = self.prefix_lru.touch(best_idx).clone();
+                    // Move the winning LRU snapshot out without cloning its KV buffers BEFORE
+                    // inserting the outgoing live cache so `prefix_cache_slots == 1` (or a full
+                    // LRU) never evicts the match.
+                    let winning_snap = self.prefix_lru.take(best_idx);
                     if self.kv_cache.seq_len >= 16
                         && self.kv_cache.seq_len == self.cached_tokens.len()
                     {
@@ -120,10 +121,15 @@ impl ServerEngine {
                             self.prefix_lru.insert(outgoing);
                         }
                     }
-                    if let Ok(toks) = self
+                    let restored = self
                         .model
-                        .restore_kv_snapshot(&winning_snap, &mut self.kv_cache)
-                    {
+                        .restore_kv_snapshot(&winning_snap, &mut self.kv_cache);
+                    // Re-insert `winning_snap` by move when a slot is available (leaving the
+                    // outgoing cache intact when `max_slots == 1` since `winning_snap` is now live).
+                    if self.prefix_lru.len() < self.prefix_lru.max_slots() || restored.is_err() {
+                        self.prefix_lru.insert(winning_snap);
+                    }
+                    if let Ok(toks) = restored {
                         self.cached_tokens = toks;
                         return PrefixCacheStats {
                             reused_tokens: lru_common,

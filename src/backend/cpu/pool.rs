@@ -353,7 +353,9 @@ pub fn parallel_for<F: Fn(usize) + Sync>(num_tasks: usize, threads: usize, f: F)
     global_pool().parallel_for(num_tasks, threads, f);
 }
 
+/// Raw `*mut f32` wrapper for disjoint-slice writes across `parallel_for` workers.
 #[derive(Clone, Copy)]
 pub(super) struct SyncMutPtr(pub(super) *mut f32);
+// SAFETY: Callers guarantee every worker writes only to its own non-overlapping output index range.
 unsafe impl Send for SyncMutPtr {}
 unsafe impl Sync for SyncMutPtr {}

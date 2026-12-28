@@ -170,7 +170,11 @@ impl<'a> CudaSession<'a> {
                 *slot = Some(new_buf);
             }
         }
-        Ok((slot.as_ref().unwrap().ptr, realloc))
+        let ptr = slot
+            .as_ref()
+            .ok_or_else(|| Error::Backend("CUDA scratch slot missing after allocation".into()))?
+            .ptr;
+        Ok((ptr, realloc))
     }
 
     pub(crate) fn htod_f32(&mut self, dst: CUdeviceptr, src: &[f32]) -> Result<()> {

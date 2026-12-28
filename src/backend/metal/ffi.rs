@@ -62,17 +62,21 @@ impl Drop for AutoreleasePoolGuard<'_> {
 }
 
 unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Result<T> {
-    let cname = CString::new(name).unwrap();
+    let cname = CString::new(name)
+        .map_err(|e| Error::Backend(format!("invalid Metal/ObjC symbol name '{name}': {e}")))?;
     let ptr = dlsym(lib, cname.as_ptr());
     if ptr.is_null() {
         return Err(Error::Backend(format!("missing Metal/ObjC symbol {name}")));
     }
+    // SAFETY: `dlsym` returned a non-null symbol pointer matching the C ABI function pointer type `T`.
     Ok(std::mem::transmute_copy(&ptr))
 }
 
 unsafe fn open_first(names: &[&str]) -> Option<*mut c_void> {
     for &name in names {
-        let cs = CString::new(name).unwrap();
+        let Ok(cs) = CString::new(name) else {
+            continue;
+        };
         let h = dlopen(cs.as_ptr(), RTLD_NOW);
         if !h.is_null() {
             return Some(h);
@@ -94,8 +98,7 @@ impl ObjcFns {
             "/System/Library/Frameworks/Foundation.framework/Foundation",
             "Foundation.framework/Foundation",
         ]);
-        let msg_send_name = CString::new("objc_msgSend").unwrap();
-        let msg_send_ptr = dlsym(objc, msg_send_name.as_ptr());
+        let msg_send_ptr = dlsym(objc, c"objc_msgSend".as_ptr());
         if msg_send_ptr.is_null() {
             return Err(Error::Backend("missing objc_msgSend".into()));
         }
@@ -111,13 +114,17 @@ impl ObjcFns {
 
     #[inline]
     pub(super) unsafe fn sel(&self, name: &str) -> Sel {
-        let cs = CString::new(name).unwrap();
+        let Ok(cs) = CString::new(name) else {
+            return std::ptr::null_mut();
+        };
         (self.sel_registerName)(cs.as_ptr())
     }
 
     #[inline]
     pub(super) unsafe fn class(&self, name: &str) -> Class {
-        let cs = CString::new(name).unwrap();
+        let Ok(cs) = CString::new(name) else {
+            return std::ptr::null_mut();
+        };
         (self.objc_getClass)(cs.as_ptr())
     }
 
@@ -231,7 +238,9 @@ impl ObjcFns {
     pub(super) unsafe fn nsstring(&self, s: &str) -> Id {
         let cls = self.class("NSString");
         let sel = self.sel("stringWithUTF8String:");
-        let cs = CString::new(s).unwrap();
+        let Ok(cs) = CString::new(s) else {
+            return std::ptr::null_mut();
+        };
         self.msg1_ptr(cls, sel, cs.as_ptr() as *const c_void)
     }
 
@@ -265,6 +274,7 @@ pub(super) struct MetalContextHandle {
     pub(super) sel_contents: Sel,
 }
 
+// SAFETY: `MTLDevice` and `MTLCommandQueue` are thread-safe Objective-C objects retained by this handle.
 unsafe impl Send for MetalContextHandle {}
 unsafe impl Sync for MetalContextHandle {}
 
@@ -285,6 +295,8 @@ pub struct MetalBuffer {
     pub(super) capacity_bytes: usize,
 }
 
+// SAFETY: `MetalBuffer` retains its `MTLBuffer` and owning `MetalContextHandle`; mutable scratch
+// buffers are guarded by `MetalBackend::scratch` and weight buffers are immutable after upload.
 unsafe impl Send for MetalBuffer {}
 unsafe impl Sync for MetalBuffer {}
 

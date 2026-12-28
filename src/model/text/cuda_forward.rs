@@ -141,7 +141,9 @@ impl Gemma4TextModel {
         let mut any_kv_realloc = false;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if layer.self_attn.kv_source_layer.is_none() {
-                let kv = cache.layers[layer_idx].as_mut().unwrap();
+                let kv = cache.layers[layer_idx].as_mut().ok_or_else(|| {
+                    Error::Model(format!("layer {layer_idx} missing KV cache slot"))
+                })?;
                 let kv_dim = layer.self_attn.num_kv_heads * layer.self_attn.head_dim;
                 let (old_bytes, need_bytes, min_bytes) = if kv.ring_cap > 0 {
                     if past_len == 0 && seq_len > kv.ring_cap.saturating_sub(kv.sliding_window) {
@@ -287,7 +289,9 @@ impl Gemma4TextModel {
             let kv_layer_idx = match attn.kv_source_layer {
                 Some(src) => src,
                 None => {
-                    let kv = cache.layers[layer_idx].as_ref().unwrap();
+                    let kv = cache.layers[layer_idx].as_ref().ok_or_else(|| {
+                        Error::Model(format!("layer {layer_idx} missing KV cache slot"))
+                    })?;
                     let kv_ring_cap = kv.ring_cap;
                     let dst_k = kv
                         .gpu_k
@@ -369,7 +373,11 @@ impl Gemma4TextModel {
                 }
             };
 
-            let kv_src = cache.layers[kv_layer_idx].as_ref().unwrap();
+            let kv_src = cache.layers[kv_layer_idx].as_ref().ok_or_else(|| {
+                Error::Model(format!(
+                    "KV source layer {kv_layer_idx} missing KV cache slot"
+                ))
+            })?;
             let src_k_ptr = kv_src
                 .gpu_k
                 .as_ref()
@@ -917,7 +925,11 @@ impl Gemma4TextModel {
                 }
             }
 
-            sess.launch_graph(&cache.cuda_graph.as_ref().unwrap().0)?;
+            let (graph, _) = cache
+                .cuda_graph
+                .as_ref()
+                .ok_or_else(|| Error::Backend("CUDA graph missing after capture".into()))?;
+            sess.launch_graph(graph)?;
             for kv in cache.layers.iter_mut().flatten() {
                 kv.seq_len = past_len + 1;
             }

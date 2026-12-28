@@ -5,7 +5,7 @@
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{c_void, CStr};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
@@ -69,7 +69,7 @@ impl VulkanBackend {
         unsafe {
             let fns = VkFns::load()?;
 
-            let app_name = CString::new("gemma4-rs").unwrap();
+            let app_name = c"gemma4-rs";
             let app_info = VkApplicationInfo {
                 sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
                 pNext: ptr::null(),
@@ -494,7 +494,10 @@ impl VulkanBackend {
                 false,
             )?;
 
-            let _guard = self.dispatch_lock.lock().unwrap();
+            let _guard = self
+                .dispatch_lock
+                .lock()
+                .map_err(|_| Error::Backend("Vulkan dispatch mutex poisoned".into()))?;
             check_vk((self.fns.vkResetCommandBuffer)(self.cmd_buf, 0))?;
             let begin = VkCommandBufferBeginInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -633,11 +636,20 @@ impl VulkanBackend {
                 "unsupported GGML quantization type id {qtype_id} for Vulkan backend"
             )));
         }
-        let mut scratch = self.dispatch_lock.lock().unwrap();
+        let mut scratch = self
+            .dispatch_lock
+            .lock()
+            .map_err(|_| Error::Backend("Vulkan dispatch mutex poisoned".into()))?;
         let buf_a = self.ensure_scratch(&mut scratch.a, x.len())?.buffer;
-        let a_ptr = scratch.a.as_ref().unwrap().mapped;
-        let buf_c = self.ensure_scratch(&mut scratch.c, m * n)?.buffer;
-        let c_ptr = scratch.c.as_ref().unwrap().mapped;
+        let a_ptr = scratch
+            .a
+            .as_ref()
+            .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+            .mapped;
+        let (buf_c, c_ptr) = {
+            let b = self.ensure_scratch(&mut scratch.c, m * n)?;
+            (b.buffer, b.mapped)
+        };
 
         unsafe {
             ptr::copy_nonoverlapping(x.as_ptr(), a_ptr, x.len());
@@ -673,7 +685,8 @@ impl VulkanBackend {
         if realloc {
             *slot = Some(self.create_buffer(need.next_power_of_two())?);
         }
-        Ok(slot.as_ref().unwrap())
+        slot.as_ref()
+            .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -768,11 +781,20 @@ impl VulkanBackend {
         n: usize,
         k: usize,
     ) -> Result<Vec<f32>> {
-        let mut scratch = self.dispatch_lock.lock().unwrap();
+        let mut scratch = self
+            .dispatch_lock
+            .lock()
+            .map_err(|_| Error::Backend("Vulkan dispatch mutex poisoned".into()))?;
         let buf_a = self.ensure_scratch(&mut scratch.a, x.len())?.buffer;
-        let a_ptr = scratch.a.as_ref().unwrap().mapped;
-        let buf_c = self.ensure_scratch(&mut scratch.c, m * n)?.buffer;
-        let c_ptr = scratch.c.as_ref().unwrap().mapped;
+        let a_ptr = scratch
+            .a
+            .as_ref()
+            .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+            .mapped;
+        let (buf_c, c_ptr) = {
+            let b = self.ensure_scratch(&mut scratch.c, m * n)?;
+            (b.buffer, b.mapped)
+        };
 
         unsafe {
             ptr::copy_nonoverlapping(x.as_ptr(), a_ptr, x.len());
@@ -810,13 +832,26 @@ impl VulkanBackend {
         n: usize,
         k: usize,
     ) -> Result<Vec<f32>> {
-        let mut scratch = self.dispatch_lock.lock().unwrap();
+        let mut scratch = self
+            .dispatch_lock
+            .lock()
+            .map_err(|_| Error::Backend("Vulkan dispatch mutex poisoned".into()))?;
         let buf_a = self.ensure_scratch(&mut scratch.a, x.len())?.buffer;
-        let a_ptr = scratch.a.as_ref().unwrap().mapped;
+        let a_ptr = scratch
+            .a
+            .as_ref()
+            .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+            .mapped;
         let buf_b = self.ensure_scratch(&mut scratch.b, w.len())?.buffer;
-        let b_ptr = scratch.b.as_ref().unwrap().mapped;
-        let buf_c = self.ensure_scratch(&mut scratch.c, m * n)?.buffer;
-        let c_ptr = scratch.c.as_ref().unwrap().mapped;
+        let b_ptr = scratch
+            .b
+            .as_ref()
+            .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+            .mapped;
+        let (buf_c, c_ptr) = {
+            let b = self.ensure_scratch(&mut scratch.c, m * n)?;
+            (b.buffer, b.mapped)
+        };
 
         unsafe {
             ptr::copy_nonoverlapping(x.as_ptr(), a_ptr, x.len());
@@ -855,13 +890,28 @@ impl VulkanBackend {
         dim: usize,
         eps: f32,
     ) -> Result<Vec<f32>> {
-        let mut scratch = self.dispatch_lock.lock().unwrap();
+        let mut scratch = self
+            .dispatch_lock
+            .lock()
+            .map_err(|_| Error::Backend("Vulkan dispatch mutex poisoned".into()))?;
         let buf_a = self.ensure_scratch(&mut scratch.a, x.len())?.buffer;
-        let a_ptr = scratch.a.as_ref().unwrap().mapped;
+        let a_ptr = scratch
+            .a
+            .as_ref()
+            .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+            .mapped;
         let buf_b = self.ensure_scratch(&mut scratch.b, dim.max(4))?.buffer;
-        let b_ptr = scratch.b.as_ref().unwrap().mapped;
+        let b_ptr = scratch
+            .b
+            .as_ref()
+            .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+            .mapped;
         let buf_c = self.ensure_scratch(&mut scratch.c, x.len())?.buffer;
-        let c_ptr = scratch.c.as_ref().unwrap().mapped;
+        let c_ptr = scratch
+            .c
+            .as_ref()
+            .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+            .mapped;
 
         #[repr(C)]
         struct Pc {
@@ -894,13 +944,22 @@ impl VulkanBackend {
 
     pub fn geglu(&self, gate: &[f32], up: &[f32], is_silu: bool) -> Result<Vec<f32>> {
         let len = gate.len();
-        let mut scratch = self.dispatch_lock.lock().unwrap();
-        let buf_a = self.ensure_scratch(&mut scratch.a, len)?.buffer;
-        let a_ptr = scratch.a.as_ref().unwrap().mapped;
-        let buf_b = self.ensure_scratch(&mut scratch.b, len)?.buffer;
-        let b_ptr = scratch.b.as_ref().unwrap().mapped;
-        let buf_c = self.ensure_scratch(&mut scratch.c, len)?.buffer;
-        let c_ptr = scratch.c.as_ref().unwrap().mapped;
+        let mut scratch = self
+            .dispatch_lock
+            .lock()
+            .map_err(|_| Error::Backend("Vulkan dispatch mutex poisoned".into()))?;
+        let (buf_a, a_ptr) = {
+            let b = self.ensure_scratch(&mut scratch.a, len)?;
+            (b.buffer, b.mapped)
+        };
+        let (buf_b, b_ptr) = {
+            let b = self.ensure_scratch(&mut scratch.b, len)?;
+            (b.buffer, b.mapped)
+        };
+        let (buf_c, c_ptr) = {
+            let b = self.ensure_scratch(&mut scratch.c, len)?;
+            (b.buffer, b.mapped)
+        };
 
         let pc = [len as u32, if is_silu { 1u32 } else { 0u32 }];
         unsafe {
@@ -1088,9 +1147,16 @@ impl VulkanBackend {
             1
         };
 
-        let mut scratch = self.dispatch_lock.lock().unwrap();
+        let mut scratch = self
+            .dispatch_lock
+            .lock()
+            .map_err(|_| Error::Backend("Vulkan dispatch mutex poisoned".into()))?;
         let buf_q = self.ensure_scratch(&mut scratch.a, q.len().max(4))?.buffer;
-        let q_ptr = scratch.a.as_ref().unwrap().mapped;
+        let q_ptr = scratch
+            .a
+            .as_ref()
+            .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+            .mapped;
 
         #[repr(C)]
         struct GqaPc {
@@ -1127,7 +1193,11 @@ impl VulkanBackend {
                 let split_floats = num_heads * num_splits * (2 + head_dim);
                 let buf_sp = self.ensure_scratch(&mut scratch.b, split_floats)?.buffer;
                 let buf_o = self.ensure_scratch(&mut scratch.c, q.len().max(4))?.buffer;
-                let o_ptr = scratch.c.as_ref().unwrap().mapped;
+                let o_ptr = scratch
+                    .c
+                    .as_ref()
+                    .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+                    .mapped;
 
                 // Stage 1: Split-KV attention
                 self.dispatch_3buf(
@@ -1160,7 +1230,11 @@ impl VulkanBackend {
                 Ok(out)
             } else {
                 let buf_o = self.ensure_scratch(&mut scratch.c, q.len().max(4))?.buffer;
-                let o_ptr = scratch.c.as_ref().unwrap().mapped;
+                let o_ptr = scratch
+                    .c
+                    .as_ref()
+                    .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))?
+                    .mapped;
                 self.dispatch_3buf(
                     self.pl_gqa_attn,
                     buf_q,
@@ -1272,7 +1346,7 @@ unsafe fn create_pipeline(
         &mut layout,
     ))?;
 
-    let entry = CString::new("main").unwrap();
+    let entry = c"main";
     let cp_ci = VkComputePipelineCreateInfo {
         sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         pNext: ptr::null(),

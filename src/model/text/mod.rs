@@ -11,7 +11,7 @@ pub use kv_cache::{KvCache, KvSnapshot, LayerKvCache, LayerKvSnapshot, PrefixCac
 use crate::backend::cpu::{gelu_pytorch_tanh, silu, softmax_inplace};
 use crate::backend::cuda::{CUdeviceptr, CudaBuffer};
 use crate::backend::{Backend, WeightMatrix};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::config::{Gemma4TextConfig, RopeParams};
 
 /// 1D f32 parameter vector (RMSNorm weights, router scales, RoPE inv_freq) kept on host
@@ -160,7 +160,7 @@ impl Gemma4TextModel {
         seq_len: usize,
         cache: &mut KvCache,
         backend: &Backend,
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>> {
         if let Backend::Cuda(cu) = backend {
             match self.forward_cuda_hidden(
                 inputs_embeds,
@@ -170,13 +170,13 @@ impl Gemma4TextModel {
                 cache,
                 cu,
             ) {
-                Ok(out) => return out,
+                Ok(out) => return Ok(out),
                 Err(e) => {
                     if cache.seq_len > 0 {
-                        panic!(
+                        return Err(Error::Backend(format!(
                             "CUDA text_decoder failed with active GPU KV cache (seq_len={}): {e}",
                             cache.seq_len
-                        );
+                        )));
                     }
                     eprintln!("[CUDA fallback text_decoder]: {e}");
                 }
@@ -266,7 +266,7 @@ impl Gemma4TextModel {
                 vision_block_ids,
                 cache,
                 backend,
-            );
+            )?;
             let attn_normed = backend.rmsnorm(
                 &attn_out,
                 Some(layer.post_attention_layernorm.as_slice()),
@@ -359,18 +359,15 @@ impl Gemma4TextModel {
         }
 
         cache.seq_len += seq_len;
-        backend.rmsnorm(
+        Ok(backend.rmsnorm(
             &hidden_states,
             Some(self.norm.as_slice()),
             seq_len,
             hidden,
             eps,
-        )
+        ))
     }
 
-    /// Pre-allocate all CUDA scratch slots and non-shared KV buffers before launching kernels
-    /// (required for zero-allocation CUDA Graph capture and replay).
-    /// Returns `(scratch_ptrs, any_kv_reallocated)`.
     #[allow(clippy::too_many_arguments)]
     fn run_attention(
         &self,
@@ -384,7 +381,7 @@ impl Gemma4TextModel {
         vision_block_ids: Option<&[i32]>,
         cache: &mut KvCache,
         backend: &Backend,
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>> {
         let eps = self.config.rms_norm_eps;
         let head_dim = attn.head_dim;
         let num_heads = attn.num_heads;
@@ -403,11 +400,17 @@ impl Gemma4TextModel {
         let kv_layer_idx = match attn.kv_source_layer {
             Some(src) => src,
             None => {
-                let k_raw = backend.linear(x, attn.k_proj.as_ref().unwrap(), None, seq_len);
+                let k_proj = attn.k_proj.as_ref().ok_or_else(|| {
+                    Error::Model(format!("layer {layer_idx} missing k_proj weights"))
+                })?;
+                let k_raw = backend.linear(x, k_proj, None, seq_len);
                 let v_raw = if attn.use_k_eq_v {
                     k_raw.clone()
                 } else {
-                    backend.linear(x, attn.v_proj.as_ref().unwrap(), None, seq_len)
+                    let v_proj = attn.v_proj.as_ref().ok_or_else(|| {
+                        Error::Model(format!("layer {layer_idx} missing v_proj weights"))
+                    })?;
+                    backend.linear(x, v_proj, None, seq_len)
                 };
 
                 let mut k = backend.rmsnorm(
@@ -420,7 +423,9 @@ impl Gemma4TextModel {
                 apply_rope_inplace(&mut k, cos, sin, seq_len, num_kv_heads, head_dim);
                 let v = backend.rmsnorm(&v_raw, None, seq_len * num_kv_heads, head_dim, eps);
 
-                let kv = cache.layers[layer_idx].as_mut().unwrap();
+                let kv = cache.layers[layer_idx].as_mut().ok_or_else(|| {
+                    Error::Model(format!("layer {layer_idx} missing KV cache slot"))
+                })?;
                 let kv_dim = num_kv_heads * head_dim;
                 match backend {
                     Backend::Metal(mt) if head_dim <= 512 => {
@@ -440,20 +445,17 @@ impl Gemma4TextModel {
                                 512 * kv_dim * 2,
                             )
                         };
-                        mt.ensure_kv_buf(&mut kv.metal_k, old_bytes, need_bytes, min_bytes)
-                            .expect("Metal KV K buffer allocation failed");
-                        mt.ensure_kv_buf(&mut kv.metal_v, old_bytes, need_bytes, min_bytes)
-                            .expect("Metal KV V buffer allocation failed");
-                        mt.append_kv_f16(
-                            kv.metal_k.as_ref().unwrap(),
-                            kv.metal_v.as_ref().unwrap(),
-                            &k,
-                            &v,
-                            kv.seq_len,
-                            seq_len,
-                            kv_dim,
-                            kv.ring_cap,
-                        );
+                        mt.ensure_kv_buf(&mut kv.metal_k, old_bytes, need_bytes, min_bytes)?;
+                        mt.ensure_kv_buf(&mut kv.metal_v, old_bytes, need_bytes, min_bytes)?;
+                        let (mk, mv) = match (kv.metal_k.as_ref(), kv.metal_v.as_ref()) {
+                            (Some(mk), Some(mv)) => (mk, mv),
+                            _ => {
+                                return Err(Error::Backend(
+                                    "Metal KV buffer missing after allocation".into(),
+                                ))
+                            }
+                        };
+                        mt.append_kv_f16(mk, mv, &k, &v, kv.seq_len, seq_len, kv_dim, kv.ring_cap);
                         kv.seq_len += seq_len;
                     }
                     Backend::Vulkan(vk) if head_dim <= 512 && head_dim.is_multiple_of(2) => {
@@ -473,10 +475,12 @@ impl Gemma4TextModel {
                                 512 * kv_dim,
                             )
                         };
-                        vk.ensure_kv_buf(&mut kv.vk_kv, old_u32s, need_u32s, min_u32s)
-                            .expect("Vulkan KV buffer allocation failed");
+                        vk.ensure_kv_buf(&mut kv.vk_kv, old_u32s, need_u32s, min_u32s)?;
+                        let vk_kv = kv.vk_kv.as_ref().ok_or_else(|| {
+                            Error::Backend("Vulkan KV buffer missing after allocation".into())
+                        })?;
                         vk.append_kv_f16(
-                            kv.vk_kv.as_ref().unwrap(),
+                            vk_kv,
                             &k,
                             &v,
                             kv.seq_len,
@@ -495,7 +499,11 @@ impl Gemma4TextModel {
             }
         };
 
-        let kv = cache.layers[kv_layer_idx].as_ref().unwrap();
+        let kv = cache.layers[kv_layer_idx].as_ref().ok_or_else(|| {
+            Error::Model(format!(
+                "KV source layer {kv_layer_idx} missing KV cache slot"
+            ))
+        })?;
         let total_kv = kv.seq_len;
         let sliding_window = if attn.is_sliding {
             if self.config.is_bidirectional_encoder {
@@ -526,35 +534,32 @@ impl Gemma4TextModel {
             None
         };
 
-        let attn_out = match backend {
-            Backend::Metal(mt)
-                if head_dim <= 512 && kv.metal_k.is_some() && kv.metal_v.is_some() =>
-            {
-                mt.gqa_attention(
-                    &q,
-                    kv.metal_k.as_ref().unwrap(),
-                    kv.metal_v.as_ref().unwrap(),
-                    seq_len,
-                    past_len,
-                    total_kv,
-                    num_heads,
-                    num_kv_heads,
-                    head_dim,
-                    sliding_window,
-                    bidir_ids,
-                    kv.ring_cap,
-                )
-                .expect("Metal gqa_attention failed")
-            }
-            Backend::Vulkan(vk)
-                if head_dim <= 512
-                    && head_dim.is_multiple_of(2)
-                    && kv.vk_kv.is_some()
-                    && bidir_ids.is_none() =>
+        let attn_out = match (
+            backend,
+            kv.metal_k.as_ref(),
+            kv.metal_v.as_ref(),
+            kv.vk_kv.as_ref(),
+        ) {
+            (Backend::Metal(mt), Some(mk), Some(mv), _) if head_dim <= 512 => mt.gqa_attention(
+                &q,
+                mk,
+                mv,
+                seq_len,
+                past_len,
+                total_kv,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                sliding_window,
+                bidir_ids,
+                kv.ring_cap,
+            )?,
+            (Backend::Vulkan(vk), _, _, Some(vk_kv))
+                if head_dim <= 512 && head_dim.is_multiple_of(2) && bidir_ids.is_none() =>
             {
                 vk.gqa_attention(
                     &q,
-                    kv.vk_kv.as_ref().unwrap(),
+                    vk_kv,
                     seq_len,
                     past_len,
                     total_kv,
@@ -563,22 +568,16 @@ impl Gemma4TextModel {
                     head_dim,
                     sliding_window,
                     kv.ring_cap,
-                )
-                .expect("Vulkan gqa_attention failed")
+                )?
             }
-            Backend::Vulkan(vk) if kv.vk_kv.is_some() => {
+            (Backend::Vulkan(vk), _, _, Some(vk_kv)) => {
                 // Rare multimodal vision-bidirectional prefill on Vulkan: unpack F16 KV to F32 once for CPU bidir mask.
                 let stored_slots = if kv.ring_cap > 0 {
                     total_kv.min(kv.ring_cap)
                 } else {
                     total_kv
                 };
-                let (kb, vb) = vk.read_kv_f16_bytes(
-                    kv.vk_kv.as_ref().unwrap(),
-                    stored_slots,
-                    num_kv_heads,
-                    head_dim,
-                );
+                let (kb, vb) = vk.read_kv_f16_bytes(vk_kv, stored_slots, num_kv_heads, head_dim);
                 let k_f32: Vec<f32> = kb
                     .as_chunks::<2>()
                     .0
@@ -635,7 +634,7 @@ impl Gemma4TextModel {
             }
         };
 
-        backend.linear(&attn_out, &attn.o_proj, None, seq_len)
+        Ok(backend.linear(&attn_out, &attn.o_proj, None, seq_len))
     }
 
     #[allow(clippy::too_many_arguments)]
