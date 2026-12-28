@@ -763,10 +763,21 @@ impl<'a> CudaSession<'a> {
             &mut f16_u as *mut _ as *mut c_void,
             &mut ring_u as *mut _ as *mut c_void,
         ];
+        let (kernel_fn, kernel_name) = if out_kv_mode == 2 {
+            (
+                self.cu.fn_rmsnorm_rope_kv_q8_0,
+                "cuLaunchKernel(rmsnorm_rope_kv_q8_0)",
+            )
+        } else {
+            (
+                self.cu.fn_rmsnorm_rope_kv,
+                "cuLaunchKernel(rmsnorm_rope_kv_f32)",
+            )
+        };
         unsafe {
             check_cu(
                 (self.cu.fns.cuLaunchKernel)(
-                    self.cu.fn_rmsnorm_rope_kv,
+                    kernel_fn,
                     (seq_len * num_heads) as u32,
                     1,
                     1,
@@ -778,7 +789,7 @@ impl<'a> CudaSession<'a> {
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
-                "cuLaunchKernel(rmsnorm_rope_kv_f32)",
+                kernel_name,
             )
         }
     }
@@ -1095,10 +1106,21 @@ impl<'a> CudaSession<'a> {
                     &mut ring_u as *mut _ as *mut c_void,
                     &mut ns_u as *mut _ as *mut c_void,
                 ];
+                let (split_fn, split_name) = if kv_mode == 2 {
+                    (
+                        self.cu.fn_gqa_attn_split_q8_0,
+                        "cuLaunchKernel(gqa_attn_split_q8_0)",
+                    )
+                } else {
+                    (
+                        self.cu.fn_gqa_attn_split,
+                        "cuLaunchKernel(gqa_attn_split_f32)",
+                    )
+                };
                 unsafe {
                     check_cu(
                         (self.cu.fns.cuLaunchKernel)(
-                            self.cu.fn_gqa_attn_split,
+                            split_fn,
                             ns_u,
                             nh_u,
                             1,
@@ -1110,7 +1132,7 @@ impl<'a> CudaSession<'a> {
                             params1.as_mut_ptr(),
                             ptr::null_mut(),
                         ),
-                        "cuLaunchKernel(gqa_attn_split_f32)",
+                        split_name,
                     )?;
                 }
                 let mut oa = o_ptr;
@@ -1176,10 +1198,15 @@ impl<'a> CudaSession<'a> {
             &mut f16_u as *mut _ as *mut c_void,
             &mut ring_u as *mut _ as *mut c_void,
         ];
+        let (attn_fn, attn_name) = if kv_mode == 2 {
+            (self.cu.fn_gqa_attn_q8_0, "cuLaunchKernel(gqa_attn_q8_0)")
+        } else {
+            (self.cu.fn_gqa_attn, "cuLaunchKernel(gqa_attn_f32)")
+        };
         unsafe {
             check_cu(
                 (self.cu.fns.cuLaunchKernel)(
-                    self.cu.fn_gqa_attn,
+                    attn_fn,
                     sl_u,
                     nh_u,
                     1,
@@ -1191,7 +1218,7 @@ impl<'a> CudaSession<'a> {
                     params.as_mut_ptr(),
                     ptr::null_mut(),
                 ),
-                "cuLaunchKernel(gqa_attn_f32)",
+                attn_name,
             )
         }
     }

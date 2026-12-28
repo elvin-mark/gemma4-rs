@@ -1556,3 +1556,59 @@ pub(super) unsafe fn axpy_f32_q8_0_avx2_f16c(dst: &mut [f32], src: &[u8], scale:
         }
     }
 }
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,f16c")]
+pub(super) unsafe fn dequant_f16_slice_avx2_f16c(src: &[u16], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let n16 = n & !15;
+    let n8 = n & !7;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0;
+    while i < n16 {
+        let vh0 = _mm_loadu_si128(sp.add(i) as *const __m128i);
+        let vh1 = _mm_loadu_si128(sp.add(i + 8) as *const __m128i);
+        _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(vh0));
+        _mm256_storeu_ps(dp.add(i + 8), _mm256_cvtph_ps(vh1));
+        i += 16;
+    }
+    while i < n8 {
+        let vh = _mm_loadu_si128(sp.add(i) as *const __m128i);
+        _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(vh));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = f16_to_f32(*sp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,f16c")]
+pub(super) unsafe fn dequant_q8_0_slice_avx2_f16c(src: &[u8], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let nb = dst.len() / 32;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    for blk in 0..nb {
+        let blk_ptr = sp.add(blk * 34);
+        let d_bits = u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)]);
+        let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d_bits as i32)));
+        let vd = _mm256_set1_ps(d);
+        let qp = blk_ptr.add(2);
+        let out_p = dp.add(blk * 32);
+        for sub in 0..4 {
+            let q8 = _mm_loadl_epi64(qp.add(sub * 8) as *const __m128i);
+            let qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
+            _mm256_storeu_ps(out_p.add(sub * 8), _mm256_mul_ps(vd, qf));
+        }
+    }
+}

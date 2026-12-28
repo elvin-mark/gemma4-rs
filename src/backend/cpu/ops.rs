@@ -2,8 +2,9 @@
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::avx2::{
-    axpy_f32_avx2, axpy_f32_f16_avx2_f16c, axpy_f32_q8_0_avx2_f16c, dot_f32_avx2,
-    dot_f32_f16_avx2_f16c, dot_f32_q8_0_avx2_f16c, matvec_nt_avx2,
+    axpy_f32_avx2, axpy_f32_f16_avx2_f16c, axpy_f32_q8_0_avx2_f16c, dequant_f16_slice_avx2_f16c,
+    dequant_q8_0_slice_avx2_f16c, dot_f32_avx2, dot_f32_f16_avx2_f16c, dot_f32_q8_0_avx2_f16c,
+    matvec_nt_avx2,
 };
 #[cfg(target_arch = "aarch64")]
 use super::neon::{axpy_f32_neon, axpy_f32_q8_0_neon, dot_f32_neon, dot_f32_q8_0_neon};
@@ -321,6 +322,43 @@ pub fn quantize_row_q8_0_bytes(src: &[f32], dst: &mut [u8]) {
     }
 }
 
+#[inline]
+fn dequant_f16_slice(src: &[u16], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
+        // SAFETY: AVX2 + F16C checked.
+        unsafe { dequant_f16_slice_avx2_f16c(src, dst) };
+        return;
+    }
+    for (d, &h) in dst.iter_mut().zip(src.iter()) {
+        *d = f16_to_f32(h);
+    }
+}
+
+#[inline]
+fn dequant_q8_0_slice(src: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(dst.len() % 32, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 32) * 34);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
+        // SAFETY: AVX2 + F16C checked.
+        unsafe { dequant_q8_0_slice_avx2_f16c(src, dst) };
+        return;
+    }
+    for (d_blk, q_blk) in dst
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<34>().0.iter())
+    {
+        let scale = f16_to_f32(u16::from_le_bytes([q_blk[0], q_blk[1]]));
+        for (dv, &qb) in d_blk.iter_mut().zip(q_blk[2..].iter()) {
+            *dv = scale * (qb as i8 as f32);
+        }
+    }
+}
+
 /// Borrowed CPU KV cache view supporting F32, F16, and GGML Q8_0 storage.
 #[derive(Clone, Copy)]
 pub enum CpuKvRef<'a> {
@@ -330,6 +368,62 @@ pub enum CpuKvRef<'a> {
 }
 
 impl<'a> CpuKvRef<'a> {
+    /// Returns a zero-copy `f32` slice for `F32` KV, or dequantizes `F16`/`Q8_0` once into `scratch`
+    /// so all `kv_groups` query heads reuse the same L1-hot `f32` vector.
+    #[inline]
+    fn load_k_f32<'b>(
+        &'b self,
+        slot_head_idx: usize,
+        head_dim: usize,
+        scratch: &'b mut [f32],
+    ) -> &'b [f32] {
+        match *self {
+            CpuKvRef::F32(k, _) => {
+                let off = slot_head_idx * head_dim;
+                &k[off..off + head_dim]
+            }
+            CpuKvRef::F16(k, _) => {
+                let off = slot_head_idx * head_dim;
+                dequant_f16_slice(&k[off..off + head_dim], &mut scratch[..head_dim]);
+                &scratch[..head_dim]
+            }
+            CpuKvRef::Q8_0(k, _) => {
+                let row_bytes = (head_dim / 32) * 34;
+                let off = slot_head_idx * row_bytes;
+                dequant_q8_0_slice(&k[off..off + row_bytes], &mut scratch[..head_dim]);
+                &scratch[..head_dim]
+            }
+        }
+    }
+
+    /// Returns a zero-copy `f32` slice for `F32` KV, or dequantizes `F16`/`Q8_0` once into `scratch`
+    /// so all `kv_groups` query heads reuse the same L1-hot `f32` vector.
+    #[inline]
+    fn load_v_f32<'b>(
+        &'b self,
+        slot_head_idx: usize,
+        head_dim: usize,
+        scratch: &'b mut [f32],
+    ) -> &'b [f32] {
+        match *self {
+            CpuKvRef::F32(_, v) => {
+                let off = slot_head_idx * head_dim;
+                &v[off..off + head_dim]
+            }
+            CpuKvRef::F16(_, v) => {
+                let off = slot_head_idx * head_dim;
+                dequant_f16_slice(&v[off..off + head_dim], &mut scratch[..head_dim]);
+                &scratch[..head_dim]
+            }
+            CpuKvRef::Q8_0(_, v) => {
+                let row_bytes = (head_dim / 32) * 34;
+                let off = slot_head_idx * row_bytes;
+                dequant_q8_0_slice(&v[off..off + row_bytes], &mut scratch[..head_dim]);
+                &scratch[..head_dim]
+            }
+        }
+    }
+
     #[inline]
     fn dot_k(&self, q_vec: &[f32], slot_head_idx: usize, head_dim: usize) -> f32 {
         match *self {
@@ -562,12 +656,13 @@ pub fn causal_gqa_attention_kv(
             let mut l_acc = vec![0.0f32; kv_groups];
             let mut o_acc = vec![0.0f32; kv_groups * head_dim];
             let mut tile_scores = vec![0.0f32; kv_groups * TILE];
+            let mut kv_tmp = vec![0.0f32; head_dim];
 
             let mut t0 = s_start;
             while t0 < s_end {
                 let tlen = (s_end - t0).min(TILE);
 
-                // 1. Load each K vector once and dot with all `kv_groups` Q heads.
+                // 1. Load/dequantize each K vector once and dot with all `kv_groups` Q heads.
                 for ti in 0..tlen {
                     let ki = t0 + ti;
                     let slot = if kv_ring_cap > 0 {
@@ -576,10 +671,11 @@ pub fn causal_gqa_attention_kv(
                         ki
                     };
                     let slot_head = slot * num_kv_heads + kvh;
+                    let k_vec = kv_cache.load_k_f32(slot_head, head_dim, &mut kv_tmp);
                     for g in 0..kv_groups {
                         let h = h_base + g;
                         let q_vec = &q[h * head_dim..(h + 1) * head_dim];
-                        tile_scores[g * TILE + ti] = kv_cache.dot_k(q_vec, slot_head, head_dim);
+                        tile_scores[g * TILE + ti] = dot_f32(q_vec, k_vec);
                     }
                 }
 
@@ -614,8 +710,12 @@ pub fn causal_gqa_attention_kv(
                     m_acc[g] = new_m;
                 }
 
-                // 3. Load each V vector once and accumulate across all `kv_groups` Q heads.
+                // 3. Load/dequantize each V vector once and accumulate across all `kv_groups` Q heads.
                 for ti in 0..tlen {
+                    let any_nonzero = (0..kv_groups).any(|g| tile_scores[g * TILE + ti] != 0.0);
+                    if !any_nonzero {
+                        continue;
+                    }
                     let ki = t0 + ti;
                     let slot = if kv_ring_cap > 0 {
                         ki % kv_ring_cap
@@ -623,15 +723,11 @@ pub fn causal_gqa_attention_kv(
                         ki
                     };
                     let slot_head = slot * num_kv_heads + kvh;
+                    let v_vec = kv_cache.load_v_f32(slot_head, head_dim, &mut kv_tmp);
                     for g in 0..kv_groups {
                         let w = tile_scores[g * TILE + ti];
                         if w != 0.0 {
-                            kv_cache.axpy_v(
-                                &mut o_acc[g * head_dim..(g + 1) * head_dim],
-                                slot_head,
-                                head_dim,
-                                w,
-                            );
+                            axpy_f32(&mut o_acc[g * head_dim..(g + 1) * head_dim], v_vec, w);
                         }
                     }
                 }

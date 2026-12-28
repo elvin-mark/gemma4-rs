@@ -94,6 +94,7 @@ pub struct CudaBackend {
     pub(super) fn_rmsnorm: CUfunction,
     pub(super) fn_rmsnorm_residual_add: CUfunction,
     pub(super) fn_rmsnorm_rope_kv: CUfunction,
+    pub(super) fn_rmsnorm_rope_kv_q8_0: CUfunction,
     pub(super) fn_geglu: CUfunction,
     pub(super) fn_vision_attn: CUfunction,
     pub(super) fn_moe_gate_up_geglu: CUfunction,
@@ -104,7 +105,9 @@ pub struct CudaBackend {
     pub(super) fn_moe_down_reduce_dp4a: CUfunction,
     pub(super) fn_rope_inplace: CUfunction,
     pub(super) fn_gqa_attn: CUfunction,
+    pub(super) fn_gqa_attn_q8_0: CUfunction,
     pub(super) fn_gqa_attn_split: CUfunction,
+    pub(super) fn_gqa_attn_split_q8_0: CUfunction,
     pub(super) fn_gqa_attn_reduce: CUfunction,
     pub(super) fn_residual_add: CUfunction,
     pub(super) fn_scale_inplace: CUfunction,
@@ -204,6 +207,7 @@ impl CudaBackend {
             let fn_rmsnorm = get_fn("rmsnorm_f32")?;
             let fn_rmsnorm_residual_add = get_fn("rmsnorm_residual_add_f32")?;
             let fn_rmsnorm_rope_kv = get_fn("rmsnorm_rope_kv_f32")?;
+            let fn_rmsnorm_rope_kv_q8_0 = get_fn("rmsnorm_rope_kv_q8_0")?;
             let fn_geglu = get_fn("geglu_f32")?;
             let fn_vision_attn = get_fn("vision_attn_f32")?;
             let fn_moe_gate_up_geglu = get_fn("moe_gate_up_geglu_quant")?;
@@ -214,7 +218,9 @@ impl CudaBackend {
             let fn_moe_down_reduce_dp4a = get_fn("moe_down_reduce_dp4a")?;
             let fn_rope_inplace = get_fn("rope_inplace_f32")?;
             let fn_gqa_attn = get_fn("gqa_attn_f32")?;
+            let fn_gqa_attn_q8_0 = get_fn("gqa_attn_q8_0")?;
             let fn_gqa_attn_split = get_fn("gqa_attn_split_f32")?;
+            let fn_gqa_attn_split_q8_0 = get_fn("gqa_attn_split_q8_0")?;
             let fn_gqa_attn_reduce = get_fn("gqa_attn_reduce_f32")?;
             let fn_residual_add = get_fn("residual_add_f32")?;
             let fn_scale_inplace = get_fn("scale_inplace_f32")?;
@@ -281,6 +287,7 @@ impl CudaBackend {
                 fn_rmsnorm,
                 fn_rmsnorm_residual_add,
                 fn_rmsnorm_rope_kv,
+                fn_rmsnorm_rope_kv_q8_0,
                 fn_geglu,
                 fn_vision_attn,
                 fn_moe_gate_up_geglu,
@@ -291,7 +298,9 @@ impl CudaBackend {
                 fn_moe_down_reduce_dp4a,
                 fn_rope_inplace,
                 fn_gqa_attn,
+                fn_gqa_attn_q8_0,
                 fn_gqa_attn_split,
+                fn_gqa_attn_split_q8_0,
                 fn_gqa_attn_reduce,
                 fn_residual_add,
                 fn_scale_inplace,
