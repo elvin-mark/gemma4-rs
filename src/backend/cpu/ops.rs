@@ -1,0 +1,626 @@
+//! F32 GEMV/GEMM, vector primitives, norms, activations, and GQA/Vision attention.
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use super::avx2::{axpy_f32_avx2, dot_f32_avx2, matvec_nt_avx2};
+#[cfg(target_arch = "aarch64")]
+use super::neon::{axpy_f32_neon, dot_f32_neon};
+use super::pool::{parallel_for, SyncMutPtr};
+
+// ============================================================================
+// F32 GEMV / GEMM (AVX2+FMA + Persistent ThreadPool)
+// ============================================================================
+
+/// Compute `C[m, n] = A[m, k] * B[n, k]^T` (row-major).
+pub fn matmul_nt(
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    num_threads: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; m * n];
+    if m == 0 || n == 0 || k == 0 {
+        return out;
+    }
+
+    let work = m * n * k;
+    let threads = if work >= 32_768 && num_threads > 1 {
+        num_threads.min(if m >= 4 { m } else { n })
+    } else {
+        1
+    };
+
+    if threads <= 1 {
+        matmul_nt_range(a, b, &mut out, m, n, k, 0, n);
+        return out;
+    }
+
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+
+    if m >= threads {
+        let num_chunks = (threads * 2).min(m);
+        let rows_per_chunk = m.div_ceil(num_chunks);
+        parallel_for(num_chunks, threads, |chunk_idx| {
+            let row_start = chunk_idx * rows_per_chunk;
+            if row_start >= m {
+                return;
+            }
+            let take = rows_per_chunk.min(m - row_start);
+            let a_chunk = &a[row_start * k..(row_start + take) * k];
+            let ptr = out_ptr;
+            // SAFETY: Disjoint row ranges in `out`.
+            let out_chunk =
+                unsafe { std::slice::from_raw_parts_mut(ptr.0.add(row_start * n), take * n) };
+            matmul_nt_range(a_chunk, b, out_chunk, take, n, k, 0, n);
+        });
+    } else if m == 1 {
+        let num_chunks = (threads * 4).min(n.div_ceil(16)).max(threads).min(n);
+        let cols_per_chunk = n.div_ceil(num_chunks);
+        parallel_for(num_chunks, threads, |chunk_idx| {
+            let col_start = chunk_idx * cols_per_chunk;
+            if col_start >= n {
+                return;
+            }
+            let take = cols_per_chunk.min(n - col_start);
+            let b_chunk = &b[col_start * k..(col_start + take) * k];
+            let ptr = out_ptr;
+            // SAFETY: Disjoint column ranges in `out`.
+            let out_chunk = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(col_start), take) };
+            matvec_nt(a, b_chunk, out_chunk, take, k);
+        });
+    } else {
+        // Small m > 1 (e.g. MTP verification m=5): parallelize over columns N so all threads stay busy
+        let num_chunks = (threads * 4).min(n.div_ceil(16)).max(threads).min(n);
+        let cols_per_chunk = n.div_ceil(num_chunks);
+        parallel_for(num_chunks, threads, |chunk_idx| {
+            let col_start = chunk_idx * cols_per_chunk;
+            if col_start >= n {
+                return;
+            }
+            let col_end = (col_start + cols_per_chunk).min(n);
+            let ptr = out_ptr;
+            // SAFETY: Disjoint column ranges `[col_start..col_end)` per chunk.
+            unsafe {
+                for r in 0..m {
+                    let a_row = &a[r * k..(r + 1) * k];
+                    let out_slice = std::slice::from_raw_parts_mut(
+                        ptr.0.add(r * n + col_start),
+                        col_end - col_start,
+                    );
+                    let b_slice = &b[col_start * k..col_end * k];
+                    matvec_nt(a_row, b_slice, out_slice, col_end - col_start, k);
+                }
+            }
+        });
+    }
+
+    out
+}
+
+fn matvec_nt(x: &[f32], w: &[f32], out: &mut [f32], n: usize, k: usize) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA were just verified via runtime detection.
+        unsafe {
+            matvec_nt_avx2(x, w, out, n, k);
+        }
+        return;
+    }
+
+    for row in 0..n {
+        let w_row = &w[row * k..(row + 1) * k];
+        let mut sum = 0.0f32;
+        for i in 0..k {
+            sum += x[i] * w_row[i];
+        }
+        out[row] = sum;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmul_nt_range(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    col_start: usize,
+    col_end: usize,
+) {
+    for r in 0..m {
+        let a_row = &a[r * k..(r + 1) * k];
+        let out_row = &mut out[r * n + col_start..r * n + col_end];
+        let b_slice = &b[col_start * k..col_end * k];
+        matvec_nt(a_row, b_slice, out_row, col_end - col_start, k);
+    }
+}
+
+/// Fast SIMD dot product for attention score computation.
+#[inline]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 + FMA checked.
+        return unsafe { dot_f32_avx2(a, b) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets (Apple Silicon, ARM64 Linux).
+        return unsafe { dot_f32_neon(a, b) };
+    }
+    #[allow(unreachable_code)]
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+/// Fast SIMD `dst[i] += scale * src[i]` (used in attention value accumulation).
+#[inline]
+pub fn axpy_f32(dst: &mut [f32], src: &[f32], scale: f32) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 + FMA checked.
+        unsafe {
+            axpy_f32_avx2(dst, src, scale);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe {
+            axpy_f32_neon(dst, src, scale);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += scale * s;
+    }
+}
+
+/// Exact Gemma4RMSNorm: `x * pow(mean(x^2) + eps, -0.5) * weight` (weight is plain `w`, NOT `1 + w`!).
+pub fn rmsnorm(x: &[f32], weight: Option<&[f32]>, rows: usize, dim: usize, eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * dim];
+    for r in 0..rows {
+        let row = &x[r * dim..(r + 1) * dim];
+        let dst = &mut out[r * dim..(r + 1) * dim];
+        let sum_sq = dot_f32(row, row);
+        let inv_rms = (sum_sq / dim as f32 + eps).powf(-0.5);
+        if let Some(w) = weight {
+            for i in 0..dim {
+                dst[i] = row[i] * inv_rms * w[i];
+            }
+        } else {
+            for i in 0..dim {
+                dst[i] = row[i] * inv_rms;
+            }
+        }
+    }
+    out
+}
+
+/// LayerNorm without bias (used in Gemma 4 Audio SubSampleConvProjectionLayer).
+pub fn layernorm_no_bias(x: &[f32], weight: &[f32], rows: usize, dim: usize, eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * dim];
+    for r in 0..rows {
+        let row = &x[r * dim..(r + 1) * dim];
+        let dst = &mut out[r * dim..(r + 1) * dim];
+        let mean = row.iter().sum::<f32>() / dim as f32;
+        let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
+        let inv_std = (var + eps).powf(-0.5);
+        for i in 0..dim {
+            dst[i] = (row[i] - mean) * inv_std * weight[i];
+        }
+    }
+    out
+}
+
+#[inline]
+pub fn gelu_pytorch_tanh(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044715 * x * x * x)).tanh())
+}
+
+#[inline]
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+pub fn geglu(gate: &[f32], up: &[f32], is_silu: bool) -> Vec<f32> {
+    if is_silu {
+        gate.iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| silu(g) * u)
+            .collect()
+    } else {
+        gate.iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| gelu_pytorch_tanh(g) * u)
+            .collect()
+    }
+}
+
+pub fn softmax_inplace(logits: &mut [f32]) {
+    if logits.is_empty() {
+        return;
+    }
+    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for v in logits.iter_mut() {
+        let e = (*v - max_val).exp();
+        *v = e;
+        sum += e;
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for v in logits.iter_mut() {
+            *v *= inv;
+        }
+    }
+}
+
+/// Multi-threaded causal / sliding-window / vision-bidirectional GQA attention (`scaling = 1.0`).
+///
+/// For single-token decode (`seq_len == 1 && vision_block_ids.is_none()`), uses tiled
+/// Split-KV FlashDecoding grouped by KV head: each K/V vector is loaded once for all
+/// `kv_groups` query heads sharing that KV head (cutting RAM bandwidth by `kv_groups`x)
+/// and long KV histories are split across all available CPU threads.
+#[allow(clippy::too_many_arguments)]
+pub fn causal_gqa_attention(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    seq_len: usize,
+    past_len: usize,
+    total_kv: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    sliding_window: Option<usize>,
+    vision_block_ids: Option<&[i32]>,
+    kv_ring_cap: usize,
+    num_threads: usize,
+) -> Vec<f32> {
+    let kv_groups = num_heads / num_kv_heads;
+    let mut attn_out = vec![0.0f32; seq_len * num_heads * head_dim];
+    let use_vision_bidir = vision_block_ids.is_some();
+
+    // Fast path: single-token causal/sliding decode with Split-KV + GQA KV-head grouping.
+    if seq_len == 1 && !use_vision_bidir {
+        let q_pos = past_len;
+        let ki_end = (q_pos + 1).min(total_kv);
+        let ki_start = match sliding_window {
+            Some(w) if q_pos + 1 > w => q_pos + 1 - w,
+            _ => 0,
+        };
+        let kv_len = ki_end.saturating_sub(ki_start);
+        if kv_len == 0 {
+            return attn_out;
+        }
+
+        const TILE: usize = 64;
+        let max_splits = (kv_len / 64).clamp(1, 32);
+        let num_splits = if num_threads > 1 && kv_len >= 128 {
+            num_threads.div_ceil(num_kv_heads).min(max_splits).max(1)
+        } else {
+            1
+        };
+
+        let total_tasks = num_kv_heads * num_splits;
+        let threads = if kv_len * num_heads * head_dim >= 32_768 && num_threads > 1 {
+            num_threads.min(total_tasks)
+        } else {
+            1
+        };
+
+        // Per-(split, head) partial accumulators: m, l, and O[head_dim].
+        let mut split_m = vec![f32::NEG_INFINITY; num_splits * num_heads];
+        let mut split_l = vec![0.0f32; num_splits * num_heads];
+        let mut split_o = vec![0.0f32; num_splits * num_heads * head_dim];
+
+        let m_ptr = SyncMutPtr(split_m.as_mut_ptr());
+        let l_ptr = SyncMutPtr(split_l.as_mut_ptr());
+        let o_ptr = SyncMutPtr(split_o.as_mut_ptr());
+
+        let chunk = kv_len.div_ceil(num_splits);
+        parallel_for(total_tasks, threads, |task| {
+            let kvh = task / num_splits;
+            let sp = task % num_splits;
+            let s_start = ki_start + sp * chunk;
+            let s_end = (s_start + chunk).min(ki_end);
+            if s_start >= s_end {
+                return;
+            }
+            let h_base = kvh * kv_groups;
+
+            let mut m_acc = vec![f32::NEG_INFINITY; kv_groups];
+            let mut l_acc = vec![0.0f32; kv_groups];
+            let mut o_acc = vec![0.0f32; kv_groups * head_dim];
+            let mut tile_scores = vec![0.0f32; kv_groups * TILE];
+
+            let mut t0 = s_start;
+            while t0 < s_end {
+                let tlen = (s_end - t0).min(TILE);
+
+                // 1. Load each K vector once and dot with all `kv_groups` Q heads.
+                for ti in 0..tlen {
+                    let ki = t0 + ti;
+                    let slot = if kv_ring_cap > 0 {
+                        ki % kv_ring_cap
+                    } else {
+                        ki
+                    };
+                    let k_off = (slot * num_kv_heads + kvh) * head_dim;
+                    let k_vec = &k_cache[k_off..k_off + head_dim];
+                    for g in 0..kv_groups {
+                        let h = h_base + g;
+                        let q_vec = &q[h * head_dim..(h + 1) * head_dim];
+                        tile_scores[g * TILE + ti] = dot_f32(q_vec, k_vec);
+                    }
+                }
+
+                // 2. Online softmax update once per tile (not per token).
+                for g in 0..kv_groups {
+                    let sc = &mut tile_scores[g * TILE..g * TILE + tlen];
+                    let mut tmax = f32::NEG_INFINITY;
+                    for &s in sc.iter() {
+                        if s > tmax {
+                            tmax = s;
+                        }
+                    }
+                    let new_m = m_acc[g].max(tmax);
+                    let exp_old = if l_acc[g] > 0.0 {
+                        (m_acc[g] - new_m).exp()
+                    } else {
+                        0.0
+                    };
+                    if exp_old != 1.0 && l_acc[g] > 0.0 {
+                        let o_slice = &mut o_acc[g * head_dim..(g + 1) * head_dim];
+                        for x in o_slice.iter_mut() {
+                            *x *= exp_old;
+                        }
+                    }
+                    let mut tile_l = 0.0f32;
+                    for s in sc.iter_mut() {
+                        let w = (*s - new_m).exp();
+                        *s = w;
+                        tile_l += w;
+                    }
+                    l_acc[g] = l_acc[g] * exp_old + tile_l;
+                    m_acc[g] = new_m;
+                }
+
+                // 3. Load each V vector once and accumulate across all `kv_groups` Q heads.
+                for ti in 0..tlen {
+                    let ki = t0 + ti;
+                    let slot = if kv_ring_cap > 0 {
+                        ki % kv_ring_cap
+                    } else {
+                        ki
+                    };
+                    let v_off = (slot * num_kv_heads + kvh) * head_dim;
+                    let v_vec = &v_cache[v_off..v_off + head_dim];
+                    for g in 0..kv_groups {
+                        let w = tile_scores[g * TILE + ti];
+                        if w != 0.0 {
+                            axpy_f32(&mut o_acc[g * head_dim..(g + 1) * head_dim], v_vec, w);
+                        }
+                    }
+                }
+
+                t0 += tlen;
+            }
+
+            // SAFETY: Each `(sp, h_base + g)` is owned exclusively by this `(kvh, sp)` task.
+            let mp = m_ptr;
+            let lp = l_ptr;
+            let op = o_ptr;
+            for g in 0..kv_groups {
+                let h = h_base + g;
+                let idx = sp * num_heads + h;
+                unsafe {
+                    *mp.0.add(idx) = m_acc[g];
+                    *lp.0.add(idx) = l_acc[g];
+                    std::ptr::copy_nonoverlapping(
+                        o_acc.as_ptr().add(g * head_dim),
+                        op.0.add(idx * head_dim),
+                        head_dim,
+                    );
+                }
+            }
+        });
+
+        // Combine splits per head via exact log-sum-exp.
+        for h in 0..num_heads {
+            let mut g_m = f32::NEG_INFINITY;
+            for sp in 0..num_splits {
+                let idx = sp * num_heads + h;
+                if split_l[idx] > 0.0 && split_m[idx] > g_m {
+                    g_m = split_m[idx];
+                }
+            }
+            let o_dst = &mut attn_out[h * head_dim..(h + 1) * head_dim];
+            let mut g_l = 0.0f32;
+            for sp in 0..num_splits {
+                let idx = sp * num_heads + h;
+                let sl = split_l[idx];
+                if sl > 0.0 {
+                    let alpha = (split_m[idx] - g_m).exp();
+                    g_l += sl * alpha;
+                    let o_src = &split_o[idx * head_dim..(idx + 1) * head_dim];
+                    axpy_f32(o_dst, o_src, alpha);
+                }
+            }
+            if g_l > 0.0 {
+                let inv_l = 1.0 / g_l;
+                for x in o_dst.iter_mut() {
+                    *x *= inv_l;
+                }
+            }
+        }
+        return attn_out;
+    }
+
+    let work = seq_len * total_kv * num_heads * head_dim;
+    let threads = if work >= 65_536 && num_threads > 1 {
+        num_threads.min(num_heads)
+    } else {
+        1
+    };
+    let out_ptr = SyncMutPtr(attn_out.as_mut_ptr());
+
+    parallel_for(num_heads, threads, |h| {
+        let kvh = h / kv_groups;
+        let mut scores = vec![0.0f32; total_kv];
+        let ptr = out_ptr;
+        for qi in 0..seq_len {
+            let q_pos = past_len + qi;
+            let q_vec = &q[(qi * num_heads + h) * head_dim..(qi * num_heads + h + 1) * head_dim];
+
+            let (ki_start, ki_end) = if use_vision_bidir {
+                (0usize, total_kv)
+            } else {
+                let end = (q_pos + 1).min(total_kv);
+                let start = match sliding_window {
+                    Some(w) if q_pos + 1 > w => q_pos + 1 - w,
+                    _ => 0,
+                };
+                (start, end)
+            };
+
+            if use_vision_bidir {
+                let bids = vision_block_ids.unwrap();
+                for ki in 0..total_kv {
+                    let causal = ki <= q_pos;
+                    let same_block =
+                        bids[qi] >= 0 && ki >= past_len && bids[qi] == bids[ki - past_len];
+                    let in_win = match sliding_window {
+                        Some(w) => q_pos.abs_diff(ki) < w,
+                        None => true,
+                    };
+                    if (causal || same_block) && in_win {
+                        let slot = if kv_ring_cap > 0 {
+                            ki % kv_ring_cap
+                        } else {
+                            ki
+                        };
+                        let k_vec = &k_cache[(slot * num_kv_heads + kvh) * head_dim
+                            ..(slot * num_kv_heads + kvh + 1) * head_dim];
+                        scores[ki] = dot_f32(q_vec, k_vec);
+                    } else {
+                        scores[ki] = f32::NEG_INFINITY;
+                    }
+                }
+                softmax_inplace(&mut scores);
+            } else {
+                for (ki, score) in scores.iter_mut().enumerate().take(ki_end).skip(ki_start) {
+                    let slot = if kv_ring_cap > 0 {
+                        ki % kv_ring_cap
+                    } else {
+                        ki
+                    };
+                    let k_vec = &k_cache[(slot * num_kv_heads + kvh) * head_dim
+                        ..(slot * num_kv_heads + kvh + 1) * head_dim];
+                    *score = dot_f32(q_vec, k_vec);
+                }
+                softmax_inplace(&mut scores[ki_start..ki_end]);
+            }
+
+            // SAFETY: Each `h` owns disjoint `(qi * num_heads + h) * head_dim` slices in `attn_out`.
+            let o_vec = unsafe {
+                std::slice::from_raw_parts_mut(ptr.0.add((qi * num_heads + h) * head_dim), head_dim)
+            };
+            for (ki, &w) in scores.iter().enumerate().take(ki_end).skip(ki_start) {
+                if w == 0.0 {
+                    continue;
+                }
+                let slot = if kv_ring_cap > 0 {
+                    ki % kv_ring_cap
+                } else {
+                    ki
+                };
+                let v_vec = &v_cache[(slot * num_kv_heads + kvh) * head_dim
+                    ..(slot * num_kv_heads + kvh + 1) * head_dim];
+                axpy_f32(o_vec, v_vec, w);
+            }
+        }
+    });
+
+    attn_out
+}
+
+/// Multi-threaded bidirectional vision self-attention (`scaling = 1.0`), skipping padding patches.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    padding_positions: &[bool],
+    num_patches: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    num_threads: usize,
+) -> Vec<f32> {
+    let kv_groups = num_heads / num_kv_heads;
+    let valid_keys: Vec<usize> = (0..num_patches)
+        .filter(|&ki| !padding_positions[ki])
+        .collect();
+    let row_stride = num_heads * head_dim;
+    let mut attn_out = vec![0.0f32; num_patches * row_stride];
+    if valid_keys.is_empty() {
+        return attn_out;
+    }
+
+    let threads = num_threads.max(1).min(num_patches.max(1));
+    let num_chunks = (threads * 2).min(num_patches);
+    let chunk_patches = num_patches.div_ceil(num_chunks);
+    let out_ptr = SyncMutPtr(attn_out.as_mut_ptr());
+
+    parallel_for(num_chunks, threads, |chunk_idx| {
+        let qi_start = chunk_idx * chunk_patches;
+        if qi_start >= num_patches {
+            return;
+        }
+        let chunk_len = chunk_patches.min(num_patches - qi_start);
+        let ptr = out_ptr;
+        // SAFETY: Disjoint patch ranges `[qi_start..qi_start + chunk_len)`.
+        let out_chunk = unsafe {
+            std::slice::from_raw_parts_mut(ptr.0.add(qi_start * row_stride), chunk_len * row_stride)
+        };
+        let mut scores = vec![0.0f32; valid_keys.len()];
+        for local_qi in 0..chunk_len {
+            let qi = qi_start + local_qi;
+            if padding_positions[qi] {
+                continue;
+            }
+            for h in 0..num_heads {
+                let kvh = h / kv_groups;
+                let q_vec =
+                    &q[(qi * num_heads + h) * head_dim..(qi * num_heads + h + 1) * head_dim];
+                for (idx, &ki) in valid_keys.iter().enumerate() {
+                    let k_vec = &k[(ki * num_kv_heads + kvh) * head_dim
+                        ..(ki * num_kv_heads + kvh + 1) * head_dim];
+                    scores[idx] = dot_f32(q_vec, k_vec);
+                }
+                softmax_inplace(&mut scores);
+                let o_vec = &mut out_chunk[local_qi * row_stride + h * head_dim
+                    ..local_qi * row_stride + (h + 1) * head_dim];
+                for (idx, &ki) in valid_keys.iter().enumerate() {
+                    let w = scores[idx];
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let v_vec = &v[(ki * num_kv_heads + kvh) * head_dim
+                        ..(ki * num_kv_heads + kvh + 1) * head_dim];
+                    axpy_f32(o_vec, v_vec, w);
+                }
+            }
+        }
+    });
+
+    attn_out
+}
