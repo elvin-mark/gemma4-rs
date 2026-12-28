@@ -4,7 +4,7 @@
 /// E2B-style SafeTensors model in `temp_dir` so KV/prefix-LRU tests always run on clean checkouts.
 pub fn get_or_synthesize_e2b_model(tag: &str) -> (std::path::PathBuf, bool) {
     let existing = std::path::PathBuf::from("dummy_models/dummy_gemma4_e2b");
-    if existing.exists() {
+    if existing.exists() && std::env::var_os("GEMMA4_FORCE_SYNTHETIC_TEST").is_none() {
         return (existing, false);
     }
     let dir = std::env::temp_dir().join(format!("gemma4_ci_e2b_{tag}_{}", std::process::id()));
@@ -34,7 +34,7 @@ pub fn get_or_synthesize_e2b_model(tag: &str) -> (std::path::PathBuf, bool) {
             "max_position_embeddings": 1024,
             "num_kv_shared_layers": {shared_kv},
             "use_double_wide_mlp": true,
-            "layer_types": ["sliding_attention", "sliding_attention", "full_attention", "full_attention"],
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
             "rope_parameters": {{
               "sliding_attention": {{"rope_type": "default", "rope_theta": 10000.0}},
               "full_attention": {{"rope_type": "proportional", "rope_theta": 1000000.0, "partial_rotary_factor": 0.25}}
@@ -78,7 +78,7 @@ pub fn get_or_synthesize_e2b_model(tag: &str) -> (std::path::PathBuf, bool) {
     ));
     for l in 0..num_layers {
         let lp = format!("{p}.layers.{l}");
-        let is_full = l >= 2;
+        let is_full = l % 2 == 1;
         let is_shared = l >= num_layers - shared_kv;
         let lhd = if is_full { ghd } else { hd };
         let l_inter = if is_shared { inter * 2 } else { inter };

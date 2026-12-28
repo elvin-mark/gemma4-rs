@@ -114,8 +114,18 @@ fn ctx_size_guardrail_and_ring_cache_truncation_work() {
 
     // Verify sliding-window ring buffer is configured on sliding layers and linear on full layers
     let mut cache = model.new_cache();
-    let sliding_layer = cache.layers[0].as_ref().unwrap();
-    let full_layer = cache.layers[2].as_ref().unwrap();
+    let sliding_layer = cache
+        .layers
+        .iter()
+        .flatten()
+        .find(|l| l.sliding_window > 0)
+        .expect("expected at least one non-shared sliding layer");
+    let full_layer = cache
+        .layers
+        .iter()
+        .flatten()
+        .find(|l| l.sliding_window == 0)
+        .expect("expected at least one non-shared full-attention layer");
     assert!(sliding_layer.ring_cap > sliding_layer.sliding_window);
     assert_eq!(full_layer.ring_cap, 0);
 
