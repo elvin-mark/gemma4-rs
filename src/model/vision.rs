@@ -698,3 +698,45 @@ fn apply_2d_rope_inplace(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clippable_linear_clamps_inputs_and_outputs() {
+        let backend = Backend::Cpu { num_threads: 1 };
+        // 2x2 identity * 2.0
+        let w = WeightMatrix::new(2, 2, vec![2.0, 0.0, 0.0, 2.0], &backend).unwrap();
+        let layer = ClippableLinear {
+            weight: w,
+            clip_bounds: Some((-1.0, 1.0, -1.5, 1.5)),
+        };
+        // Input [5.0, -0.25] -> clamped to [1.0, -0.25] -> *2 = [2.0, -0.5] -> clamped to [1.5, -0.5]
+        let out = layer.forward(&[5.0, -0.25], 1, &backend);
+        assert!((out[0] - 1.5).abs() < 1e-6);
+        assert!((out[1] - (-0.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_2d_rope_inplace_preserves_each_spatial_half_norm() {
+        // head_dim = 8 -> x-half [0..4] (quarter=2), y-half [4..8] (quarter=2)
+        let theta_x = 0.7f32;
+        let theta_y = 1.3f32;
+        let (sx, cx) = theta_x.sin_cos();
+        let (sy, cy) = theta_y.sin_cos();
+        let cos = vec![cx, cx, cx, cx, cy, cy, cy, cy];
+        let sin = vec![sx, sx, sx, sx, sy, sy, sy, sy];
+
+        let orig = vec![1.0f32, 2.0, -0.5, 0.25, -1.5, 0.5, 2.0, -1.0];
+        let mut x = orig.clone();
+        apply_2d_rope_inplace(&mut x, &cos, &sin, 1, 1, 8);
+
+        let norm_x_before: f32 = orig[0..4].iter().map(|v| v * v).sum();
+        let norm_x_after: f32 = x[0..4].iter().map(|v| v * v).sum();
+        let norm_y_before: f32 = orig[4..8].iter().map(|v| v * v).sum();
+        let norm_y_after: f32 = x[4..8].iter().map(|v| v * v).sum();
+        assert!((norm_x_before - norm_x_after).abs() < 1e-5);
+        assert!((norm_y_before - norm_y_after).abs() < 1e-5);
+    }
+}

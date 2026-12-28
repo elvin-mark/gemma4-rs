@@ -1250,5 +1250,20 @@ mod tests {
         assert!(decode_jpeg(&[0xFF, 0xD8]).is_err());
         assert!(decode_jpeg(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x02]).is_err());
         assert!(decode_jpeg(&[0xFF, 0xD8, 0xFF, 0xD9]).is_err());
+
+        // Every prefix truncation and 200 deterministic single-byte mutations of a valid JPEG
+        // must return Ok or Err without panicking.
+        let valid = make_solid_gray_jpeg(128);
+        for cut in 0..valid.len() {
+            let _ = decode_jpeg(&valid[..cut]);
+        }
+        let mut rng = 0xdead_beef_cafe_babeu64;
+        for _ in 0..200 {
+            let mut mutated = valid.clone();
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let idx = (rng as usize) % mutated.len();
+            mutated[idx] ^= ((rng >> 16) as u8).max(1);
+            let _ = decode_jpeg(&mutated);
+        }
     }
 }

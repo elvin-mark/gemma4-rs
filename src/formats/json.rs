@@ -227,8 +227,12 @@ impl<'a> Parser<'a> {
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
+            let frac_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(Error::Json("expected digit after decimal point".into()));
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -236,8 +240,12 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(Error::Json("expected digit in exponent".into()));
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
@@ -271,6 +279,11 @@ impl<'a> Parser<'a> {
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
+            }
+            if b < 0x20 {
+                return Err(Error::Json(format!(
+                    "unescaped control character 0x{b:02x} in string"
+                )));
             }
             if b == b'\\' {
                 self.pos += 1;
@@ -324,6 +337,7 @@ impl<'a> Parser<'a> {
                 while self.pos < self.bytes.len()
                     && self.bytes[self.pos] != b'"'
                     && self.bytes[self.pos] != b'\\'
+                    && self.bytes[self.pos] >= 0x20
                 {
                     self.pos += 1;
                 }
@@ -431,5 +445,50 @@ mod tests {
     fn rejects_excessive_nesting_depth() {
         let deep = format!("{}{}", "[".repeat(256), "]".repeat(256));
         assert!(JsonValue::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_json_and_fuzz_mutations_never_panic() {
+        for bad in [
+            "",
+            "   ",
+            "\"unterminated",
+            "\"bad\\qescape\"",
+            "\"bad\\u123\"",
+            "\"bad\\uZZZZ\"",
+            "\"lone\\uD800surrogate\"",
+            "{",
+            "[",
+            "[1,]",
+            "{\"a\":1,}",
+            "{123:4}",
+            "123 456",
+            "truefalse",
+            "nul",
+            "1.",
+            "1e",
+            "-",
+            "\"raw\nnewline\"",
+        ] {
+            assert!(JsonValue::parse(bad).is_err(), "expected Err for {bad:?}");
+        }
+
+        // Deterministic prefix truncations and byte mutations must never panic.
+        let seed_doc = br#"{"a":123.45e-2,"b":[true,false,null,"\u0041\n\t"],"c":{"k":"v"}}"#;
+        for cut in 0..seed_doc.len() {
+            if let Ok(s) = std::str::from_utf8(&seed_doc[..cut]) {
+                let _ = JsonValue::parse(s);
+            }
+        }
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200 {
+            let mut mutated = seed_doc.to_vec();
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let idx = (rng as usize) % mutated.len();
+            mutated[idx] ^= ((rng >> 32) as u8).max(1);
+            if let Ok(s) = std::str::from_utf8(&mutated) {
+                let _ = JsonValue::parse(s);
+            }
+        }
     }
 }

@@ -259,4 +259,47 @@ mod tests {
         let ibmp = RgbImage::decode_bytes(&bmp).unwrap();
         assert_eq!(ibmp.data, vec![11, 55, 99]);
     }
+
+    #[test]
+    fn rejects_malformed_png_and_mutated_images_never_panic() {
+        let png_sig = b"\x89PNG\r\n\x1a\n";
+
+        // 1. Truncated PNG signature only
+        assert!(RgbImage::decode_bytes(png_sig).is_err());
+
+        // 2. PNG with overflowing chunk length
+        let mut bad_chunk = png_sig.to_vec();
+        bad_chunk.extend_from_slice(&u32::MAX.to_be_bytes());
+        bad_chunk.extend_from_slice(b"IHDR");
+        bad_chunk.extend_from_slice(&[0u8; 17]);
+        assert!(RgbImage::decode_bytes(&bad_chunk).is_err());
+
+        // 3. PNG with IHDR 0x0 and corrupted zlib IDAT
+        let mut zero_png = png_sig.to_vec();
+        zero_png.extend_from_slice(&13u32.to_be_bytes());
+        zero_png.extend_from_slice(b"IHDR");
+        zero_png.extend_from_slice(&0u32.to_be_bytes()); // w = 0
+        zero_png.extend_from_slice(&0u32.to_be_bytes()); // h = 0
+        zero_png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        zero_png.extend_from_slice(&[0u8; 4]); // CRC
+        zero_png.extend_from_slice(&4u32.to_be_bytes());
+        zero_png.extend_from_slice(b"IDAT");
+        zero_png.extend_from_slice(&[0x78, 0x9C, 0xFF, 0xFF]); // bad deflate
+        zero_png.extend_from_slice(&[0u8; 4]);
+        assert!(RgbImage::decode_bytes(&zero_png).is_err());
+
+        // 4. Deterministic mutations over BMP and PPM headers must never panic
+        let valid_ppm = b"P6\n2 1\n255\n\x10\x20\x30\x40\x50\x60";
+        for cut in 0..valid_ppm.len() {
+            let _ = RgbImage::decode_bytes(&valid_ppm[..cut]);
+        }
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for _ in 0..150 {
+            let mut buf = zero_png.clone();
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let idx = (rng as usize) % buf.len();
+            buf[idx] ^= ((rng >> 24) as u8).max(1);
+            let _ = RgbImage::decode_bytes(&buf);
+        }
+    }
 }

@@ -419,4 +419,56 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn rejects_truncated_bad_utf8_and_oob_offsets_safetensors() {
+        let dir = std::env::temp_dir().join(format!("gemma4_st_neg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Truncated file (< 8 bytes)
+        let f_trunc = dir.join("trunc.safetensors");
+        std::fs::write(&f_trunc, b"\x01\x02\x03").unwrap();
+        assert!(SafeTensors::load_files(&[f_trunc]).is_err());
+
+        // 2. Invalid UTF-8 header bytes
+        let f_utf8 = dir.join("utf8.safetensors");
+        let mut b = Vec::new();
+        b.extend_from_slice(&4u64.to_le_bytes());
+        b.extend_from_slice(&[0xFF, 0xFE, 0xFD, 0xFC]);
+        std::fs::write(&f_utf8, &b).unwrap();
+        assert!(SafeTensors::load_files(&[f_utf8]).is_err());
+
+        // 3. Inverted data_offsets [8, 4]
+        let f_inv = dir.join("inv.safetensors");
+        let hdr = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[8,4]}}"#;
+        let mut b = Vec::new();
+        b.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        b.extend_from_slice(hdr);
+        b.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&f_inv, &b).unwrap();
+        assert!(SafeTensors::load_files(&[f_inv]).is_err());
+
+        // 4. Out-of-bounds data_offsets beyond file end
+        let f_oob = dir.join("oob.safetensors");
+        let hdr = br#"{"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#;
+        let mut b = Vec::new();
+        b.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        b.extend_from_slice(hdr);
+        b.extend_from_slice(&[0u8; 4]);
+        std::fs::write(&f_oob, &b).unwrap();
+        assert!(SafeTensors::load_files(&[f_oob]).is_err());
+
+        // 5. Unknown dtype
+        let f_dtype = dir.join("dtype.safetensors");
+        let hdr = br#"{"w":{"dtype":"FP99","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut b = Vec::new();
+        b.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        b.extend_from_slice(hdr);
+        b.extend_from_slice(&[0u8; 4]);
+        std::fs::write(&f_dtype, &b).unwrap();
+        assert!(SafeTensors::load_files(&[f_dtype]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

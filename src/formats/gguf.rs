@@ -773,4 +773,56 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn rejects_truncated_overflow_and_bad_utf8_gguf() {
+        let tmp =
+            std::env::temp_dir().join(format!("gemma4_fuzz_gguf_{}.gguf", std::process::id()));
+
+        // 1. Truncated header (< 24 bytes)
+        std::fs::write(&tmp, b"GGUF\x03\x00\x00").unwrap();
+        assert!(GgufFile::open(&tmp).is_err());
+
+        // 2. Unsupported version (v99)
+        let mut v99 = Vec::new();
+        v99.extend_from_slice(b"GGUF");
+        v99.extend_from_slice(&99u32.to_le_bytes());
+        v99.extend_from_slice(&0u64.to_le_bytes());
+        v99.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&tmp, &v99).unwrap();
+        assert!(GgufFile::open(&tmp).is_err());
+
+        // 3. Huge kv_count with truncated body (must not OOM or panic)
+        let mut huge_kv = Vec::new();
+        huge_kv.extend_from_slice(b"GGUF");
+        huge_kv.extend_from_slice(&3u32.to_le_bytes());
+        huge_kv.extend_from_slice(&0u64.to_le_bytes());
+        huge_kv.extend_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&tmp, &huge_kv).unwrap();
+        assert!(GgufFile::open(&tmp).is_err());
+
+        // 4. Invalid UTF-8 metadata key
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(b"GGUF");
+        bad_utf8.extend_from_slice(&3u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&0u64.to_le_bytes());
+        bad_utf8.extend_from_slice(&1u64.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u64.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        bad_utf8.extend_from_slice(&4u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&tmp, &bad_utf8).unwrap();
+        assert!(GgufFile::open(&tmp).is_err());
+
+        // 5. Tensor with overflowing element count
+        let info = GgufTensorInfo {
+            name: "overflow".into(),
+            dims: vec![usize::MAX, 2],
+            ggml_type: GgmlType::F32,
+            offset: 0,
+        };
+        assert!(info.checked_byte_size().is_err());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

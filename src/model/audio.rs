@@ -827,3 +827,38 @@ fn apply_act_inplace(x: &mut [f32], act: &str) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_math_helpers_and_subsample_conv2d_shapes_and_masking() {
+        // softplus: linear asymptote for large values and exact ln(2) at 0
+        assert!((softplus_f32(0.0) - std::f32::consts::LN_2).abs() < 1e-6);
+        assert_eq!(softplus_f32(25.0), 25.0);
+        assert!(softplus_f32(-10.0) > 0.0 && softplus_f32(-10.0) < 1e-4);
+
+        // clamp_slice & apply_act_inplace
+        assert_eq!(clamp_slice(&[-5.0, 0.5, 5.0], 2.0), vec![-2.0, 0.5, 2.0]);
+        let mut a = vec![0.0f32, 1.0];
+        apply_act_inplace(&mut a, "silu");
+        assert!(a[0].abs() < 1e-6 && (a[1] - silu(1.0)).abs() < 1e-6);
+
+        // run_subsample_conv2d: 1x6x8 -> stride-2 -> out_h=3, out_w=4, out_ch=2
+        let layer = Conv2dLayer {
+            out_ch: 2,
+            weight: vec![0.1f32; 2 * 9],
+            norm_weight: vec![1.0f32; 2],
+        };
+        let input = vec![1.0f32; 6 * 8];
+        let mask = vec![true, true, true, true, false, false];
+        let (out, out_h, out_w, out_mask) =
+            run_subsample_conv2d(&input, 1, 6, 8, &mask, &layer, 1e-5);
+        assert_eq!((out_h, out_w), (3, 4));
+        assert_eq!(out.len(), 2 * 3 * 4);
+        assert_eq!(out_mask, vec![true, true, false]);
+        // ReLU guarantees non-negative outputs
+        assert!(out.iter().all(|&v| v >= 0.0 && v.is_finite()));
+    }
+}

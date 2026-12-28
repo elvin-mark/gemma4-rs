@@ -772,3 +772,65 @@ pub(crate) fn apply_rope_inplace(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_inv_freq_default_and_proportional_rope() {
+        let default_rope = RopeParams {
+            rope_theta: 10_000.0,
+            rope_type: "default".into(),
+            partial_rotary_factor: 1.0,
+            factor: 2.0,
+        };
+        let freqs = compute_inv_freq(8, &default_rope);
+        assert_eq!(freqs.len(), 4);
+        // i=0 -> 1.0 / 2.0 = 0.5, strictly decreasing
+        assert!((freqs[0] - 0.5).abs() < 1e-6);
+        assert!(freqs.windows(2).all(|w| w[0] > w[1] && w[1] > 0.0));
+
+        let prop_rope = RopeParams {
+            rope_theta: 10_000.0,
+            rope_type: "proportional".into(),
+            partial_rotary_factor: 0.5,
+            factor: 1.0,
+        };
+        let pfreqs = compute_inv_freq(8, &prop_rope);
+        assert_eq!(pfreqs.len(), 4);
+        assert!(pfreqs[0] > 0.0 && pfreqs[1] > 0.0);
+        assert_eq!(pfreqs[2], 0.0);
+        assert_eq!(pfreqs[3], 0.0);
+    }
+
+    #[test]
+    fn apply_rope_inplace_preserves_norm_and_rotates_accurately() {
+        let rope = RopeParams {
+            rope_theta: 10_000.0,
+            rope_type: "default".into(),
+            partial_rotary_factor: 1.0,
+            factor: 1.0,
+        };
+        let inv = compute_inv_freq(8, &rope);
+        let (cos, sin) = compute_rope_cos_sin(0, 2, 8, &inv);
+
+        let orig = vec![
+            1.0f32, -2.0, 3.0, -4.0, 0.5, 1.5, -0.5, 2.5, // pos 0
+            0.25, 0.75, -1.25, 2.0, -0.5, 1.0, 0.5, -1.5, // pos 1
+        ];
+        let mut rotated = orig.clone();
+        apply_rope_inplace(&mut rotated, &cos, &sin, 2, 1, 8);
+
+        // Position 0 has angle = 0 -> exact identity
+        for i in 0..8 {
+            assert!((rotated[i] - orig[i]).abs() < 1e-6);
+        }
+        // Position 1 rotation is orthogonal -> preserves L2 norm
+        let norm_orig: f32 = orig[8..16].iter().map(|v| v * v).sum();
+        let norm_rot: f32 = rotated[8..16].iter().map(|v| v * v).sum();
+        assert!((norm_orig - norm_rot).abs() < 1e-5);
+        // Position 1 must actually change values
+        assert!((rotated[8] - orig[8]).abs() > 1e-3);
+    }
+}

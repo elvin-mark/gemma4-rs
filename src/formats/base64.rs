@@ -6,18 +6,32 @@ pub fn decode(input: &str) -> Result<Vec<u8>> {
     let mut buf = [0u8; 4];
     let mut count = 0usize;
     let mut pad = 0usize;
+    let mut finished = false;
 
     for &b in input.as_bytes() {
         if b.is_ascii_whitespace() {
             continue;
         }
+        if finished {
+            return Err(Error::Media("unexpected data after base64 padding".into()));
+        }
         let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'-' | b'/' | b'_' => {
+                if pad > 0 {
+                    return Err(Error::Media("invalid base64 padding position".into()));
+                }
+                match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' | b'-' => 62,
+                    _ => 63,
+                }
+            }
             b'=' => {
+                if count < 2 {
+                    return Err(Error::Media("invalid base64 padding position".into()));
+                }
                 pad += 1;
                 0
             }
@@ -36,6 +50,9 @@ pub fn decode(input: &str) -> Result<Vec<u8>> {
             }
             if pad < 1 {
                 out.push((n & 0xFF) as u8);
+            }
+            if pad > 0 {
+                finished = true;
             }
             count = 0;
             pad = 0;
@@ -57,5 +74,23 @@ mod tests {
         assert_eq!(decode("YWJj").unwrap(), b"abc");
         assert_eq!(decode("YWI=").unwrap(), b"ab");
         assert_eq!(decode("YQ==").unwrap(), b"a");
+        assert_eq!(decode("").unwrap(), b"");
+        assert_eq!(decode("SGVs\nbG8=\r\n").unwrap(), b"Hello");
+    }
+
+    #[test]
+    fn rejects_malformed_base64_inputs() {
+        for bad in [
+            "A",        // truncated 1-char quantum
+            "AB",       // missing padding / truncated
+            "ABC",      // missing padding / truncated
+            "!!!!",     // invalid characters
+            "SGVs$G8=", // invalid char mid-stream
+            "A===",     // excessive padding
+            "=AAA",     // leading padding
+            "SGVs=G8=", // padding in middle
+        ] {
+            assert!(decode(bad).is_err(), "expected Err for {bad:?}");
+        }
     }
 }

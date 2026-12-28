@@ -34,7 +34,12 @@ pub struct LayerKvCache {
 }
 
 impl LayerKvCache {
-    fn new(num_kv_heads: usize, head_dim: usize, sliding_window: usize, ring_cap: usize) -> Self {
+    pub(crate) fn new(
+        num_kv_heads: usize,
+        head_dim: usize,
+        sliding_window: usize,
+        ring_cap: usize,
+    ) -> Self {
         Self {
             k: Vec::new(),
             v: Vec::new(),
@@ -87,7 +92,11 @@ impl LayerKvCache {
 
     /// True if rolling back from `self.seq_len` to `new_seq_len` keeps all needed window entries intact.
     fn can_truncate(&self, new_seq_len: usize) -> bool {
-        if new_seq_len >= self.seq_len || self.ring_cap == 0 || self.seq_len <= self.ring_cap {
+        if new_seq_len == 0
+            || new_seq_len >= self.seq_len
+            || self.ring_cap == 0
+            || self.seq_len <= self.ring_cap
+        {
             return true;
         }
         // Positions `[need_oldest .. new_seq_len)` are intact iff none were overwritten by `[new_seq_len .. self.seq_len)`.
@@ -782,5 +791,105 @@ impl PrefixCacheLru {
         self.entries.push(entry);
         // SAFETY: We just pushed `entry` so `self.entries` is guaranteed non-empty.
         &self.entries[self.entries.len() - 1]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_snap(tokens: Vec<u32>, ring_cap: usize, seq_len: usize) -> KvSnapshot {
+        let slots = if ring_cap > 0 {
+            seq_len.min(ring_cap)
+        } else {
+            seq_len
+        };
+        KvSnapshot {
+            fingerprint: 0x1234,
+            tokens,
+            seq_len,
+            is_f16: true,
+            layers: vec![Some(LayerKvSnapshot {
+                num_kv_heads: 1,
+                head_dim: 2,
+                sliding_window: if ring_cap > 0 { 4 } else { 0 },
+                ring_cap,
+                k_bytes: vec![0u8; slots * 4],
+                v_bytes: vec![0u8; slots * 4],
+            })],
+        }
+    }
+
+    #[test]
+    fn layer_kv_cache_linear_and_ring_truncation_invariants() {
+        // Linear cache: append 4 tokens, truncate back to 2
+        let mut lin = LayerKvCache::new(1, 2, 0, 0);
+        lin.append(
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+            4,
+        );
+        assert_eq!(lin.seq_len, 4);
+        assert!(lin.can_truncate(2));
+        lin.truncate(2);
+        assert_eq!(lin.seq_len, 2);
+        assert_eq!(lin.k, vec![1.0, 2.0, 3.0, 4.0]);
+
+        // Ring cache: sliding_window = 2, ring_cap = 4 -> append 6 tokens (wrapped!)
+        let mut ring = LayerKvCache::new(1, 2, 2, 4);
+        for t in 0..6 {
+            let v = t as f32;
+            ring.append(&[v, v + 0.5], &[v * 10.0, v * 10.0 + 1.0], 1);
+        }
+        assert_eq!(ring.seq_len, 6);
+        // Earliest retained token is 6 - 4 = 2; can truncate to 4 (needs [2..4]), cannot truncate to 2 (needs [0..2])
+        assert!(ring.can_truncate(4));
+        assert!(!ring.can_truncate(2));
+        assert!(ring.can_truncate(0));
+    }
+
+    #[test]
+    fn prefix_cache_lru_insert_take_touch_eviction_and_prefix_upgrade() {
+        let mut lru = PrefixCacheLru::new(2);
+        assert!(lru.is_empty());
+
+        lru.insert(make_snap(vec![1, 2, 3], 0, 3));
+        // Inserting a strict extension upgrades the existing entry in-place rather than taking a 2nd slot
+        lru.insert(make_snap(vec![1, 2, 3, 4, 5], 0, 5));
+        assert_eq!(lru.len(), 1);
+
+        lru.insert(make_snap(vec![9, 8, 7, 6], 0, 4));
+        assert_eq!(lru.len(), 2);
+
+        // Best match for [1, 2, 3, 99] should pick the [1, 2, 3, 4, 5] entry with common len 3
+        let (idx, common) = lru.find_best_match(&[1, 2, 3, 99]).unwrap();
+        assert_eq!(common, 3);
+        let taken = lru.take(idx);
+        assert_eq!(taken.tokens, vec![1, 2, 3, 4, 5]);
+        assert_eq!(lru.len(), 1);
+
+        // Re-insert and trigger eviction with a 3rd distinct entry
+        lru.insert(taken);
+        lru.insert(make_snap(vec![42, 43, 44], 0, 3));
+        assert_eq!(lru.len(), 2);
+        // [9, 8, 7, 6] was oldest and must have been evicted
+        assert!(lru.find_best_match(&[9, 8, 7, 6, 5]).is_none());
+    }
+
+    #[test]
+    fn kv_snapshot_load_rejects_corrupted_binary_files() {
+        let tmp = std::env::temp_dir().join(format!("gemma4_bad_kv_{}.kv", std::process::id()));
+        // Bad magic
+        std::fs::write(&tmp, b"BADMAGIC12345678").unwrap();
+        assert!(KvSnapshot::load_from_file(&tmp, 0x1234).is_err());
+
+        // Valid magic + unsupported version
+        let mut bad_ver = Vec::new();
+        bad_ver.extend_from_slice(b"G4KV");
+        bad_ver.extend_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&tmp, &bad_ver).unwrap();
+        assert!(KvSnapshot::load_from_file(&tmp, 0x1234).is_err());
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

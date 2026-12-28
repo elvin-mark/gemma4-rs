@@ -751,3 +751,92 @@ impl Gemma4MtpDrafter {
         Ok((sess, logits_ptr, hnext_ptr))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::text::LayerKvCache;
+
+    #[test]
+    fn mtp_drafter_forward_and_greedy_match_on_synthetic_weights() {
+        let backend = Backend::Cpu { num_threads: 1 };
+        let d = 4usize;
+        let vocab = 8usize;
+        let head_dim = 4usize;
+        let w = |r: usize, c: usize, seed: usize| -> WeightMatrix {
+            let data: Vec<f32> = (0..r * c)
+                .map(|i| (((i + seed) % 7) as f32 - 3.0) * 0.05)
+                .collect();
+            WeightMatrix::new(r, c, data, &backend).unwrap()
+        };
+        let norm = || GpuNorm::new(vec![1.0f32; d], &backend).unwrap();
+        let rope = RopeParams {
+            rope_theta: 10_000.0,
+            rope_type: "default".into(),
+            partial_rotary_factor: 1.0,
+            factor: 1.0,
+        };
+        let inv = compute_inv_freq(head_dim, &rope);
+
+        let drafter = Gemma4MtpDrafter {
+            num_layers: 1,
+            hidden_size: d,
+            target_hidden_size: d,
+            head_dim,
+            global_head_dim: head_dim,
+            sliding_window: 16,
+            rms_norm_eps: 1e-6,
+            pre_proj: w(d, 2 * d, 1),
+            post_proj: w(d, d, 2),
+            layers: vec![MtpLayer {
+                is_sliding: true,
+                head_dim,
+                num_heads: 1,
+                kv_source_layer: 0,
+                attn_norm: norm(),
+                q_proj: w(head_dim, d, 3),
+                q_norm: GpuNorm::new(vec![1.0f32; head_dim], &backend).unwrap(),
+                o_proj: w(d, head_dim, 4),
+                post_attention_norm: norm(),
+                ffn_norm: norm(),
+                gate_proj: w(8, d, 5),
+                up_proj: w(8, d, 6),
+                down_proj: w(d, 8, 7),
+                post_ffw_norm: norm(),
+                layer_scalar: 1.0,
+            }],
+            output_norm: norm(),
+            lm_head: w(vocab, d, 8),
+            sliding_inv_freq: GpuNorm::new(inv.clone(), &backend).unwrap(),
+            full_inv_freq: GpuNorm::new(inv, &backend).unwrap(),
+        };
+
+        let mut kv0 = LayerKvCache::new(1, head_dim, 0, 0);
+        kv0.append(&[0.1, -0.2, 0.3, 0.4], &[0.5, 0.2, -0.1, 0.3], 1);
+        let cache = KvCache {
+            layers: vec![Some(kv0)],
+            seq_len: 1,
+            cuda_graph: None,
+        };
+
+        let emb = vec![0.2f32, -0.1, 0.4, 0.3];
+        let h = vec![-0.3f32, 0.5, 0.1, -0.2];
+        let (logits, h_next) = drafter.forward(&emb, &h, 1, 1, &cache, &backend);
+        assert_eq!(logits.len(), vocab);
+        assert_eq!(h_next.len(), d);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        assert!(h_next.iter().all(|v| v.is_finite()));
+
+        let expected_argmax = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        let (greedy_tok, h_next_greedy) = drafter.forward_greedy(&emb, &h, 1, &cache, &backend);
+        assert_eq!(greedy_tok, expected_argmax);
+        for (a, b) in h_next.iter().zip(h_next_greedy.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+}
