@@ -384,8 +384,23 @@ impl CudaBackend {
             None => true,
         };
         if realloc {
-            let cap = need_bytes.max(256).next_power_of_two();
+            const LINEAR_STEP: usize = 16 * 1024 * 1024;
+            let need = need_bytes.max(256);
+            let cap = if need <= LINEAR_STEP {
+                need.next_power_of_two()
+            } else {
+                need.div_ceil(LINEAR_STEP) * LINEAR_STEP
+            };
             unsafe {
+                // Free old scratch buffer before allocating the larger one so we don't hold
+                // 2x peak VRAM during growth; sync stream first so no in-flight kernel reads it.
+                if slot.is_some() {
+                    check_cu(
+                        (self.fns.cuStreamSynchronize)(self.handle.stream),
+                        "cuStreamSynchronize(scratch_realloc)",
+                    )?;
+                    *slot = None;
+                }
                 let mut dptr: CUdeviceptr = 0;
                 check_cu((self.fns.cuMemAlloc_v2)(&mut dptr, cap), "cuMemAlloc_v2")?;
                 *slot = Some(CudaBuffer {
@@ -400,6 +415,30 @@ impl CudaBackend {
             .ok_or_else(|| Error::Backend("CUDA scratch slot missing after allocation".into()))?
             .ptr;
         Ok((ptr, realloc))
+    }
+
+    /// Free any cached CUDA scratch buffers larger than `max_keep_bytes` (e.g. after vision encoding).
+    pub fn trim_scratch(&self, max_keep_bytes: usize) {
+        if let Ok(mut s) = self.lock.lock() {
+            let has_oversized = s.slots.iter().any(|slot| {
+                slot.as_ref()
+                    .is_some_and(|b| b.capacity_bytes > max_keep_bytes)
+            });
+            if has_oversized {
+                unsafe {
+                    let _ = (self.fns.cuStreamSynchronize)(self.handle.stream);
+                }
+                for slot in &mut s.slots {
+                    if slot
+                        .as_ref()
+                        .is_some_and(|b| b.capacity_bytes > max_keep_bytes)
+                    {
+                        *slot = None;
+                    }
+                }
+                s.generation = s.generation.wrapping_add(1);
+            }
+        }
     }
 
     /// Internal device-to-device linear launch (no host sync/copy).

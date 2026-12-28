@@ -37,8 +37,14 @@ impl Gemma4Model {
     /// Generate tokens autoregressively, invoking `on_token(token_id)` for each generated token.
     /// Automatically uses lossless MTP speculative decoding when an MTP drafter is attached.
     /// Run hidden-state prefill only (no `lm_head` projection) for an intermediate chunk.
-    fn prefill_hidden_only(&self, chunk: &[u32], cache: &mut KvCache) -> Result<()> {
-        let (emb, ple, vis) = self.prepare_embeddings(chunk, &[], &[])?;
+    fn prefill_hidden_only(
+        &self,
+        chunk: &[u32],
+        images: &[ProcessedImage],
+        audios: &[ProcessedAudio],
+        cache: &mut KvCache,
+    ) -> Result<()> {
+        let (emb, ple, vis) = self.prepare_embeddings(chunk, images, audios)?;
         if let Backend::Cuda(cu) = &self.backend {
             self.language_model.forward_cuda_prefill_only(
                 &emb,
@@ -59,6 +65,54 @@ impl Gemma4Model {
             )?;
         }
         Ok(())
+    }
+
+    /// Compute the end index of the next prefill chunk (`<= PREFILL_CHUNK` unless a single
+    /// contiguous media block is larger) without splitting any image/video/audio block.
+    fn next_prefill_chunk_end(&self, ids: &[u32], offset: usize, max_chunk: usize) -> usize {
+        next_prefill_chunk_end_with_ids(
+            ids,
+            offset,
+            max_chunk,
+            self.config.image_token_id,
+            self.config.video_token_id,
+            self.config.audio_token_id,
+        )
+    }
+
+    fn split_chunk_media<'a>(
+        &self,
+        chunk: &[u32],
+        rem_images: &'a [ProcessedImage],
+        rem_audios: &'a [ProcessedAudio],
+    ) -> (
+        &'a [ProcessedImage],
+        &'a [ProcessedImage],
+        &'a [ProcessedAudio],
+        &'a [ProcessedAudio],
+    ) {
+        let img_id = self.config.image_token_id;
+        let aud_id = self.config.audio_token_id;
+        let need_img: usize = chunk.iter().filter(|&&id| id == img_id).count();
+        let need_aud: usize = chunk.iter().filter(|&&id| id == aud_id).count();
+        let mut img_take = 0usize;
+        let mut img_toks = 0usize;
+        while img_take < rem_images.len() && img_toks < need_img {
+            img_toks += rem_images[img_take].num_soft_tokens;
+            img_take += 1;
+        }
+        let mut aud_take = 0usize;
+        let mut aud_toks = 0usize;
+        while aud_take < rem_audios.len() && aud_toks < need_aud {
+            aud_toks += rem_audios[aud_take].num_soft_tokens;
+            aud_take += 1;
+        }
+        (
+            &rem_images[..img_take],
+            &rem_images[img_take..],
+            &rem_audios[..aud_take],
+            &rem_audios[aud_take..],
+        )
     }
 
     pub fn generate<F>(
@@ -90,18 +144,28 @@ impl Gemma4Model {
 
         const PREFILL_CHUNK: usize = 512;
         let mut prefill_start = 0usize;
-        if images.is_empty() && audios.is_empty() && prompt_ids.len() > PREFILL_CHUNK {
-            while prompt_ids.len() - prefill_start > PREFILL_CHUNK {
-                let chunk = &prompt_ids[prefill_start..prefill_start + PREFILL_CHUNK];
-                self.prefill_hidden_only(chunk, &mut cache)?;
-                prefill_start += PREFILL_CHUNK;
+        let mut rem_images = images;
+        let mut rem_audios = audios;
+        if prompt_ids.len() > PREFILL_CHUNK {
+            loop {
+                let end = self.next_prefill_chunk_end(prompt_ids, prefill_start, PREFILL_CHUNK);
+                if end >= prompt_ids.len() {
+                    break;
+                }
+                let chunk = &prompt_ids[prefill_start..end];
+                let (c_imgs, next_imgs, c_auds, next_auds) =
+                    self.split_chunk_media(chunk, rem_images, rem_audios);
+                self.prefill_hidden_only(chunk, c_imgs, c_auds, &mut cache)?;
+                prefill_start = end;
+                rem_images = next_imgs;
+                rem_audios = next_auds;
             }
         }
         let tail_prompt = &prompt_ids[prefill_start..];
 
         if params.temperature <= 0.0 {
             let mut next_id =
-                self.forward_greedy_next_token(tail_prompt, images, audios, &mut cache)?;
+                self.forward_greedy_next_token(tail_prompt, rem_images, rem_audios, &mut cache)?;
             for step in 0..params.max_new_tokens {
                 if self.config.eos_token_ids.contains(&next_id) {
                     break;
@@ -118,7 +182,7 @@ impl Gemma4Model {
         }
 
         // Prefill
-        let mut logits = self.forward(tail_prompt, images, audios, &mut cache, false)?;
+        let mut logits = self.forward(tail_prompt, rem_images, rem_audios, &mut cache, false)?;
 
         for step in 0..params.max_new_tokens {
             let next_id = sample_token(&mut logits, params, &mut rng_state);
@@ -195,7 +259,7 @@ impl Gemma4Model {
         // Reuse the shared KV prefix for both pure-text and multimodal prompts (via content-hashed
         // media cache keys) whenever sliding-window ring buffers remain intact.
         let cache_keys = multimodal_cache_keys(prompt_ids, &self.config, images, audios);
-        let (prefill_slice, prefill_keys, rem_images, rem_audios) = if cache.seq_len
+        let (prefill_slice, prefill_keys, mut rem_images, mut rem_audios) = if cache.seq_len
             == cached_tokens.len()
         {
             let (common, skip_imgs, skip_auds) = multimodal_common_prefix(
@@ -231,24 +295,29 @@ impl Gemma4Model {
         let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut generated = Vec::new();
 
-        // Chunk long text-only suffix prefills into 512-token slices to bound CUDA activation scratch VRAM
+        // Chunk long prefills (text-only AND multimodal) into ~512-token slices aligned to media
+        // boundaries so CUDA/Metal/Vulkan activation scratch VRAM stays bounded.
         const PREFILL_CHUNK: usize = 512;
-        let (final_prefill, final_prefill_keys) = if rem_images.is_empty()
-            && rem_audios.is_empty()
-            && prefill_slice.len() > PREFILL_CHUNK
-        {
-            let mut offset = 0usize;
-            while prefill_slice.len() - offset > PREFILL_CHUNK {
-                let chunk = &prefill_slice[offset..offset + PREFILL_CHUNK];
-                let chunk_keys = &prefill_keys[offset..offset + PREFILL_CHUNK];
-                self.prefill_hidden_only(chunk, cache)?;
+        let mut offset = 0usize;
+        if prefill_slice.len() > PREFILL_CHUNK {
+            loop {
+                let end = self.next_prefill_chunk_end(prefill_slice, offset, PREFILL_CHUNK);
+                if end >= prefill_slice.len() {
+                    break;
+                }
+                let chunk = &prefill_slice[offset..end];
+                let chunk_keys = &prefill_keys[offset..end];
+                let (c_imgs, next_imgs, c_auds, next_auds) =
+                    self.split_chunk_media(chunk, rem_images, rem_audios);
+                self.prefill_hidden_only(chunk, c_imgs, c_auds, cache)?;
                 cached_tokens.extend_from_slice(chunk_keys);
-                offset += PREFILL_CHUNK;
+                offset = end;
+                rem_images = next_imgs;
+                rem_audios = next_auds;
             }
-            (&prefill_slice[offset..], &prefill_keys[offset..])
-        } else {
-            (prefill_slice, prefill_keys)
-        };
+        }
+        let (final_prefill, final_prefill_keys) =
+            (&prefill_slice[offset..], &prefill_keys[offset..]);
 
         // Fast unconstrained greedy path (uses on-GPU argmax + CUDA Graphs when available)
         if params.temperature <= 0.0 && constrained.is_none() {
@@ -341,7 +410,7 @@ impl Gemma4Model {
         if images.is_empty() && audios.is_empty() && prompt_ids.len() > PREFILL_CHUNK {
             while prompt_ids.len() - prefill_start > PREFILL_CHUNK {
                 let chunk = &prompt_ids[prefill_start..prefill_start + PREFILL_CHUNK];
-                self.prefill_hidden_only(chunk, &mut cache)?;
+                self.prefill_hidden_only(chunk, &[], &[], &mut cache)?;
                 prefill_start += PREFILL_CHUNK;
             }
         }
@@ -672,4 +741,64 @@ fn sample_token(logits: &mut [f32], params: &SamplingParams, rng: &mut u64) -> u
         }
     }
     pairs.first().map(|&(idx, _)| idx as u32).unwrap_or(0)
+}
+
+fn next_prefill_chunk_end_with_ids(
+    ids: &[u32],
+    offset: usize,
+    max_chunk: usize,
+    img_id: u32,
+    vid_id: u32,
+    aud_id: u32,
+) -> usize {
+    let target = (offset + max_chunk).min(ids.len());
+    if target >= ids.len() {
+        return ids.len();
+    }
+    let is_media = |id: u32| id == img_id || id == vid_id || id == aud_id;
+    let cur = ids[target];
+    if is_media(cur) && target > offset && ids[target - 1] == cur {
+        let mut run_start = target;
+        while run_start > offset && ids[run_start - 1] == cur {
+            run_start -= 1;
+        }
+        if run_start > offset {
+            return run_start;
+        }
+        let mut run_end = target;
+        while run_end < ids.len() && ids[run_end] == cur {
+            run_end += 1;
+        }
+        return run_end;
+    }
+    target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multimodal_prefill_chunking_never_splits_media_blocks() {
+        const IMG: u32 = 999;
+        // 400 text + 280 image + 100 text = 780 tokens; max_chunk = 512
+        let mut ids = vec![10u32; 400];
+        ids.extend(std::iter::repeat_n(IMG, 280));
+        ids.extend(std::iter::repeat_n(20u32, 100));
+
+        // First chunk must back up to 400 (before the image block) instead of splitting at 512
+        let e1 = next_prefill_chunk_end_with_ids(&ids, 0, 512, IMG, 998, 997);
+        assert_eq!(e1, 400);
+        // Second chunk covers the full image block + remaining 100 text tokens (380 <= 512)
+        let e2 = next_prefill_chunk_end_with_ids(&ids, e1, 512, IMG, 998, 997);
+        assert_eq!(e2, 780);
+
+        // Single oversized image block (700 > 512) starting at offset 0 must stay intact in one chunk
+        let mut big = vec![IMG; 700];
+        big.extend(std::iter::repeat_n(30u32, 50));
+        let b1 = next_prefill_chunk_end_with_ids(&big, 0, 512, IMG, 998, 997);
+        assert_eq!(b1, 700);
+        let b2 = next_prefill_chunk_end_with_ids(&big, b1, 512, IMG, 998, 997);
+        assert_eq!(b2, 750);
+    }
 }

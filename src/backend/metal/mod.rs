@@ -327,7 +327,14 @@ impl MetalBackend {
             None => true,
         };
         if realloc {
-            let cap = need_bytes.max(4096).next_power_of_two();
+            const LINEAR_STEP: usize = 16 * 1024 * 1024;
+            let need = need_bytes.max(4096);
+            let cap = if need <= LINEAR_STEP {
+                need.next_power_of_two()
+            } else {
+                need.div_ceil(LINEAR_STEP) * LINEAR_STEP
+            };
+            *slot = None;
             let buf = unsafe {
                 self.handle.fns.new_buf_len(
                     self.handle.device,
@@ -350,6 +357,20 @@ impl MetalBackend {
         }
         slot.as_ref()
             .ok_or_else(|| Error::Backend("Metal scratch buffer missing".into()))
+    }
+
+    /// Free any cached Metal scratch buffers larger than `max_keep_bytes`.
+    pub fn trim_scratch(&self, max_keep_bytes: usize) {
+        if let Ok(mut sc) = self.scratch.lock() {
+            for slot in &mut sc.slots {
+                if slot
+                    .as_ref()
+                    .is_some_and(|b| b.capacity_bytes > max_keep_bytes)
+                {
+                    *slot = None;
+                }
+            }
+        }
     }
 
     unsafe fn begin_cmd(&self) -> Result<(AutoreleasePoolGuard<'_>, Id, Id)> {

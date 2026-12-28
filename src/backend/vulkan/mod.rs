@@ -683,10 +683,34 @@ impl VulkanBackend {
             None => true,
         };
         if realloc {
-            *slot = Some(self.create_buffer(need.next_power_of_two())?);
+            const LINEAR_STEP_FLOATS: usize = 4 * 1024 * 1024; // 16 MB
+            let n = need.max(64);
+            let cap = if n <= LINEAR_STEP_FLOATS {
+                n.next_power_of_two()
+            } else {
+                n.div_ceil(LINEAR_STEP_FLOATS) * LINEAR_STEP_FLOATS
+            };
+            *slot = None;
+            *slot = Some(self.create_buffer(cap)?);
         }
         slot.as_ref()
             .ok_or_else(|| Error::Backend("Vulkan scratch buffer missing".into()))
+    }
+
+    /// Free any cached Vulkan scratch buffers larger than `max_keep_bytes`.
+    pub fn trim_scratch(&self, max_keep_bytes: usize) {
+        let max_floats = max_keep_bytes / 4;
+        if let Ok(mut sc) = self.dispatch_lock.lock() {
+            let sc = &mut *sc;
+            for slot in [&mut sc.a, &mut sc.b, &mut sc.c] {
+                if slot
+                    .as_ref()
+                    .is_some_and(|b| b.capacity_floats > max_floats)
+                {
+                    *slot = None;
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -378,6 +378,16 @@ impl Backend {
         }
     }
 
+    /// Release oversized temporary GPU scratch buffers (e.g. after vision/audio encoding).
+    pub fn trim_scratch(&self, max_keep_bytes: usize) {
+        match self {
+            Backend::Cuda(cu) => cu.trim_scratch(max_keep_bytes),
+            Backend::Metal(mt) => mt.trim_scratch(max_keep_bytes),
+            Backend::Vulkan(vk) => vk.trim_scratch(max_keep_bytes),
+            Backend::Cpu { .. } => {}
+        }
+    }
+
     pub fn name(&self) -> String {
         match self {
             Backend::Cpu { num_threads } => {

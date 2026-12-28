@@ -413,6 +413,8 @@ impl Gemma4Model {
             &self.backend,
         );
         let projected = ev.forward(&vis_feats, num_tokens, &self.backend);
+        // Release oversized vision-only GPU scratch (> 32 MB) immediately after encoding.
+        self.backend.trim_scratch(32 * 1024 * 1024);
         Ok((projected, num_tokens))
     }
 
@@ -435,6 +437,8 @@ impl Gemma4Model {
             &self.backend,
         );
         let projected = ea.forward(&aud_feats, num_tokens, &self.backend);
+        // Release oversized audio-only GPU scratch (> 32 MB) immediately after encoding.
+        self.backend.trim_scratch(32 * 1024 * 1024);
         Ok((projected, num_tokens))
     }
 
