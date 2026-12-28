@@ -31,6 +31,7 @@ struct ChatArgs {
     mtp_path: Option<PathBuf>,
     device: DevicePreference,
     ctx_size: Option<usize>,
+    kv_type: crate::model::text::KvCacheType,
     kv_cache_path: Option<PathBuf>,
     params: SamplingParams,
     system_prompt: Option<String>,
@@ -47,6 +48,7 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
         mtp_path: crate::cli::env_path("GEMMA4_MTP"),
         device: crate::cli::env_device(DevicePreference::Auto)?,
         ctx_size: None,
+        kv_type: crate::cli::env_kv_type()?,
         kv_cache_path: None,
         params: SamplingParams::default(),
         system_prompt: None,
@@ -90,6 +92,14 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
                         .parse()
                         .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
                 );
+            }
+            "--kv-type" => {
+                i += 1;
+                cfg.kv_type = crate::model::text::KvCacheType::parse(crate::cli::req_arg(
+                    args,
+                    i,
+                    "--kv-type",
+                )?)?;
             }
             "--kv-cache" => {
                 i += 1;
@@ -385,6 +395,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
     if let Some(c) = cfg.ctx_size {
         model.set_ctx_size(c)?;
     }
+    model.set_kv_type(cfg.kv_type);
 
     let interactive = is_tty_stdin();
     let use_color = interactive && should_use_color(cfg.no_color);

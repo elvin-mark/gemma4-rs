@@ -6,7 +6,9 @@ pub mod kv_cache;
 mod loader;
 
 pub use embedding::EmbeddingTable;
-pub use kv_cache::{KvCache, KvSnapshot, LayerKvCache, LayerKvSnapshot, PrefixCacheLru};
+pub use kv_cache::{
+    KvCache, KvCacheType, KvSnapshot, LayerKvCache, LayerKvSnapshot, PrefixCacheLru,
+};
 
 use crate::backend::cpu::{gelu_pytorch_tanh, silu, softmax_inplace};
 use crate::backend::cuda::{CUdeviceptr, CudaBuffer};
@@ -427,6 +429,7 @@ impl Gemma4TextModel {
                     Error::Model(format!("layer {layer_idx} missing KV cache slot"))
                 })?;
                 let kv_dim = num_kv_heads * head_dim;
+                let gpu_is_q8 = kv.kv_type == KvCacheType::Q8_0 && head_dim.is_multiple_of(32);
                 match backend {
                     Backend::Metal(mt) if head_dim <= 512 => {
                         if kv.ring_cap > 0
@@ -435,14 +438,19 @@ impl Gemma4TextModel {
                         {
                             kv.ring_cap = kv.sliding_window + seq_len;
                         }
+                        let tok_bytes = if gpu_is_q8 {
+                            (kv_dim / 32) * 34
+                        } else {
+                            kv_dim * 2
+                        };
                         let (old_bytes, need_bytes, min_bytes) = if kv.ring_cap > 0 {
-                            let ring_bytes = kv.ring_cap * kv_dim * 2;
+                            let ring_bytes = kv.ring_cap * tok_bytes;
                             (0, ring_bytes, ring_bytes)
                         } else {
                             (
-                                kv.seq_len * kv_dim * 2,
-                                (kv.seq_len + seq_len) * kv_dim * 2,
-                                512 * kv_dim * 2,
+                                kv.seq_len * tok_bytes,
+                                (kv.seq_len + seq_len) * tok_bytes,
+                                512 * tok_bytes,
                             )
                         };
                         mt.ensure_kv_buf(&mut kv.metal_k, old_bytes, need_bytes, min_bytes)?;
@@ -455,7 +463,29 @@ impl Gemma4TextModel {
                                 ))
                             }
                         };
-                        mt.append_kv_f16(mk, mv, &k, &v, kv.seq_len, seq_len, kv_dim, kv.ring_cap);
+                        if gpu_is_q8 {
+                            mt.append_kv_q8_0(
+                                mk,
+                                mv,
+                                &k,
+                                &v,
+                                kv.seq_len,
+                                seq_len,
+                                kv_dim,
+                                kv.ring_cap,
+                            );
+                        } else {
+                            mt.append_kv_f16(
+                                mk,
+                                mv,
+                                &k,
+                                &v,
+                                kv.seq_len,
+                                seq_len,
+                                kv_dim,
+                                kv.ring_cap,
+                            );
+                        }
                         kv.seq_len += seq_len;
                     }
                     Backend::Vulkan(vk) if head_dim <= 512 && head_dim.is_multiple_of(2) => {
@@ -465,30 +495,48 @@ impl Gemma4TextModel {
                         {
                             kv.ring_cap = kv.sliding_window + seq_len;
                         }
+                        let tok_u32s = if gpu_is_q8 {
+                            num_kv_heads * (head_dim / 32) * 18
+                        } else {
+                            kv_dim
+                        };
                         let (old_u32s, need_u32s, min_u32s) = if kv.ring_cap > 0 {
-                            let ring_u32s = kv.ring_cap * kv_dim;
+                            let ring_u32s = kv.ring_cap * tok_u32s;
                             (0, ring_u32s, ring_u32s)
                         } else {
                             (
-                                kv.seq_len * kv_dim,
-                                (kv.seq_len + seq_len) * kv_dim,
-                                512 * kv_dim,
+                                kv.seq_len * tok_u32s,
+                                (kv.seq_len + seq_len) * tok_u32s,
+                                512 * tok_u32s,
                             )
                         };
                         vk.ensure_kv_buf(&mut kv.vk_kv, old_u32s, need_u32s, min_u32s)?;
                         let vk_kv = kv.vk_kv.as_ref().ok_or_else(|| {
                             Error::Backend("Vulkan KV buffer missing after allocation".into())
                         })?;
-                        vk.append_kv_f16(
-                            vk_kv,
-                            &k,
-                            &v,
-                            kv.seq_len,
-                            seq_len,
-                            num_kv_heads,
-                            head_dim,
-                            kv.ring_cap,
-                        );
+                        if gpu_is_q8 {
+                            vk.append_kv_q8_0(
+                                vk_kv,
+                                &k,
+                                &v,
+                                kv.seq_len,
+                                seq_len,
+                                num_kv_heads,
+                                head_dim,
+                                kv.ring_cap,
+                            );
+                        } else {
+                            vk.append_kv_f16(
+                                vk_kv,
+                                &k,
+                                &v,
+                                kv.seq_len,
+                                seq_len,
+                                num_kv_heads,
+                                head_dim,
+                                kv.ring_cap,
+                            );
+                        }
                         kv.seq_len += seq_len;
                     }
                     _ => {
@@ -534,6 +582,7 @@ impl Gemma4TextModel {
             None
         };
 
+        let kv_is_q8 = kv.kv_type == KvCacheType::Q8_0 && head_dim.is_multiple_of(32);
         let attn_out = match (
             backend,
             kv.metal_k.as_ref(),
@@ -553,6 +602,7 @@ impl Gemma4TextModel {
                 sliding_window,
                 bidir_ids,
                 kv.ring_cap,
+                kv_is_q8,
             )?,
             (Backend::Vulkan(vk), _, _, Some(vk_kv))
                 if head_dim <= 512 && head_dim.is_multiple_of(2) && bidir_ids.is_none() =>
@@ -568,46 +618,66 @@ impl Gemma4TextModel {
                     head_dim,
                     sliding_window,
                     kv.ring_cap,
+                    kv_is_q8,
                 )?
             }
             (Backend::Vulkan(vk), _, _, Some(vk_kv)) => {
-                // Rare multimodal vision-bidirectional prefill on Vulkan: unpack F16 KV to F32 once for CPU bidir mask.
+                // Rare multimodal vision-bidirectional prefill on Vulkan: unpack F16/Q8_0 KV once for CPU bidir mask.
                 let stored_slots = if kv.ring_cap > 0 {
                     total_kv.min(kv.ring_cap)
                 } else {
                     total_kv
                 };
-                let (kb, vb) = vk.read_kv_f16_bytes(vk_kv, stored_slots, num_kv_heads, head_dim);
-                let k_f32: Vec<f32> = kb
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&b| crate::formats::safetensors::f16_to_f32(u16::from_le_bytes(b)))
-                    .collect();
-                let v_f32: Vec<f32> = vb
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&b| crate::formats::safetensors::f16_to_f32(u16::from_le_bytes(b)))
-                    .collect();
                 let num_threads = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(4);
-                crate::backend::cpu::causal_gqa_attention(
-                    &q,
-                    &k_f32,
-                    &v_f32,
-                    seq_len,
-                    past_len,
-                    total_kv,
-                    num_heads,
-                    num_kv_heads,
-                    head_dim,
-                    sliding_window,
-                    bidir_ids,
-                    kv.ring_cap,
-                    num_threads,
-                )
+                if kv_is_q8 {
+                    let (kb, vb) =
+                        vk.read_kv_q8_0_bytes(vk_kv, stored_slots, num_kv_heads, head_dim);
+                    crate::backend::cpu::causal_gqa_attention_kv(
+                        &q,
+                        crate::backend::cpu::CpuKvRef::Q8_0(&kb, &vb),
+                        seq_len,
+                        past_len,
+                        total_kv,
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        sliding_window,
+                        bidir_ids,
+                        kv.ring_cap,
+                        num_threads,
+                    )
+                } else {
+                    let (kb, vb) =
+                        vk.read_kv_f16_bytes(vk_kv, stored_slots, num_kv_heads, head_dim);
+                    let k_u16: Vec<u16> = kb
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| u16::from_le_bytes(b))
+                        .collect();
+                    let v_u16: Vec<u16> = vb
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| u16::from_le_bytes(b))
+                        .collect();
+                    crate::backend::cpu::causal_gqa_attention_kv(
+                        &q,
+                        crate::backend::cpu::CpuKvRef::F16(&k_u16, &v_u16),
+                        seq_len,
+                        past_len,
+                        total_kv,
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        sliding_window,
+                        bidir_ids,
+                        kv.ring_cap,
+                        num_threads,
+                    )
+                }
             }
             _ => {
                 let num_threads = match backend {
@@ -616,10 +686,9 @@ impl Gemma4TextModel {
                         .map(|n| n.get())
                         .unwrap_or(4),
                 };
-                crate::backend::cpu::causal_gqa_attention(
+                crate::backend::cpu::causal_gqa_attention_kv(
                     &q,
-                    &kv.k,
-                    &kv.v,
+                    kv.cpu_kv_ref(),
                     seq_len,
                     past_len,
                     total_kv,

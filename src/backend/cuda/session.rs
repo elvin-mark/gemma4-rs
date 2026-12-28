@@ -729,7 +729,7 @@ impl<'a> CudaSession<'a> {
         head_dim: usize,
         eps: f32,
         write_at_pos: bool,
-        out_is_f16: bool,
+        out_kv_mode: u32,
         kv_ring_cap: usize,
     ) -> Result<()> {
         self.invalidate_xq8_if(out_ptr);
@@ -745,7 +745,7 @@ impl<'a> CudaSession<'a> {
         let mut eps_f = eps;
         let mut ws_u = if w_ptr.is_some() { 1u32 } else { 0u32 };
         let mut wap_u = if write_at_pos { 1u32 } else { 0u32 };
-        let mut f16_u = if out_is_f16 { 1u32 } else { 0u32 };
+        let mut f16_u = out_kv_mode;
         let mut ring_u = kv_ring_cap as u32;
         let mut params: [*mut c_void; 14] = [
             &mut xa as *mut _ as *mut c_void,
@@ -995,7 +995,7 @@ impl<'a> CudaSession<'a> {
         num_kv_heads: usize,
         head_dim: usize,
         sliding_window: Option<usize>,
-        kv_is_f16: bool,
+        kv_mode: u32,
         kv_ring_cap: usize,
     ) -> Result<()> {
         self.gqa_attention_pos(
@@ -1012,7 +1012,7 @@ impl<'a> CudaSession<'a> {
             num_kv_heads,
             head_dim,
             sliding_window,
-            kv_is_f16,
+            kv_mode,
             kv_ring_cap,
         )
     }
@@ -1033,7 +1033,7 @@ impl<'a> CudaSession<'a> {
         num_kv_heads: usize,
         head_dim: usize,
         sliding_window: Option<usize>,
-        kv_is_f16: bool,
+        kv_mode: u32,
         kv_ring_cap: usize,
     ) -> Result<()> {
         self.invalidate_xq8_if(o_ptr);
@@ -1076,7 +1076,7 @@ impl<'a> CudaSession<'a> {
                 let mut nkvh_u = num_kv_heads as u32;
                 let mut hd_u = head_dim as u32;
                 let mut sw_u = sliding_window.unwrap_or(0) as u32;
-                let mut f16_u = if kv_is_f16 { 1u32 } else { 0u32 };
+                let mut f16_u = kv_mode;
                 let mut ring_u = kv_ring_cap as u32;
                 let mut ns_u = num_splits as u32;
                 let mut params1: [*mut c_void; 14] = [
@@ -1156,7 +1156,7 @@ impl<'a> CudaSession<'a> {
         let mut hd_u = head_dim as u32;
         let mut sw_u = sliding_window.unwrap_or(0) as u32;
         let mut hvb_u = if vis_bids_ptr.is_some() { 1u32 } else { 0u32 };
-        let mut f16_u = if kv_is_f16 { 1u32 } else { 0u32 };
+        let mut f16_u = kv_mode;
         let mut ring_u = kv_ring_cap as u32;
         let mut params: [*mut c_void; 16] = [
             &mut qa as *mut _ as *mut c_void,

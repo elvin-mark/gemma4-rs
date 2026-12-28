@@ -16,7 +16,7 @@ use crate::model::{expand_multimodal_tokens, Gemma4Model, SamplingParams};
 use crate::server;
 use crate::tokenizer::format_chat_prompt;
 
-use super::{env_device, env_path, load_model_and_tokenizer, parse_device, req_arg};
+use super::{env_device, env_kv_type, env_path, load_model_and_tokenizer, parse_device, req_arg};
 
 pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = env_path("GEMMA4_MODEL");
@@ -26,6 +26,7 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
     let mut prompt = String::new();
     let mut device = env_device(DevicePreference::Auto)?;
     let mut ctx_size: Option<usize> = None;
+    let mut kv_type = env_kv_type()?;
     let mut kv_cache_path: Option<PathBuf> = None;
     let mut params = SamplingParams::default();
     let mut image_paths: Vec<PathBuf> = Vec::new();
@@ -73,6 +74,10 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
                         .parse()
                         .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
                 );
+            }
+            "--kv-type" => {
+                i += 1;
+                kv_type = crate::model::text::KvCacheType::parse(req_arg(args, i, "--kv-type")?)?;
             }
             "--kv-cache" => {
                 i += 1;
@@ -163,6 +168,7 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
     if let Some(c) = ctx_size {
         model.set_ctx_size(c)?;
     }
+    model.set_kv_type(kv_type);
 
     let mut images = Vec::new();
     for p in &image_paths {
@@ -488,6 +494,7 @@ pub(super) fn cmd_serve(args: &[String]) -> Result<()> {
     let mut port: u16 = 8080;
     let mut device = env_device(DevicePreference::Auto)?;
     let mut ctx_size: Option<usize> = None;
+    let mut kv_type = env_kv_type()?;
     let mut kv_cache_path: Option<PathBuf> = None;
     let mut prefix_cache_slots: usize = 4;
     let mut model_name: Option<String> = None;
@@ -532,6 +539,10 @@ pub(super) fn cmd_serve(args: &[String]) -> Result<()> {
                         .map_err(|_| Error::InvalidArg("invalid --ctx-size".into()))?,
                 );
             }
+            "--kv-type" => {
+                i += 1;
+                kv_type = crate::model::text::KvCacheType::parse(req_arg(args, i, "--kv-type")?)?;
+            }
             "--kv-cache" => {
                 i += 1;
                 kv_cache_path = Some(PathBuf::from(req_arg(args, i, "--kv-cache")?));
@@ -569,6 +580,7 @@ pub(super) fn cmd_serve(args: &[String]) -> Result<()> {
     if let Some(c) = ctx_size {
         model.set_ctx_size(c)?;
     }
+    model.set_kv_type(kv_type);
     server::serve(
         &host,
         port,

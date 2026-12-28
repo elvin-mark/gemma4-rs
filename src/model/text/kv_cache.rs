@@ -3,22 +3,103 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
+use crate::backend::cpu::{quantize_row_q8_0_bytes, CpuKvRef};
 use crate::backend::cuda::{CudaBuffer, CudaGraphExec};
 use crate::backend::metal::MetalBuffer;
 use crate::backend::vulkan::GpuBuffer;
 use crate::backend::Backend;
 use crate::error::{Error, Result};
+use crate::formats::safetensors::f32_to_f16;
 use crate::model::config::Gemma4TextConfig;
 
+/// Storage precision for K/V cache tensors.
+///
+/// - `F16` *(default)*: 2 bytes/element on CPU and GPU (halves CPU RAM & bandwidth vs F32).
+/// - `Q8_0`: 34 bytes per 32 elements (~1.0625 bytes/element; 3.76× smaller than F32, 1.88× smaller than F16).
+/// - `F32`: 4 bytes/element on CPU (highest precision; GPU backends use F16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvCacheType {
+    F32,
+    #[default]
+    F16,
+    Q8_0,
+}
+
+impl KvCacheType {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f32" | "fp32" => Ok(Self::F32),
+            "f16" | "fp16" => Ok(Self::F16),
+            "q8_0" | "q8" | "int8" => Ok(Self::Q8_0),
+            other => Err(Error::InvalidArg(format!(
+                "invalid --kv-type '{other}' (expected f32, f16, or q8_0)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::Q8_0 => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::F32),
+            1 => Ok(Self::F16),
+            2 => Ok(Self::Q8_0),
+            other => Err(Error::InvalidArg(format!(
+                "unsupported KV cache storage type tag {other}"
+            ))),
+        }
+    }
+
+    /// Resolve effective per-layer storage type: `Q8_0` requires `head_dim % 32 == 0`
+    /// (always true for Gemma 4 256/512 heads; falls back to `F16` on tiny synthetic heads).
+    #[inline]
+    pub fn effective_for_head_dim(self, head_dim: usize) -> Self {
+        if self == Self::Q8_0 && !head_dim.is_multiple_of(32) {
+            Self::F16
+        } else {
+            self
+        }
+    }
+
+    /// Bytes required per token for `kv_dim = num_kv_heads * head_dim`.
+    #[inline]
+    pub fn token_bytes(self, kv_dim: usize) -> usize {
+        match self {
+            Self::F32 => kv_dim * 4,
+            Self::F16 => kv_dim * 2,
+            Self::Q8_0 => (kv_dim / 32) * 34,
+        }
+    }
+}
+
 /// Per-layer KV cache storing `[slots, num_kv_heads * head_dim]` tensors
-/// in host RAM (CPU/Vulkan/Metal) or F16 directly in GPU VRAM (CUDA).
+/// in host RAM (F32, F16, or Q8_0) or GPU VRAM (F16 or Q8_0 on CUDA/Metal/Vulkan).
 ///
 /// Sliding-window layers use a fixed-size circular ring buffer (`ring_cap > 0`,
 /// sized to `sliding_window + prefill_margin`) so KV memory stays O(1) at 32K–256K context.
 #[derive(Debug)]
 pub struct LayerKvCache {
+    pub kv_type: KvCacheType,
     pub k: Vec<f32>,
     pub v: Vec<f32>,
+    pub k_f16: Vec<u16>,
+    pub v_f16: Vec<u16>,
+    pub k_q8: Vec<u8>,
+    pub v_q8: Vec<u8>,
     pub(crate) gpu_k: Option<CudaBuffer>,
     pub(crate) gpu_v: Option<CudaBuffer>,
     pub(crate) metal_k: Option<MetalBuffer>,
@@ -34,15 +115,37 @@ pub struct LayerKvCache {
 }
 
 impl LayerKvCache {
+    #[cfg(test)]
     pub(crate) fn new(
         num_kv_heads: usize,
         head_dim: usize,
         sliding_window: usize,
         ring_cap: usize,
     ) -> Self {
+        Self::new_with_type(
+            num_kv_heads,
+            head_dim,
+            sliding_window,
+            ring_cap,
+            KvCacheType::F32,
+        )
+    }
+
+    pub(crate) fn new_with_type(
+        num_kv_heads: usize,
+        head_dim: usize,
+        sliding_window: usize,
+        ring_cap: usize,
+        kv_type: KvCacheType,
+    ) -> Self {
         Self {
+            kv_type: kv_type.effective_for_head_dim(head_dim),
             k: Vec::new(),
             v: Vec::new(),
+            k_f16: Vec::new(),
+            v_f16: Vec::new(),
+            k_q8: Vec::new(),
+            v_q8: Vec::new(),
             gpu_k: None,
             gpu_v: None,
             metal_k: None,
@@ -56,29 +159,118 @@ impl LayerKvCache {
         }
     }
 
+    #[inline]
+    pub fn has_cpu_data(&self) -> bool {
+        match self.kv_type {
+            KvCacheType::F32 => !self.k.is_empty(),
+            KvCacheType::F16 => !self.k_f16.is_empty(),
+            KvCacheType::Q8_0 => !self.k_q8.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn cpu_kv_ref(&self) -> CpuKvRef<'_> {
+        match self.kv_type {
+            KvCacheType::F32 => CpuKvRef::F32(&self.k, &self.v),
+            KvCacheType::F16 => CpuKvRef::F16(&self.k_f16, &self.v_f16),
+            KvCacheType::Q8_0 => CpuKvRef::Q8_0(&self.k_q8, &self.v_q8),
+        }
+    }
+
     pub(crate) fn append(&mut self, new_k: &[f32], new_v: &[f32], add_tokens: usize) {
-        if self.ring_cap == 0 {
-            self.k.extend_from_slice(new_k);
-            self.v.extend_from_slice(new_v);
-        } else {
-            let kv_dim = self.num_kv_heads * self.head_dim;
-            // On initial prefill (`seq_len == 0`), expand ring if a single multimodal prompt exceeds default margin.
-            if self.seq_len == 0 && add_tokens > self.ring_cap.saturating_sub(self.sliding_window) {
-                self.ring_cap = self.sliding_window + add_tokens;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        if self.ring_cap > 0
+            && self.seq_len == 0
+            && add_tokens > self.ring_cap.saturating_sub(self.sliding_window)
+        {
+            self.ring_cap = self.sliding_window + add_tokens;
+        }
+        match self.kv_type {
+            KvCacheType::F32 => {
+                if self.ring_cap == 0 {
+                    self.k.extend_from_slice(new_k);
+                    self.v.extend_from_slice(new_v);
+                } else {
+                    let total_elems = self.ring_cap * kv_dim;
+                    if self.k.len() < total_elems {
+                        self.k.resize(total_elems, 0.0);
+                        self.v.resize(total_elems, 0.0);
+                    }
+                    for t in 0..add_tokens {
+                        let slot = (self.seq_len + t) % self.ring_cap;
+                        let src_off = t * kv_dim;
+                        let dst_off = slot * kv_dim;
+                        self.k[dst_off..dst_off + kv_dim]
+                            .copy_from_slice(&new_k[src_off..src_off + kv_dim]);
+                        self.v[dst_off..dst_off + kv_dim]
+                            .copy_from_slice(&new_v[src_off..src_off + kv_dim]);
+                    }
+                }
             }
-            let total_elems = self.ring_cap * kv_dim;
-            if self.k.len() < total_elems {
-                self.k.resize(total_elems, 0.0);
-                self.v.resize(total_elems, 0.0);
+            KvCacheType::F16 => {
+                if self.ring_cap == 0 {
+                    self.k_f16.reserve(new_k.len());
+                    self.v_f16.reserve(new_v.len());
+                    for &x in new_k {
+                        self.k_f16.push(f32_to_f16(x));
+                    }
+                    for &x in new_v {
+                        self.v_f16.push(f32_to_f16(x));
+                    }
+                } else {
+                    let total_elems = self.ring_cap * kv_dim;
+                    if self.k_f16.len() < total_elems {
+                        self.k_f16.resize(total_elems, 0);
+                        self.v_f16.resize(total_elems, 0);
+                    }
+                    for t in 0..add_tokens {
+                        let slot = (self.seq_len + t) % self.ring_cap;
+                        let src_off = t * kv_dim;
+                        let dst_off = slot * kv_dim;
+                        for (d, &s) in self.k_f16[dst_off..dst_off + kv_dim]
+                            .iter_mut()
+                            .zip(&new_k[src_off..src_off + kv_dim])
+                        {
+                            *d = f32_to_f16(s);
+                        }
+                        for (d, &s) in self.v_f16[dst_off..dst_off + kv_dim]
+                            .iter_mut()
+                            .zip(&new_v[src_off..src_off + kv_dim])
+                        {
+                            *d = f32_to_f16(s);
+                        }
+                    }
+                }
             }
-            for t in 0..add_tokens {
-                let slot = (self.seq_len + t) % self.ring_cap;
-                let src_off = t * kv_dim;
-                let dst_off = slot * kv_dim;
-                self.k[dst_off..dst_off + kv_dim]
-                    .copy_from_slice(&new_k[src_off..src_off + kv_dim]);
-                self.v[dst_off..dst_off + kv_dim]
-                    .copy_from_slice(&new_v[src_off..src_off + kv_dim]);
+            KvCacheType::Q8_0 => {
+                let tok_bytes = (kv_dim / 32) * 34;
+                if self.ring_cap == 0 {
+                    let old_len = self.k_q8.len();
+                    let add_bytes = add_tokens * tok_bytes;
+                    self.k_q8.resize(old_len + add_bytes, 0);
+                    self.v_q8.resize(old_len + add_bytes, 0);
+                    quantize_row_q8_0_bytes(new_k, &mut self.k_q8[old_len..]);
+                    quantize_row_q8_0_bytes(new_v, &mut self.v_q8[old_len..]);
+                } else {
+                    let total_bytes = self.ring_cap * tok_bytes;
+                    if self.k_q8.len() < total_bytes {
+                        self.k_q8.resize(total_bytes, 0);
+                        self.v_q8.resize(total_bytes, 0);
+                    }
+                    for t in 0..add_tokens {
+                        let slot = (self.seq_len + t) % self.ring_cap;
+                        let src_off = t * kv_dim;
+                        let dst_off = slot * tok_bytes;
+                        quantize_row_q8_0_bytes(
+                            &new_k[src_off..src_off + kv_dim],
+                            &mut self.k_q8[dst_off..dst_off + tok_bytes],
+                        );
+                        quantize_row_q8_0_bytes(
+                            &new_v[src_off..src_off + kv_dim],
+                            &mut self.v_q8[dst_off..dst_off + tok_bytes],
+                        );
+                    }
+                }
             }
         }
         self.seq_len += add_tokens;
@@ -87,6 +279,10 @@ impl LayerKvCache {
     fn clear(&mut self) {
         self.k.clear();
         self.v.clear();
+        self.k_f16.clear();
+        self.v_f16.clear();
+        self.k_q8.clear();
+        self.v_q8.clear();
         self.seq_len = 0;
     }
 
@@ -107,12 +303,27 @@ impl LayerKvCache {
     fn truncate(&mut self, new_seq_len: usize) {
         if new_seq_len < self.seq_len {
             if self.ring_cap == 0 {
-                let keep = new_seq_len * self.num_kv_heads * self.head_dim;
+                let kv_dim = self.num_kv_heads * self.head_dim;
+                let keep = new_seq_len * kv_dim;
                 if !self.k.is_empty() {
                     self.k.truncate(keep);
                 }
                 if !self.v.is_empty() {
                     self.v.truncate(keep);
+                }
+                if !self.k_f16.is_empty() {
+                    self.k_f16.truncate(keep);
+                }
+                if !self.v_f16.is_empty() {
+                    self.v_f16.truncate(keep);
+                }
+                if !self.k_q8.is_empty() {
+                    let keep_bytes = new_seq_len * (kv_dim / 32) * 34;
+                    self.k_q8.truncate(keep_bytes);
+                }
+                if !self.v_q8.is_empty() {
+                    let keep_bytes = new_seq_len * (kv_dim / 32) * 34;
+                    self.v_q8.truncate(keep_bytes);
                 }
             }
             self.seq_len = new_seq_len;
@@ -123,6 +334,7 @@ impl LayerKvCache {
 /// Full KV cache across all non-shared decoder layers.
 #[derive(Debug)]
 pub struct KvCache {
+    pub kv_type: KvCacheType,
     pub layers: Vec<Option<LayerKvCache>>,
     pub seq_len: usize,
     /// Captured CUDA Graph + the `CudaScratch::generation` at capture time so any scratch
@@ -132,6 +344,10 @@ pub struct KvCache {
 
 impl KvCache {
     pub fn new(config: &Gemma4TextConfig) -> Self {
+        Self::new_with_type(config, KvCacheType::default())
+    }
+
+    pub fn new_with_type(config: &Gemma4TextConfig, kv_type: KvCacheType) -> Self {
         const RING_PREFILL_MARGIN: usize = 512;
         let layers = (0..config.num_hidden_layers)
             .map(|i| {
@@ -149,16 +365,18 @@ impl KvCache {
                     } else {
                         (0, 0)
                     };
-                    Some(LayerKvCache::new(
+                    Some(LayerKvCache::new_with_type(
                         config.layer_num_kv_heads(i),
                         config.layer_head_dim(i),
                         sw,
                         ring_cap,
+                        kv_type,
                     ))
                 }
             })
             .collect();
         Self {
+            kv_type,
             layers,
             seq_len: 0,
             cuda_graph: None,
@@ -233,24 +451,27 @@ pub struct LayerKvSnapshot {
 #[derive(Debug, Clone)]
 pub struct KvSnapshot {
     pub fingerprint: u64,
-    pub is_f16: bool,
+    pub kv_type: KvCacheType,
     pub seq_len: usize,
     pub tokens: Vec<u32>,
     pub layers: Vec<Option<LayerKvSnapshot>>,
 }
 
 impl KvSnapshot {
-    /// Capture the current `KvCache` (downloading F16 tensors from VRAM on CUDA, or copying host F32).
+    /// Capture the current `KvCache` (downloading F16/Q8_0 tensors from VRAM on GPU, or copying host F32/F16/Q8_0).
     pub fn capture(
         cache: &KvCache,
         tokens: &[u32],
         fingerprint: u64,
         backend: &Backend,
     ) -> Result<Self> {
-        let is_f16 = matches!(
-            backend,
-            Backend::Cuda(_) | Backend::Metal(_) | Backend::Vulkan(_)
-        );
+        let kv_type = match backend {
+            Backend::Cuda(_) | Backend::Metal(_) | Backend::Vulkan(_) => match cache.kv_type {
+                KvCacheType::Q8_0 => KvCacheType::Q8_0,
+                _ => KvCacheType::F16,
+            },
+            Backend::Cpu { .. } => cache.kv_type,
+        };
         let mut layers = Vec::with_capacity(cache.layers.len());
         match backend {
             Backend::Cuda(cu) => {
@@ -263,7 +484,8 @@ impl KvSnapshot {
                         } else {
                             kv.seq_len
                         };
-                        let nbytes = stored_slots * kv_dim * 2;
+                        let eff = kv_type.effective_for_head_dim(kv.head_dim);
+                        let nbytes = stored_slots * eff.token_bytes(kv_dim);
                         let k_bytes = match &kv.gpu_k {
                             Some(buf) if nbytes > 0 => sess.dtoh_bytes(buf.ptr(), nbytes)?,
                             _ => Vec::new(),
@@ -294,7 +516,8 @@ impl KvSnapshot {
                         } else {
                             kv.seq_len
                         };
-                        let nbytes = stored_slots * kv_dim * 2;
+                        let eff = kv_type.effective_for_head_dim(kv.head_dim);
+                        let nbytes = stored_slots * eff.token_bytes(kv_dim);
                         let k_bytes = match &kv.metal_k {
                             Some(buf) if nbytes > 0 => mt.read_kv_bytes(buf, nbytes),
                             _ => Vec::new(),
@@ -324,7 +547,15 @@ impl KvSnapshot {
                         } else {
                             kv.seq_len
                         };
+                        let eff = kv_type.effective_for_head_dim(kv.head_dim);
                         let (k_bytes, v_bytes) = match &kv.vk_kv {
+                            Some(buf) if stored_slots > 0 && eff == KvCacheType::Q8_0 => vk
+                                .read_kv_q8_0_bytes(
+                                    buf,
+                                    stored_slots,
+                                    kv.num_kv_heads,
+                                    kv.head_dim,
+                                ),
                             Some(buf) if stored_slots > 0 => vk.read_kv_f16_bytes(
                                 buf,
                                 stored_slots,
@@ -355,15 +586,37 @@ impl KvSnapshot {
                         } else {
                             kv.seq_len
                         };
-                        let elems = (stored_slots * kv_dim).min(kv.k.len());
-                        let mut k_bytes = Vec::with_capacity(elems * 4);
-                        for &val in &kv.k[..elems] {
-                            k_bytes.extend_from_slice(&val.to_le_bytes());
-                        }
-                        let mut v_bytes = Vec::with_capacity(elems * 4);
-                        for &val in &kv.v[..elems] {
-                            v_bytes.extend_from_slice(&val.to_le_bytes());
-                        }
+                        let (k_bytes, v_bytes) = match kv.kv_type {
+                            KvCacheType::F32 => {
+                                let elems = (stored_slots * kv_dim).min(kv.k.len());
+                                let mut kb = Vec::with_capacity(elems * 4);
+                                for &val in &kv.k[..elems] {
+                                    kb.extend_from_slice(&val.to_le_bytes());
+                                }
+                                let mut vb = Vec::with_capacity(elems * 4);
+                                for &val in &kv.v[..elems] {
+                                    vb.extend_from_slice(&val.to_le_bytes());
+                                }
+                                (kb, vb)
+                            }
+                            KvCacheType::F16 => {
+                                let elems = (stored_slots * kv_dim).min(kv.k_f16.len());
+                                let mut kb = Vec::with_capacity(elems * 2);
+                                for &val in &kv.k_f16[..elems] {
+                                    kb.extend_from_slice(&val.to_le_bytes());
+                                }
+                                let mut vb = Vec::with_capacity(elems * 2);
+                                for &val in &kv.v_f16[..elems] {
+                                    vb.extend_from_slice(&val.to_le_bytes());
+                                }
+                                (kb, vb)
+                            }
+                            KvCacheType::Q8_0 => {
+                                let nbytes = (stored_slots * kv.kv_type.token_bytes(kv_dim))
+                                    .min(kv.k_q8.len());
+                                (kv.k_q8[..nbytes].to_vec(), kv.v_q8[..nbytes].to_vec())
+                            }
+                        };
                         layers.push(Some(LayerKvSnapshot {
                             num_kv_heads: kv.num_kv_heads,
                             head_dim: kv.head_dim,
@@ -380,7 +633,7 @@ impl KvSnapshot {
         }
         Ok(Self {
             fingerprint,
-            is_f16,
+            kv_type,
             seq_len: cache.seq_len,
             tokens: tokens.to_vec(),
             layers,
@@ -424,10 +677,16 @@ impl KvSnapshot {
         cache.cuda_graph = None;
         match backend {
             Backend::Cuda(cu) => {
-                if !self.is_f16 {
-                    return Err(Error::InvalidArg(
-                        "KV cache snapshot is host F32, cannot restore into CUDA F16 cache".into(),
-                    ));
+                let expected = match cache.kv_type {
+                    KvCacheType::Q8_0 => KvCacheType::Q8_0,
+                    _ => KvCacheType::F16,
+                };
+                if self.kv_type != expected {
+                    return Err(Error::InvalidArg(format!(
+                        "KV cache snapshot is {}, cannot restore into CUDA {} cache",
+                        self.kv_type.as_str(),
+                        expected.as_str()
+                    )));
                 }
                 let mut sess = cu.begin_session()?;
                 for (dst_opt, src_opt) in cache.layers.iter_mut().zip(self.layers.iter()) {
@@ -439,7 +698,8 @@ impl KvSnapshot {
                             } else {
                                 self.seq_len.max(512)
                             };
-                            let alloc_bytes = alloc_slots * kv_dim * 2;
+                            let eff = expected.effective_for_head_dim(src.head_dim);
+                            let alloc_bytes = alloc_slots * eff.token_bytes(kv_dim);
                             let (k_ptr, _) =
                                 sess.ensure_kv_buf(&mut dst.gpu_k, 0, alloc_bytes, alloc_bytes)?;
                             let (v_ptr, _) =
@@ -460,10 +720,16 @@ impl KvSnapshot {
                 }
             }
             Backend::Metal(mt) => {
-                if !self.is_f16 {
-                    return Err(Error::InvalidArg(
-                        "KV cache snapshot is host F32, cannot restore into Metal F16 cache".into(),
-                    ));
+                let expected = match cache.kv_type {
+                    KvCacheType::Q8_0 => KvCacheType::Q8_0,
+                    _ => KvCacheType::F16,
+                };
+                if self.kv_type != expected {
+                    return Err(Error::InvalidArg(format!(
+                        "KV cache snapshot is {}, cannot restore into Metal {} cache",
+                        self.kv_type.as_str(),
+                        expected.as_str()
+                    )));
                 }
                 for (dst_opt, src_opt) in cache.layers.iter_mut().zip(self.layers.iter()) {
                     match (dst_opt, src_opt) {
@@ -474,11 +740,20 @@ impl KvSnapshot {
                             } else {
                                 self.seq_len.max(512)
                             };
-                            let alloc_bytes = alloc_slots * kv_dim * 2;
+                            let eff = expected.effective_for_head_dim(src.head_dim);
+                            let alloc_bytes = alloc_slots * eff.token_bytes(kv_dim);
                             mt.ensure_kv_buf(&mut dst.metal_k, 0, alloc_bytes, alloc_bytes)?;
                             mt.ensure_kv_buf(&mut dst.metal_v, 0, alloc_bytes, alloc_bytes)?;
-                            mt.write_kv_bytes(dst.metal_k.as_ref().unwrap(), &src.k_bytes);
-                            mt.write_kv_bytes(dst.metal_v.as_ref().unwrap(), &src.v_bytes);
+                            let (mk, mv) = match (dst.metal_k.as_ref(), dst.metal_v.as_ref()) {
+                                (Some(mk), Some(mv)) => (mk, mv),
+                                _ => {
+                                    return Err(Error::Backend(
+                                        "Metal KV buffer missing after restore allocation".into(),
+                                    ))
+                                }
+                            };
+                            mt.write_kv_bytes(mk, &src.k_bytes);
+                            mt.write_kv_bytes(mv, &src.v_bytes);
                             dst.ring_cap = src.ring_cap;
                             dst.sliding_window = src.sliding_window;
                             dst.seq_len = self.seq_len;
@@ -493,11 +768,16 @@ impl KvSnapshot {
                 }
             }
             Backend::Vulkan(vk) => {
-                if !self.is_f16 {
-                    return Err(Error::InvalidArg(
-                        "KV cache snapshot is host F32, cannot restore into Vulkan F16 cache"
-                            .into(),
-                    ));
+                let expected = match cache.kv_type {
+                    KvCacheType::Q8_0 => KvCacheType::Q8_0,
+                    _ => KvCacheType::F16,
+                };
+                if self.kv_type != expected {
+                    return Err(Error::InvalidArg(format!(
+                        "KV cache snapshot is {}, cannot restore into Vulkan {} cache",
+                        self.kv_type.as_str(),
+                        expected.as_str()
+                    )));
                 }
                 for (dst_opt, src_opt) in cache.layers.iter_mut().zip(self.layers.iter()) {
                     match (dst_opt, src_opt) {
@@ -513,16 +793,38 @@ impl KvSnapshot {
                             } else {
                                 self.seq_len.max(512)
                             };
-                            let alloc_u32s = alloc_slots * kv_dim;
+                            let eff = expected.effective_for_head_dim(src.head_dim);
+                            let tok_u32s = if eff == KvCacheType::Q8_0 {
+                                src.num_kv_heads * (src.head_dim / 32) * 18
+                            } else {
+                                kv_dim
+                            };
+                            let alloc_u32s = alloc_slots * tok_u32s;
                             vk.ensure_kv_buf(&mut dst.vk_kv, 0, alloc_u32s, alloc_u32s)?;
-                            vk.write_kv_f16_bytes(
-                                dst.vk_kv.as_ref().unwrap(),
-                                &src.k_bytes,
-                                &src.v_bytes,
-                                stored_slots,
-                                src.num_kv_heads,
-                                src.head_dim,
-                            );
+                            let vk_kv = dst.vk_kv.as_ref().ok_or_else(|| {
+                                Error::Backend(
+                                    "Vulkan KV buffer missing after restore allocation".into(),
+                                )
+                            })?;
+                            if eff == KvCacheType::Q8_0 {
+                                vk.write_kv_q8_0_bytes(
+                                    vk_kv,
+                                    &src.k_bytes,
+                                    &src.v_bytes,
+                                    stored_slots,
+                                    src.num_kv_heads,
+                                    src.head_dim,
+                                );
+                            } else {
+                                vk.write_kv_f16_bytes(
+                                    vk_kv,
+                                    &src.k_bytes,
+                                    &src.v_bytes,
+                                    stored_slots,
+                                    src.num_kv_heads,
+                                    src.head_dim,
+                                );
+                            }
                             dst.ring_cap = src.ring_cap;
                             dst.sliding_window = src.sliding_window;
                             dst.seq_len = self.seq_len;
@@ -537,36 +839,74 @@ impl KvSnapshot {
                 }
             }
             Backend::Cpu { .. } => {
-                if self.is_f16 {
-                    return Err(Error::InvalidArg(
-                        "KV cache snapshot is CUDA F16, cannot restore into host F32 cache".into(),
-                    ));
+                if self.kv_type != cache.kv_type {
+                    return Err(Error::InvalidArg(format!(
+                        "KV cache snapshot is {}, cannot restore into host {} cache",
+                        self.kv_type.as_str(),
+                        cache.kv_type.as_str()
+                    )));
                 }
                 for (dst_opt, src_opt) in cache.layers.iter_mut().zip(self.layers.iter()) {
                     match (dst_opt, src_opt) {
                         (Some(dst), Some(src)) => {
                             let kv_dim = src.num_kv_heads * src.head_dim;
-                            let k_f32: Vec<f32> = src
-                                .k_bytes
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|&c| f32::from_le_bytes(c))
-                                .collect();
-                            let v_f32: Vec<f32> = src
-                                .v_bytes
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|&c| f32::from_le_bytes(c))
-                                .collect();
-                            dst.k = k_f32;
-                            dst.v = v_f32;
-                            if src.ring_cap > 0 {
-                                let total = src.ring_cap * kv_dim;
-                                if dst.k.len() < total {
-                                    dst.k.resize(total, 0.0);
-                                    dst.v.resize(total, 0.0);
+                            match dst.kv_type {
+                                KvCacheType::F32 => {
+                                    dst.k = src
+                                        .k_bytes
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| f32::from_le_bytes(c))
+                                        .collect();
+                                    dst.v = src
+                                        .v_bytes
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| f32::from_le_bytes(c))
+                                        .collect();
+                                    if src.ring_cap > 0 {
+                                        let total = src.ring_cap * kv_dim;
+                                        if dst.k.len() < total {
+                                            dst.k.resize(total, 0.0);
+                                            dst.v.resize(total, 0.0);
+                                        }
+                                    }
+                                }
+                                KvCacheType::F16 => {
+                                    dst.k_f16 = src
+                                        .k_bytes
+                                        .as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| u16::from_le_bytes(c))
+                                        .collect();
+                                    dst.v_f16 = src
+                                        .v_bytes
+                                        .as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| u16::from_le_bytes(c))
+                                        .collect();
+                                    if src.ring_cap > 0 {
+                                        let total = src.ring_cap * kv_dim;
+                                        if dst.k_f16.len() < total {
+                                            dst.k_f16.resize(total, 0);
+                                            dst.v_f16.resize(total, 0);
+                                        }
+                                    }
+                                }
+                                KvCacheType::Q8_0 => {
+                                    dst.k_q8 = src.k_bytes.clone();
+                                    dst.v_q8 = src.v_bytes.clone();
+                                    if src.ring_cap > 0 {
+                                        let total = src.ring_cap * dst.kv_type.token_bytes(kv_dim);
+                                        if dst.k_q8.len() < total {
+                                            dst.k_q8.resize(total, 0);
+                                            dst.v_q8.resize(total, 0);
+                                        }
+                                    }
                                 }
                             }
                             dst.ring_cap = src.ring_cap;
@@ -601,7 +941,7 @@ impl KvSnapshot {
             w.write_all(KV_SNAPSHOT_MAGIC)?;
             w.write_all(&KV_SNAPSHOT_VERSION.to_le_bytes())?;
             w.write_all(&self.fingerprint.to_le_bytes())?;
-            w.write_all(&[u8::from(self.is_f16)])?;
+            w.write_all(&[self.kv_type.to_u8()])?;
             w.write_all(&(self.seq_len as u64).to_le_bytes())?;
             w.write_all(&(self.tokens.len() as u64).to_le_bytes())?;
             for &tok in &self.tokens {
@@ -664,9 +1004,9 @@ impl KvSnapshot {
                     .into(),
             ));
         }
-        let mut f16_b = [0u8; 1];
-        r.read_exact(&mut f16_b)?;
-        let is_f16 = f16_b[0] != 0;
+        let mut kv_type_b = [0u8; 1];
+        r.read_exact(&mut kv_type_b)?;
+        let kv_type = KvCacheType::from_u8(kv_type_b[0])?;
         let seq_len = read_u64(&mut r)? as usize;
         let num_tokens = read_u64(&mut r)? as usize;
         let mut tokens = Vec::with_capacity(num_tokens);
@@ -703,7 +1043,7 @@ impl KvSnapshot {
         }
         Ok(Self {
             fingerprint,
-            is_f16,
+            kv_type,
             seq_len,
             tokens,
             layers,
@@ -808,7 +1148,7 @@ mod tests {
             fingerprint: 0x1234,
             tokens,
             seq_len,
-            is_f16: true,
+            kv_type: KvCacheType::F16,
             layers: vec![Some(LayerKvSnapshot {
                 num_kv_heads: 1,
                 head_dim: 2,

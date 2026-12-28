@@ -11,8 +11,9 @@ mod pool;
 mod quant;
 
 pub use ops::{
-    axpy_f32, causal_gqa_attention, dot_f32, geglu, gelu_pytorch_tanh, layernorm_no_bias,
-    matmul_nt, rmsnorm, silu, softmax_inplace, vision_attention,
+    axpy_f32, axpy_f32_f16, axpy_f32_q8_0, causal_gqa_attention, causal_gqa_attention_kv, dot_f32,
+    dot_f32_f16, dot_f32_q8_0, geglu, gelu_pytorch_tanh, layernorm_no_bias, matmul_nt,
+    quantize_row_q8_0_bytes, rmsnorm, silu, softmax_inplace, vision_attention, CpuKvRef,
 };
 pub use pool::{default_cpu_threads, parallel_for};
 pub use quant::{argmax_matvec_quantized, matmul_nt_quantized, mlp_gate_up_geglu_quantized};
@@ -358,5 +359,60 @@ mod tests {
                 "sliding ring mismatch: got {a} exp {b}"
             );
         }
+
+        // Also verify F16 and Q8_0 CPU KV attention closely match F32 reference
+        let k_f16: Vec<u16> = k_lin
+            .iter()
+            .map(|&x| crate::formats::safetensors::f32_to_f16(x))
+            .collect();
+        let v_f16: Vec<u16> = v_lin
+            .iter()
+            .map(|&x| crate::formats::safetensors::f32_to_f16(x))
+            .collect();
+        let got_f16 = causal_gqa_attention_kv(
+            &q,
+            CpuKvRef::F16(&k_f16, &v_f16),
+            1,
+            past_len,
+            total_kv,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            None,
+            None,
+            0,
+            4,
+        );
+        let max_f16 = got_f16
+            .iter()
+            .zip(exp_full.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_f16 < 1e-3, "CPU F16 KV attention max_diff={max_f16}");
+
+        let mut k_q8 = vec![0u8; (k_lin.len() / 32) * 34];
+        let mut v_q8 = vec![0u8; (v_lin.len() / 32) * 34];
+        quantize_row_q8_0_bytes(&k_lin, &mut k_q8);
+        quantize_row_q8_0_bytes(&v_lin, &mut v_q8);
+        let got_q8 = causal_gqa_attention_kv(
+            &q,
+            CpuKvRef::Q8_0(&k_q8, &v_q8),
+            1,
+            past_len,
+            total_kv,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            None,
+            None,
+            0,
+            4,
+        );
+        let max_q8 = got_q8
+            .iter()
+            .zip(exp_full.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_q8 < 5e-3, "CPU Q8_0 KV attention max_diff={max_q8}");
     }
 }

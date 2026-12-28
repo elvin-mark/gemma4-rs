@@ -1437,3 +1437,122 @@ pub(super) unsafe fn axpy_f32_avx2(dst: &mut [f32], src: &[f32], scale: f32) {
         i += 1;
     }
 }
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn dot_f32_f16_avx2_f16c(a: &[f32], b: &[u16]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let n16 = n & !15;
+    let n8 = n & !7;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i < n16 {
+        let vh0 = _mm_loadu_si128(bp.add(i) as *const __m128i);
+        let vh1 = _mm_loadu_si128(bp.add(i + 8) as *const __m128i);
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_cvtph_ps(vh0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), _mm256_cvtph_ps(vh1), acc1);
+        i += 16;
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    while i < n8 {
+        let vh = _mm_loadu_si128(bp.add(i) as *const __m128i);
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_cvtph_ps(vh), acc0);
+        i += 8;
+    }
+    let mut s = hsum256_ps(acc0);
+    while i < n {
+        s += *ap.add(i) * f16_to_f32(*bp.add(i));
+        i += 1;
+    }
+    s
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn axpy_f32_f16_avx2_f16c(dst: &mut [f32], src: &[u16], scale: f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let n8 = n & !7;
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let vs = _mm256_set1_ps(scale);
+    let mut i = 0;
+    while i < n8 {
+        let vh = _mm_loadu_si128(sp.add(i) as *const __m128i);
+        let vf = _mm256_cvtph_ps(vh);
+        let vd = _mm256_loadu_ps(dp.add(i));
+        _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(vs, vf, vd));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) += scale * f16_to_f32(*sp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn dot_f32_q8_0_avx2_f16c(a: &[f32], b: &[u8]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let nb = a.len() / 32;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc = _mm256_setzero_ps();
+    for blk in 0..nb {
+        let blk_ptr = bp.add(blk * 34);
+        let d_bits = u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)]);
+        let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d_bits as i32)));
+        let vd = _mm256_set1_ps(d);
+        let qp = blk_ptr.add(2);
+        let xp = ap.add(blk * 32);
+
+        let mut bsum = _mm256_setzero_ps();
+        for sub in 0..4 {
+            let q8 = _mm_loadl_epi64(qp.add(sub * 8) as *const __m128i);
+            let qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
+            bsum = _mm256_fmadd_ps(qf, _mm256_loadu_ps(xp.add(sub * 8)), bsum);
+        }
+        acc = _mm256_fmadd_ps(bsum, vd, acc);
+    }
+    hsum256_ps(acc)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn axpy_f32_q8_0_avx2_f16c(dst: &mut [f32], src: &[u8], scale: f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let nb = dst.len() / 32;
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    for blk in 0..nb {
+        let blk_ptr = sp.add(blk * 34);
+        let d_bits = u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)]);
+        let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d_bits as i32)));
+        let vs = _mm256_set1_ps(scale * d);
+        let qp = blk_ptr.add(2);
+        let out_p = dp.add(blk * 32);
+
+        for sub in 0..4 {
+            let q8 = _mm_loadl_epi64(qp.add(sub * 8) as *const __m128i);
+            let qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
+            let vd = _mm256_loadu_ps(out_p.add(sub * 8));
+            _mm256_storeu_ps(out_p.add(sub * 8), _mm256_fmadd_ps(vs, qf, vd));
+        }
+    }
+}

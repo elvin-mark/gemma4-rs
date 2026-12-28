@@ -66,6 +66,7 @@ COMMON OPTIONS:
   --mtp-steps <N>        Draft tokens per speculative step [default: 4]
   --device <MODE>        auto | cpu | gpu | cuda | metal | vulkan [default: auto]
   --ctx-size, -c <N>     Maximum context length [default: model max_position_embeddings]
+  --kv-type <TYPE>       KV cache precision: f16 | q8_0 | f32 [default: $GEMMA4_KV_TYPE or f16]
   --kv-cache <PATH>      Load/save prefix KV cache snapshot on disk (generate/chat/serve)
   --prefix-cache-slots N Host-RAM prefix LRU slots for serve [default: 4]
   --max-tokens <N>       Maximum tokens to generate [default: 128]
@@ -97,6 +98,7 @@ ENVIRONMENT VARIABLES:
   GEMMA4_MMPROJ          Default value for --mmproj
   GEMMA4_MTP             Default value for --mtp
   GEMMA4_DEVICE          Default value for --device
+  GEMMA4_KV_TYPE         Default value for --kv-type (f16 | q8_0 | f32)
   GEMMA4_CACHE_DIR       Override model cache directory [default: ~/.cache/gemma4/models]
   HF_TOKEN               Optional HuggingFace token for gated repos
 
@@ -130,6 +132,13 @@ pub(crate) fn env_device(default: DevicePreference) -> Result<DevicePreference> 
     match std::env::var("GEMMA4_DEVICE") {
         Ok(val) if !val.trim().is_empty() => parse_device(val.trim()),
         _ => Ok(default),
+    }
+}
+
+pub(crate) fn env_kv_type() -> Result<crate::model::text::KvCacheType> {
+    match std::env::var("GEMMA4_KV_TYPE") {
+        Ok(v) if !v.trim().is_empty() => crate::model::text::KvCacheType::parse(&v),
+        _ => Ok(crate::model::text::KvCacheType::default()),
     }
 }
 

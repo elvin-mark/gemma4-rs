@@ -23,7 +23,7 @@ use crate::media::{ProcessedAudio, ProcessedImage};
 use crate::model::audio::Gemma4AudioModel;
 use crate::model::config::Gemma4Config;
 use crate::model::mtp::Gemma4MtpDrafter;
-use crate::model::text::{Gemma4TextModel, KvCache, KvSnapshot};
+use crate::model::text::{Gemma4TextModel, KvCache, KvCacheType, KvSnapshot};
 use crate::model::vision::{Gemma4VisionModel, MultimodalEmbedder};
 
 /// Top-level Gemma 4 Conditional Generation model (Text + Vision + Audio + LM Head + optional MTP).
@@ -38,6 +38,8 @@ pub struct Gemma4Model {
     pub mtp_drafter: Option<Gemma4MtpDrafter>,
     /// Effective maximum context length (`<= config.text_config.max_position_embeddings`), configurable via `--ctx-size`.
     pub max_ctx_len: usize,
+    /// KV cache storage precision (`F16` default, `Q8_0` optional, `F32` CPU-only), configurable via `--kv-type`.
+    pub kv_type: KvCacheType,
     /// Declared last so all resident GPU weight buffers are dropped before the Vulkan/CUDA device.
     pub backend: Backend,
 }
@@ -148,6 +150,7 @@ impl Gemma4Model {
             lm_head,
             mtp_drafter: None,
             max_ctx_len,
+            kv_type: KvCacheType::default(),
         })
     }
 
@@ -274,6 +277,7 @@ impl Gemma4Model {
             lm_head,
             mtp_drafter: None,
             max_ctx_len,
+            kv_type: KvCacheType::default(),
             backend,
         })
     }
@@ -313,8 +317,12 @@ impl Gemma4Model {
         Ok(())
     }
 
+    pub fn set_kv_type(&mut self, kv_type: KvCacheType) {
+        self.kv_type = kv_type;
+    }
+
     pub fn new_cache(&self) -> KvCache {
-        KvCache::new(&self.config.text_config)
+        KvCache::new_with_type(&self.config.text_config, self.kv_type)
     }
 
     /// Deterministic 64-bit model & KV-layout fingerprint (FNV-1a) used to validate `KvSnapshot`s.
@@ -346,7 +354,10 @@ impl Gemma4Model {
         }
         mix(
             &mut h,
-            &[u8::from(matches!(self.backend, Backend::Cuda(_)))],
+            &[
+                u8::from(matches!(self.backend, Backend::Cuda(_))),
+                self.kv_type.to_u8(),
+            ],
         );
         // Mix a tiny sample of actual token embedding weights to distinguish quantizations/fine-tunes
         let sample_ids: [u32; 3] = [

@@ -865,7 +865,7 @@ impl CudaBackend {
             num_kv_heads,
             head_dim,
             sliding_window,
-            false,
+            0,
             0,
         )?;
         sess.dtoh_f32(o_ptr, q.len())

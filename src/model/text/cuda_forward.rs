@@ -9,7 +9,7 @@ use crate::backend::cuda::{
 };
 use crate::backend::WeightMatrix;
 use crate::error::{Error, Result};
-use crate::model::text::kv_cache::KvCache;
+use crate::model::text::kv_cache::{KvCache, KvCacheType};
 
 use super::Gemma4TextModel;
 
@@ -145,17 +145,24 @@ impl Gemma4TextModel {
                     Error::Model(format!("layer {layer_idx} missing KV cache slot"))
                 })?;
                 let kv_dim = layer.self_attn.num_kv_heads * layer.self_attn.head_dim;
+                let eff_kv = match cache.kv_type {
+                    KvCacheType::Q8_0 => {
+                        KvCacheType::Q8_0.effective_for_head_dim(layer.self_attn.head_dim)
+                    }
+                    _ => KvCacheType::F16,
+                };
+                let tok_bytes = eff_kv.token_bytes(kv_dim);
                 let (old_bytes, need_bytes, min_bytes) = if kv.ring_cap > 0 {
                     if past_len == 0 && seq_len > kv.ring_cap.saturating_sub(kv.sliding_window) {
                         kv.ring_cap = kv.sliding_window + seq_len;
                     }
-                    let ring_bytes = kv.ring_cap * kv_dim * 2;
+                    let ring_bytes = kv.ring_cap * tok_bytes;
                     (0, ring_bytes, ring_bytes)
                 } else {
                     (
-                        past_len * kv_dim * 2,
-                        (past_len + seq_len) * kv_dim * 2,
-                        512 * kv_dim * 2,
+                        past_len * tok_bytes,
+                        (past_len + seq_len) * tok_bytes,
+                        512 * tok_bytes,
                     )
                 };
                 let (_, rk) =
@@ -282,7 +289,7 @@ impl Gemma4TextModel {
                 hd,
                 eps,
                 false,
-                false,
+                0,
                 0,
             )?;
 
@@ -311,8 +318,12 @@ impl Gemma4TextModel {
                         .ok_or_else(|| Error::Backend("missing CUDA k_proj".into()))?;
                     sess.linear(ptrs.normed_ptr, k_desc, ptrs.k_ptr, seq_len)?;
 
+                    let gpu_kv_mode = match cache.kv_type.effective_for_head_dim(hd) {
+                        KvCacheType::Q8_0 => 2u32,
+                        _ => 1u32,
+                    };
                     if attn.use_k_eq_v {
-                        // Fused V RMSNorm written directly to F16 KV cache at position (reads raw k_ptr)
+                        // Fused V RMSNorm written directly to F16/Q8_0 KV cache at position (reads raw k_ptr)
                         sess.rmsnorm_rope_kv(
                             ptrs.k_ptr,
                             None,
@@ -325,7 +336,7 @@ impl Gemma4TextModel {
                             hd,
                             eps,
                             true,
-                            true,
+                            gpu_kv_mode,
                             kv_ring_cap,
                         )?;
                     } else {
@@ -347,12 +358,12 @@ impl Gemma4TextModel {
                             hd,
                             eps,
                             true,
-                            true,
+                            gpu_kv_mode,
                             kv_ring_cap,
                         )?;
                     }
 
-                    // Fused K RMSNorm + RoPE written directly to F16 KV cache at position (zero DtoD!)
+                    // Fused K RMSNorm + RoPE written directly to F16/Q8_0 KV cache at position (zero DtoD!)
                     let kn_ptr = attn.k_norm.as_ref().and_then(|n| n.cuda_ptr());
                     sess.rmsnorm_rope_kv(
                         ptrs.k_ptr,
@@ -366,7 +377,7 @@ impl Gemma4TextModel {
                         hd,
                         eps,
                         true,
-                        true,
+                        gpu_kv_mode,
                         kv_ring_cap,
                     )?;
                     layer_idx
@@ -407,6 +418,10 @@ impl Gemma4TextModel {
                     && ptrs.vis_bids_ptr.is_some()
             };
 
+            let attn_kv_mode = match cache.kv_type.effective_for_head_dim(hd) {
+                KvCacheType::Q8_0 => 2u32,
+                _ => 1u32,
+            };
             sess.gqa_attention_pos(
                 ptrs.q_ptr,
                 src_k_ptr,
@@ -425,7 +440,7 @@ impl Gemma4TextModel {
                 nkvh,
                 hd,
                 sliding_win,
-                true,
+                attn_kv_mode,
                 kv_src.ring_cap,
             )?;
 

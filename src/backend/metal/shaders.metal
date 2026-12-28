@@ -958,3 +958,241 @@ kernel void gqa_attn_reduce_f32(
         o_vec[d] = acc * inv_l;
     }
 }
+
+// Q8_0 GQA attention (standard 34-byte GGML Q8_0 blocks, head_dim % 32 == 0, head_dim <= 512).
+kernel void gqa_attn_q8_0(
+    device const float* Q      [[buffer(0)]],
+    device const uchar* K_cache [[buffer(1)]],
+    device const uchar* V_cache [[buffer(2)]],
+    device const int* vis_bids [[buffer(3)]],
+    device float* O            [[buffer(4)]],
+    constant GqaParams& p      [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    uint qi = tgid.x;
+    uint h  = tgid.y;
+    if (qi >= p.seq_len || h >= p.num_heads) return;
+
+    uint tid = lid.x;
+    uint w   = lid.y;
+    uint hd  = p.head_dim;
+    uint nb  = hd >> 5u;
+    size_t head_bytes = size_t(nb) * 34u;
+    uint kvh = h / (p.num_heads / p.num_kv_heads);
+    uint q_pos = p.past_len + qi;
+
+    device const float* q_vec = Q + (size_t(qi) * p.num_heads + h) * hd;
+    float q_reg[16];
+    float o_reg[16];
+    for (uint i = 0u; i < nb; ++i) {
+        q_reg[i] = q_vec[i * 32u + tid];
+        o_reg[i] = 0.0f;
+    }
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[4][512];
+
+    if (p.has_vis_bidir != 0u) {
+        int qb = vis_bids[qi];
+        for (uint ki = w; ki < p.total_kv; ki += 4u) {
+            bool causal = (ki <= q_pos);
+            bool same_block = (qb >= 0 && ki >= p.past_len && qb == vis_bids[ki - p.past_len]);
+            uint dist = (q_pos >= ki) ? (q_pos - ki) : (ki - q_pos);
+            bool in_win = (p.sliding_window == 0u) || (dist < p.sliding_window);
+            if (!((causal || same_block) && in_win)) continue;
+
+            uint slot = (p.kv_ring_cap > 0u) ? (ki % p.kv_ring_cap) : ki;
+            size_t kv_off = (size_t(slot) * p.num_kv_heads + kvh) * head_bytes;
+            device const uchar* k_blk = K_cache + kv_off;
+            float dot = 0.0f;
+            for (uint i = 0u; i < nb; ++i) {
+                device const uchar* b = k_blk + size_t(i) * 34u;
+                float d_sc = f16_bits_to_f32(ushort(b[0]) | (ushort(b[1]) << 8));
+                dot = fma(q_reg[i], d_sc * float(as_type<char>(b[2u + tid])), dot);
+            }
+            float s = simd_sum(dot);
+            float new_m = max(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+            float exp_s   = exp(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            device const uchar* v_blk = V_cache + kv_off;
+            for (uint i = 0u; i < nb; ++i) {
+                device const uchar* b = v_blk + size_t(i) * 34u;
+                float d_sc = f16_bits_to_f32(ushort(b[0]) | (ushort(b[1]) << 8));
+                o_reg[i] = fma(exp_s * d_sc, float(as_type<char>(b[2u + tid])), o_reg[i] * exp_old);
+            }
+        }
+    } else {
+        uint ki_end = min(q_pos + 1u, p.total_kv);
+        uint ki_start = (p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
+                      ? (q_pos + 1u - p.sliding_window) : 0u;
+        for (uint ki = ki_start + w; ki < ki_end; ki += 4u) {
+            uint slot = (p.kv_ring_cap > 0u) ? (ki % p.kv_ring_cap) : ki;
+            size_t kv_off = (size_t(slot) * p.num_kv_heads + kvh) * head_bytes;
+            device const uchar* k_blk = K_cache + kv_off;
+            float dot = 0.0f;
+            for (uint i = 0u; i < nb; ++i) {
+                device const uchar* b = k_blk + size_t(i) * 34u;
+                float d_sc = f16_bits_to_f32(ushort(b[0]) | (ushort(b[1]) << 8));
+                dot = fma(q_reg[i], d_sc * float(as_type<char>(b[2u + tid])), dot);
+            }
+            float s = simd_sum(dot);
+            float new_m = max(m_max, s);
+            float exp_old = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+            float exp_s   = exp(s - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            device const uchar* v_blk = V_cache + kv_off;
+            for (uint i = 0u; i < nb; ++i) {
+                device const uchar* b = v_blk + size_t(i) * 34u;
+                float d_sc = f16_bits_to_f32(ushort(b[0]) | (ushort(b[1]) << 8));
+                o_reg[i] = fma(exp_s * d_sc, float(as_type<char>(b[2u + tid])), o_reg[i] * exp_old);
+            }
+        }
+    }
+
+    for (uint i = 0u; i < nb; ++i) {
+        sm_o[w][i * 32u + tid] = o_reg[i];
+    }
+    if (tid == 0u) {
+        sm_m[w] = m_max;
+        sm_l[w] = l_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (w == 0u) {
+        float g_m = -1e30f;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (sm_l[j] > 0.0f) g_m = max(g_m, sm_m[j]);
+        }
+        float a0 = (sm_l[0] > 0.0f) ? exp(sm_m[0] - g_m) : 0.0f;
+        float a1 = (sm_l[1] > 0.0f) ? exp(sm_m[1] - g_m) : 0.0f;
+        float a2 = (sm_l[2] > 0.0f) ? exp(sm_m[2] - g_m) : 0.0f;
+        float a3 = (sm_l[3] > 0.0f) ? exp(sm_m[3] - g_m) : 0.0f;
+        float g_l = sm_l[0] * a0 + sm_l[1] * a1 + sm_l[2] * a2 + sm_l[3] * a3;
+        float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        device float* o_vec = O + (size_t(qi) * p.num_heads + h) * hd;
+        for (uint d = tid; d < hd; d += 32u) {
+            float acc = a0 * sm_o[0][d] + a1 * sm_o[1][d]
+                      + a2 * sm_o[2][d] + a3 * sm_o[3][d];
+            o_vec[d] = acc * inv_l;
+        }
+    }
+}
+
+kernel void gqa_attn_split_q8_0(
+    device const float* Q       [[buffer(0)]],
+    device const uchar* K_cache [[buffer(1)]],
+    device const uchar* V_cache [[buffer(2)]],
+    device float* split_out     [[buffer(3)]],
+    constant GqaSplitParams& p  [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    uint sp = tgid.x;
+    uint h  = tgid.y;
+    if (sp >= p.num_splits || h >= p.num_heads) return;
+
+    uint tid = lid.x;
+    uint w   = lid.y;
+    uint hd  = p.head_dim;
+    uint nb  = hd >> 5u;
+    size_t head_bytes = size_t(nb) * 34u;
+    uint q_pos = p.past_len;
+    uint ki_end = min(q_pos + 1u, p.total_kv);
+    uint ki_start = (p.sliding_window > 0u && q_pos + 1u > p.sliding_window)
+                  ? (q_pos + 1u - p.sliding_window) : 0u;
+    uint kv_len = (ki_end > ki_start) ? (ki_end - ki_start) : 0u;
+    uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
+    uint s_start = ki_start + sp * chunk;
+    uint s_end = min(s_start + chunk, ki_end);
+
+    size_t out_stride = size_t(2u + hd);
+    device float* sp_dst = split_out + (size_t(h) * p.num_splits + sp) * out_stride;
+
+    if (s_start >= s_end) {
+        if (w == 0u && tid == 0u) {
+            sp_dst[0] = -1e30f;
+            sp_dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    uint kvh = h / (p.num_heads / p.num_kv_heads);
+    device const float* q_vec = Q + size_t(h) * hd;
+
+    float q_reg[16];
+    float o_reg[16];
+    for (uint i = 0u; i < nb; ++i) {
+        q_reg[i] = q_vec[i * 32u + tid];
+        o_reg[i] = 0.0f;
+    }
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[4][512];
+
+    for (uint ki = s_start + w; ki < s_end; ki += 4u) {
+        uint slot = (p.kv_ring_cap > 0u) ? (ki % p.kv_ring_cap) : ki;
+        size_t kv_off = (size_t(slot) * p.num_kv_heads + kvh) * head_bytes;
+        device const uchar* k_blk = K_cache + kv_off;
+        float dot = 0.0f;
+        for (uint i = 0u; i < nb; ++i) {
+            device const uchar* b = k_blk + size_t(i) * 34u;
+            float d_sc = f16_bits_to_f32(ushort(b[0]) | (ushort(b[1]) << 8));
+            dot = fma(q_reg[i], d_sc * float(as_type<char>(b[2u + tid])), dot);
+        }
+        float s = simd_sum(dot);
+        float new_m = max(m_max, s);
+        float exp_old = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+        float exp_s   = exp(s - new_m);
+        l_sum = l_sum * exp_old + exp_s;
+        m_max = new_m;
+
+        device const uchar* v_blk = V_cache + kv_off;
+        for (uint i = 0u; i < nb; ++i) {
+            device const uchar* b = v_blk + size_t(i) * 34u;
+            float d_sc = f16_bits_to_f32(ushort(b[0]) | (ushort(b[1]) << 8));
+            o_reg[i] = fma(exp_s * d_sc, float(as_type<char>(b[2u + tid])), o_reg[i] * exp_old);
+        }
+    }
+
+    for (uint i = 0u; i < nb; ++i) {
+        sm_o[w][i * 32u + tid] = o_reg[i];
+    }
+    if (tid == 0u) {
+        sm_m[w] = m_max;
+        sm_l[w] = l_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (w == 0u) {
+        float g_m = -1e30f;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (sm_l[j] > 0.0f) g_m = max(g_m, sm_m[j]);
+        }
+        float a0 = (sm_l[0] > 0.0f) ? exp(sm_m[0] - g_m) : 0.0f;
+        float a1 = (sm_l[1] > 0.0f) ? exp(sm_m[1] - g_m) : 0.0f;
+        float a2 = (sm_l[2] > 0.0f) ? exp(sm_m[2] - g_m) : 0.0f;
+        float a3 = (sm_l[3] > 0.0f) ? exp(sm_m[3] - g_m) : 0.0f;
+        float g_l = sm_l[0] * a0 + sm_l[1] * a1 + sm_l[2] * a2 + sm_l[3] * a3;
+        if (tid == 0u) {
+            sp_dst[0] = g_m;
+            sp_dst[1] = g_l;
+        }
+        for (uint d = tid; d < hd; d += 32u) {
+            sp_dst[2u + d] = a0 * sm_o[0][d] + a1 * sm_o[1][d]
+                           + a2 * sm_o[2][d] + a3 * sm_o[3][d];
+        }
+    }
+}

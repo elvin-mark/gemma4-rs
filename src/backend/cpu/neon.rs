@@ -178,3 +178,52 @@ pub(super) unsafe fn matvec_bf16_neon(
         *out_ptr.add(col) = s;
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+pub(super) unsafe fn dot_f32_q8_0_neon(a: &[f32], b: &[u8]) -> f32 {
+    use std::arch::aarch64::*;
+    let nb = a.len() / 32;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc = vdupq_n_f32(0.0);
+    for blk in 0..nb {
+        let blk_ptr = bp.add(blk * 34);
+        let d = vdupq_n_f32(f16_to_f32(u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)])));
+        let q0 = vld1q_s8(blk_ptr.add(2) as *const i8);
+        let q1 = vld1q_s8(blk_ptr.add(18) as *const i8);
+        let xp = ap.add(blk * 32);
+        let bsum = vaddq_f32(
+            neon_dot_i8x16_f32(q0, xp),
+            neon_dot_i8x16_f32(q1, xp.add(16)),
+        );
+        acc = vfmaq_f32(acc, bsum, d);
+    }
+    vaddvq_f32(acc)
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) unsafe fn axpy_f32_q8_0_neon(dst: &mut [f32], src: &[u8], scale: f32) {
+    use std::arch::aarch64::*;
+    let nb = dst.len() / 32;
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    for blk in 0..nb {
+        let blk_ptr = sp.add(blk * 34);
+        let d = f16_to_f32(u16::from_le_bytes([*blk_ptr, *blk_ptr.add(1)]));
+        let vs = vdupq_n_f32(scale * d);
+        for half in 0..2 {
+            let q = vld1q_s8(blk_ptr.add(2 + half * 16) as *const i8);
+            let lo16 = vmovl_s8(vget_low_s8(q));
+            let hi16 = vmovl_s8(vget_high_s8(q));
+            let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+            let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+            let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+            let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+            let base = dp.add(blk * 32 + half * 16);
+            vst1q_f32(base, vfmaq_f32(vld1q_f32(base), vs, f0));
+            vst1q_f32(base.add(4), vfmaq_f32(vld1q_f32(base.add(4)), vs, f1));
+            vst1q_f32(base.add(8), vfmaq_f32(vld1q_f32(base.add(8)), vs, f2));
+            vst1q_f32(base.add(12), vfmaq_f32(vld1q_f32(base.add(12)), vs, f3));
+        }
+    }
+}

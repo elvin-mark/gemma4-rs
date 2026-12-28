@@ -1,9 +1,10 @@
 #version 450
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-// FlashDecoding Split-KV & causal/sliding GQA attention over packed-F16 interleaved KV cache.
-// KV layout: for each (slot, kvh), `half_hd = head_dim / 2` uints of K followed by `half_hd` uints of V,
-// where each uint holds 2 IEEE-754 halfs via packHalf2x16 / unpackHalf2x16.
+// FlashDecoding Split-KV & causal/sliding GQA attention over packed-F16 or padded-Q8_0 interleaved KV cache.
+// F16 layout (`kv_is_q8 == 0`): for each (slot, kvh), `half_hd = head_dim / 2` uints of K followed by `half_hd` uints of V.
+// Q8_0 layout (`kv_is_q8 == 1`, `head_dim % 32 == 0`): for each (slot, kvh), `nb * 9` uints of K followed by `nb * 9` uints of V,
+// where each 32-element block is 9 uints: `u[0]` = f16 scale in low 16 bits, `u[1..8]` = 32 signed i8 quants (4 per uint).
 // Requires head_dim <= 512 and (head_dim % 2 == 0).
 layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
 layout(set = 0, binding = 1) readonly buffer BufKV { uint KV[]; };
@@ -19,7 +20,20 @@ layout(push_constant) uniform PushConstants {
     uint sliding_window;
     uint kv_ring_cap;
     uint num_splits;
+    uint kv_is_q8;
 } pc;
+
+vec2 decode_q8_pair(uint base_u32, uint pair_idx) {
+    uint blk = pair_idx >> 4u;
+    uint elem = (pair_idx & 15u) << 1u;
+    uint blk_off = base_u32 + blk * 9u;
+    float d = unpackHalf2x16(KV[blk_off]).x;
+    uint word = KV[blk_off + 1u + (elem >> 2u)];
+    int shift = int((elem & 3u) << 3u);
+    float q0 = float(bitfieldExtract(int(word), shift, 8));
+    float q1 = float(bitfieldExtract(int(word), shift + 8, 8));
+    return vec2(q0 * d, q1 * d);
+}
 
 shared float sdot[64];
 
@@ -81,15 +95,19 @@ void main() {
     float m_max = -1e30;
     float l_sum = 0.0;
 
+    uint q8_head_u32 = (hd >> 5u) * 9u;
     for (uint ki = s_start; ki < s_end; ++ki) {
         uint slot = (pc.kv_ring_cap > 0u) ? (ki % pc.kv_ring_cap) : ki;
-        // Each (slot, kvh) has `half_hd` uints of K followed by `half_hd` uints of V (`hd` uints total).
-        uint kv_base = (slot * pc.num_kv_heads + kvh) * hd;
+        uint kv_base = (pc.kv_is_q8 != 0u)
+            ? ((slot * pc.num_kv_heads + kvh) * (q8_head_u32 << 1u))
+            : ((slot * pc.num_kv_heads + kvh) * hd);
         float dot = 0.0;
         for (uint i = 0u; i < n_pairs; ++i) {
             uint p = tid + (i << 6u);
             if (p < half_hd) {
-                vec2 kv = unpackHalf2x16(KV[kv_base + p]);
+                vec2 kv = (pc.kv_is_q8 != 0u)
+                    ? decode_q8_pair(kv_base, p)
+                    : unpackHalf2x16(KV[kv_base + p]);
                 dot = fma(q_reg[i].x, kv.x, dot);
                 dot = fma(q_reg[i].y, kv.y, dot);
             }
@@ -111,11 +129,13 @@ void main() {
         l_sum = l_sum * exp_old + exp_s;
         m_max = new_m;
 
-        uint v_base = kv_base + half_hd;
+        uint v_base = (pc.kv_is_q8 != 0u) ? (kv_base + q8_head_u32) : (kv_base + half_hd);
         for (uint i = 0u; i < n_pairs; ++i) {
             uint p = tid + (i << 6u);
             if (p < half_hd) {
-                vec2 vv = unpackHalf2x16(KV[v_base + p]);
+                vec2 vv = (pc.kv_is_q8 != 0u)
+                    ? decode_q8_pair(v_base, p)
+                    : unpackHalf2x16(KV[v_base + p]);
                 o_reg[i] = fma(vec2(exp_s), vv, o_reg[i] * exp_old);
             }
         }

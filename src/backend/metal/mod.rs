@@ -60,6 +60,8 @@ pub struct MetalBackend {
     pso_vision_attn: Id,
     pso_gqa_attn: Id,
     pso_gqa_attn_split: Id,
+    pso_gqa_attn_q8_0: Id,
+    pso_gqa_attn_split_q8_0: Id,
     pso_gqa_attn_reduce: Id,
     scratch: Mutex<MetalScratch>,
 }
@@ -90,6 +92,8 @@ impl Drop for MetalBackend {
                 self.pso_vision_attn,
                 self.pso_gqa_attn,
                 self.pso_gqa_attn_split,
+                self.pso_gqa_attn_q8_0,
+                self.pso_gqa_attn_split_q8_0,
                 self.pso_gqa_attn_reduce,
             ] {
                 self.handle.fns.release(pso);
@@ -206,6 +210,8 @@ impl MetalBackend {
             let pso_vision_attn = make_pso("vision_attn_f32")?;
             let pso_gqa_attn = make_pso("gqa_attn_f16")?;
             let pso_gqa_attn_split = make_pso("gqa_attn_split_f16")?;
+            let pso_gqa_attn_q8_0 = make_pso("gqa_attn_q8_0")?;
+            let pso_gqa_attn_split_q8_0 = make_pso("gqa_attn_split_q8_0")?;
             let pso_gqa_attn_reduce = make_pso("gqa_attn_reduce_f32")?;
 
             let sel_release = fns.sel("release");
@@ -260,6 +266,8 @@ impl MetalBackend {
                 pso_vision_attn,
                 pso_gqa_attn,
                 pso_gqa_attn_split,
+                pso_gqa_attn_q8_0,
+                pso_gqa_attn_split_q8_0,
                 pso_gqa_attn_reduce,
                 scratch: Mutex::new(MetalScratch::new()),
             })
@@ -1270,6 +1278,39 @@ impl MetalBackend {
         }
     }
 
+    /// Quantize newly computed F32 K/V slices into GGML Q8_0 (34 bytes / 32 floats) directly in unified Metal memory.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_kv_q8_0(
+        &self,
+        k_buf: &MetalBuffer,
+        v_buf: &MetalBuffer,
+        new_k: &[f32],
+        new_v: &[f32],
+        past_len: usize,
+        add_tokens: usize,
+        kv_dim: usize,
+        ring_cap: usize,
+    ) {
+        let tok_bytes = (kv_dim / 32) * 34;
+        let k_ptr = k_buf.contents_mut();
+        let v_ptr = v_buf.contents_mut();
+        for t in 0..add_tokens {
+            let slot = if ring_cap > 0 {
+                (past_len + t) % ring_cap
+            } else {
+                past_len + t
+            };
+            let src_off = t * kv_dim;
+            let dst_off = slot * tok_bytes;
+            unsafe {
+                let kd = std::slice::from_raw_parts_mut(k_ptr.add(dst_off), tok_bytes);
+                let vd = std::slice::from_raw_parts_mut(v_ptr.add(dst_off), tok_bytes);
+                crate::backend::cpu::quantize_row_q8_0_bytes(&new_k[src_off..src_off + kv_dim], kd);
+                crate::backend::cpu::quantize_row_q8_0_bytes(&new_v[src_off..src_off + kv_dim], vd);
+            }
+        }
+    }
+
     pub(crate) fn read_kv_bytes(&self, buf: &MetalBuffer, nbytes: usize) -> Vec<u8> {
         let n = nbytes.min(buf.capacity_bytes());
         let mut out = vec![0u8; n];
@@ -1307,6 +1348,7 @@ impl MetalBackend {
         sliding_window: Option<usize>,
         vision_block_ids: Option<&[i32]>,
         kv_ring_cap: usize,
+        kv_is_q8: bool,
     ) -> Result<Vec<f32>> {
         if head_dim > 512 {
             return Err(Error::Backend(format!(
@@ -1363,9 +1405,12 @@ impl MetalBackend {
 
                     let (_pool, cmd, enc) = self.begin_cmd()?;
                     // Stage 1: Split-KV attention
-                    self.handle
-                        .fns
-                        .msg1_void(enc, self.sel_set_pso, self.pso_gqa_attn_split);
+                    let pso_split = if kv_is_q8 {
+                        self.pso_gqa_attn_split_q8_0
+                    } else {
+                        self.pso_gqa_attn_split
+                    };
+                    self.handle.fns.msg1_void(enc, self.sel_set_pso, pso_split);
                     self.handle
                         .fns
                         .set_buffer(enc, self.sel_set_buf, q_buf.raw(), 0, 0);
@@ -1480,9 +1525,12 @@ impl MetalBackend {
             };
 
             let (_pool, cmd, enc) = self.begin_cmd()?;
-            self.handle
-                .fns
-                .msg1_void(enc, self.sel_set_pso, self.pso_gqa_attn);
+            let pso_main = if kv_is_q8 {
+                self.pso_gqa_attn_q8_0
+            } else {
+                self.pso_gqa_attn
+            };
+            self.handle.fns.msg1_void(enc, self.sel_set_pso, pso_main);
             self.handle
                 .fns
                 .set_buffer(enc, self.sel_set_buf, q_buf.raw(), 0, 0);

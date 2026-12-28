@@ -1,10 +1,14 @@
 //! F32 GEMV/GEMM, vector primitives, norms, activations, and GQA/Vision attention.
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use super::avx2::{axpy_f32_avx2, dot_f32_avx2, matvec_nt_avx2};
+use super::avx2::{
+    axpy_f32_avx2, axpy_f32_f16_avx2_f16c, axpy_f32_q8_0_avx2_f16c, dot_f32_avx2,
+    dot_f32_f16_avx2_f16c, dot_f32_q8_0_avx2_f16c, matvec_nt_avx2,
+};
 #[cfg(target_arch = "aarch64")]
-use super::neon::{axpy_f32_neon, dot_f32_neon};
+use super::neon::{axpy_f32_neon, axpy_f32_q8_0_neon, dot_f32_neon, dot_f32_q8_0_neon};
 use super::pool::{parallel_for, SyncMutPtr};
+use crate::formats::safetensors::{f16_to_f32, f32_to_f16};
 
 // ============================================================================
 // F32 GEMV / GEMM (AVX2+FMA + Persistent ThreadPool)
@@ -181,6 +185,190 @@ pub fn axpy_f32(dst: &mut [f32], src: &[f32], scale: f32) {
     }
 }
 
+/// Fast SIMD dot product between `f32` query and `f16` (`u16` bits) KV vector.
+#[inline]
+pub fn dot_f32_f16(a: &[f32], b: &[u16]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
+    {
+        // SAFETY: AVX2 + FMA + F16C checked.
+        return unsafe { dot_f32_f16_avx2_f16c(a, b) };
+    }
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &h)| x * f16_to_f32(h))
+        .sum()
+}
+
+/// Fast SIMD `dst[i] += scale * f16_to_f32(src[i])` for F16 KV value accumulation.
+#[inline]
+pub fn axpy_f32_f16(dst: &mut [f32], src: &[u16], scale: f32) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
+    {
+        // SAFETY: AVX2 + FMA + F16C checked.
+        unsafe { axpy_f32_f16_avx2_f16c(dst, src, scale) };
+        return;
+    }
+    for (d, &h) in dst.iter_mut().zip(src.iter()) {
+        *d += scale * f16_to_f32(h);
+    }
+}
+
+/// Fast SIMD dot product between `f32` query and standard 34-byte GGML `Q8_0` KV blocks.
+#[inline]
+pub fn dot_f32_q8_0(a: &[f32], b: &[u8]) -> f32 {
+    debug_assert_eq!(a.len() % 32, 0);
+    debug_assert_eq!(b.len(), (a.len() / 32) * 34);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
+    {
+        // SAFETY: AVX2 + FMA + F16C checked.
+        return unsafe { dot_f32_q8_0_avx2_f16c(a, b) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        return unsafe { dot_f32_q8_0_neon(a, b) };
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut total = 0.0f32;
+        for (x_blk, q_blk) in a
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<34>().0.iter())
+        {
+            let d = f16_to_f32(u16::from_le_bytes([q_blk[0], q_blk[1]]));
+            let mut sum = 0.0f32;
+            for (&xv, &qb) in x_blk.iter().zip(q_blk[2..].iter()) {
+                sum += xv * (qb as i8 as f32);
+            }
+            total += sum * d;
+        }
+        total
+    }
+}
+
+/// Fast SIMD `dst[i] += scale * dequant_q8_0(src)[i]` for Q8_0 KV value accumulation.
+#[inline]
+pub fn axpy_f32_q8_0(dst: &mut [f32], src: &[u8], scale: f32) {
+    debug_assert_eq!(dst.len() % 32, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 32) * 34);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
+    {
+        // SAFETY: AVX2 + FMA + F16C checked.
+        unsafe { axpy_f32_q8_0_avx2_f16c(dst, src, scale) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe { axpy_f32_q8_0_neon(dst, src, scale) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (d_blk, q_blk) in dst
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<34>().0.iter())
+    {
+        let s = scale * f16_to_f32(u16::from_le_bytes([q_blk[0], q_blk[1]]));
+        for (dv, &qb) in d_blk.iter_mut().zip(q_blk[2..].iter()) {
+            *dv += s * (qb as i8 as f32);
+        }
+    }
+}
+
+/// Quantize `src` (`len % 32 == 0`) into standard 34-byte GGML `Q8_0` blocks in `dst`.
+pub fn quantize_row_q8_0_bytes(src: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(src.len() % 32, 0);
+    debug_assert_eq!(dst.len(), (src.len() / 32) * 34);
+    for (x_blk, out_blk) in src
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<34>().0.iter_mut())
+    {
+        let mut amax = 0.0f32;
+        for &v in x_blk {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        let d = amax / 127.0;
+        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+        let d_bits = f32_to_f16(d).to_le_bytes();
+        out_blk[0] = d_bits[0];
+        out_blk[1] = d_bits[1];
+        for (dst_q, &v) in out_blk[2..].iter_mut().zip(x_blk.iter()) {
+            *dst_q = (v * inv_d).round().clamp(-127.0, 127.0) as i8 as u8;
+        }
+    }
+}
+
+/// Borrowed CPU KV cache view supporting F32, F16, and GGML Q8_0 storage.
+#[derive(Clone, Copy)]
+pub enum CpuKvRef<'a> {
+    F32(&'a [f32], &'a [f32]),
+    F16(&'a [u16], &'a [u16]),
+    Q8_0(&'a [u8], &'a [u8]),
+}
+
+impl<'a> CpuKvRef<'a> {
+    #[inline]
+    fn dot_k(&self, q_vec: &[f32], slot_head_idx: usize, head_dim: usize) -> f32 {
+        match *self {
+            CpuKvRef::F32(k, _) => {
+                let off = slot_head_idx * head_dim;
+                dot_f32(q_vec, &k[off..off + head_dim])
+            }
+            CpuKvRef::F16(k, _) => {
+                let off = slot_head_idx * head_dim;
+                dot_f32_f16(q_vec, &k[off..off + head_dim])
+            }
+            CpuKvRef::Q8_0(k, _) => {
+                let row_bytes = (head_dim / 32) * 34;
+                let off = slot_head_idx * row_bytes;
+                dot_f32_q8_0(q_vec, &k[off..off + row_bytes])
+            }
+        }
+    }
+
+    #[inline]
+    fn axpy_v(&self, o_vec: &mut [f32], slot_head_idx: usize, head_dim: usize, w: f32) {
+        match *self {
+            CpuKvRef::F32(_, v) => {
+                let off = slot_head_idx * head_dim;
+                axpy_f32(o_vec, &v[off..off + head_dim], w);
+            }
+            CpuKvRef::F16(_, v) => {
+                let off = slot_head_idx * head_dim;
+                axpy_f32_f16(o_vec, &v[off..off + head_dim], w);
+            }
+            CpuKvRef::Q8_0(_, v) => {
+                let row_bytes = (head_dim / 32) * 34;
+                let off = slot_head_idx * row_bytes;
+                axpy_f32_q8_0(o_vec, &v[off..off + row_bytes], w);
+            }
+        }
+    }
+}
+
 /// Exact Gemma4RMSNorm: `x * pow(mean(x^2) + eps, -0.5) * weight` (weight is plain `w`, NOT `1 + w`!).
 pub fn rmsnorm(x: &[f32], weight: Option<&[f32]>, rows: usize, dim: usize, eps: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * dim];
@@ -262,17 +450,51 @@ pub fn softmax_inplace(logits: &mut [f32]) {
     }
 }
 
-/// Multi-threaded causal / sliding-window / vision-bidirectional GQA attention (`scaling = 1.0`).
+/// Multi-threaded causal / sliding-window / vision-bidirectional GQA attention (`scaling = 1.0`)
+/// over F32 CPU KV caches (thin wrapper over `causal_gqa_attention_kv`).
+#[allow(clippy::too_many_arguments)]
+pub fn causal_gqa_attention(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    seq_len: usize,
+    past_len: usize,
+    total_kv: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    sliding_window: Option<usize>,
+    vision_block_ids: Option<&[i32]>,
+    kv_ring_cap: usize,
+    num_threads: usize,
+) -> Vec<f32> {
+    causal_gqa_attention_kv(
+        q,
+        CpuKvRef::F32(k_cache, v_cache),
+        seq_len,
+        past_len,
+        total_kv,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        sliding_window,
+        vision_block_ids,
+        kv_ring_cap,
+        num_threads,
+    )
+}
+
+/// Multi-threaded causal / sliding-window / vision-bidirectional GQA attention (`scaling = 1.0`)
+/// supporting F32, F16, and GGML Q8_0 CPU KV caches.
 ///
 /// For single-token decode (`seq_len == 1 && vision_block_ids.is_none()`), uses tiled
 /// Split-KV FlashDecoding grouped by KV head: each K/V vector is loaded once for all
 /// `kv_groups` query heads sharing that KV head (cutting RAM bandwidth by `kv_groups`x)
 /// and long KV histories are split across all available CPU threads.
 #[allow(clippy::too_many_arguments)]
-pub fn causal_gqa_attention(
+pub fn causal_gqa_attention_kv(
     q: &[f32],
-    k_cache: &[f32],
-    v_cache: &[f32],
+    kv_cache: CpuKvRef<'_>,
     seq_len: usize,
     past_len: usize,
     total_kv: usize,
@@ -353,12 +575,11 @@ pub fn causal_gqa_attention(
                     } else {
                         ki
                     };
-                    let k_off = (slot * num_kv_heads + kvh) * head_dim;
-                    let k_vec = &k_cache[k_off..k_off + head_dim];
+                    let slot_head = slot * num_kv_heads + kvh;
                     for g in 0..kv_groups {
                         let h = h_base + g;
                         let q_vec = &q[h * head_dim..(h + 1) * head_dim];
-                        tile_scores[g * TILE + ti] = dot_f32(q_vec, k_vec);
+                        tile_scores[g * TILE + ti] = kv_cache.dot_k(q_vec, slot_head, head_dim);
                     }
                 }
 
@@ -401,12 +622,16 @@ pub fn causal_gqa_attention(
                     } else {
                         ki
                     };
-                    let v_off = (slot * num_kv_heads + kvh) * head_dim;
-                    let v_vec = &v_cache[v_off..v_off + head_dim];
+                    let slot_head = slot * num_kv_heads + kvh;
                     for g in 0..kv_groups {
                         let w = tile_scores[g * TILE + ti];
                         if w != 0.0 {
-                            axpy_f32(&mut o_acc[g * head_dim..(g + 1) * head_dim], v_vec, w);
+                            kv_cache.axpy_v(
+                                &mut o_acc[g * head_dim..(g + 1) * head_dim],
+                                slot_head,
+                                head_dim,
+                                w,
+                            );
                         }
                     }
                 }
@@ -507,9 +732,8 @@ pub fn causal_gqa_attention(
                         } else {
                             ki
                         };
-                        let k_vec = &k_cache[(slot * num_kv_heads + kvh) * head_dim
-                            ..(slot * num_kv_heads + kvh + 1) * head_dim];
-                        scores[ki] = dot_f32(q_vec, k_vec);
+                        let slot_head = slot * num_kv_heads + kvh;
+                        scores[ki] = kv_cache.dot_k(q_vec, slot_head, head_dim);
                     } else {
                         scores[ki] = f32::NEG_INFINITY;
                     }
@@ -522,9 +746,8 @@ pub fn causal_gqa_attention(
                     } else {
                         ki
                     };
-                    let k_vec = &k_cache[(slot * num_kv_heads + kvh) * head_dim
-                        ..(slot * num_kv_heads + kvh + 1) * head_dim];
-                    *score = dot_f32(q_vec, k_vec);
+                    let slot_head = slot * num_kv_heads + kvh;
+                    *score = kv_cache.dot_k(q_vec, slot_head, head_dim);
                 }
                 softmax_inplace(&mut scores[ki_start..ki_end]);
             }
@@ -542,9 +765,8 @@ pub fn causal_gqa_attention(
                 } else {
                     ki
                 };
-                let v_vec = &v_cache[(slot * num_kv_heads + kvh) * head_dim
-                    ..(slot * num_kv_heads + kvh + 1) * head_dim];
-                axpy_f32(o_vec, v_vec, w);
+                let slot_head = slot * num_kv_heads + kvh;
+                kv_cache.axpy_v(o_vec, slot_head, head_dim, w);
             }
         }
     });

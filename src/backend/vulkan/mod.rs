@@ -302,7 +302,7 @@ impl VulkanBackend {
             let pl_matvec_quant = create_pipeline(&fns, device, desc_layout, MATVEC_QUANT_SPV, 20)?;
             let pl_rmsnorm = create_pipeline(&fns, device, desc_layout, RMSNORM_SPV, 16)?;
             let pl_geglu = create_pipeline(&fns, device, desc_layout, GEGLU_SPV, 8)?;
-            let pl_gqa_attn = create_pipeline(&fns, device, desc_layout, GQA_ATTN_SPV, 36)?;
+            let pl_gqa_attn = create_pipeline(&fns, device, desc_layout, GQA_ATTN_SPV, 40)?;
             let pl_gqa_attn_reduce =
                 create_pipeline(&fns, device, desc_layout, GQA_ATTN_REDUCE_SPV, 12)?;
 
@@ -1115,7 +1115,163 @@ impl VulkanBackend {
         }
     }
 
-    /// GPU-accelerated causal / sliding-window GQA attention over persistent packed-F16 Vulkan KV cache.
+    /// Quantize newly computed F32 K/V slices into padded-Q8_0 (9 u32s per 32 floats) interleaved in Vulkan KV buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_kv_q8_0(
+        &self,
+        kv_buf: &GpuBuffer,
+        new_k: &[f32],
+        new_v: &[f32],
+        past_len: usize,
+        add_tokens: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        ring_cap: usize,
+    ) {
+        let nb = head_dim / 32;
+        let q8_head_u32 = nb * 9;
+        let stride_u32 = q8_head_u32 * 2;
+        let kv_ptr = kv_buf.mapped as *mut u32;
+        let mut tmp_k = vec![0u8; nb * 34];
+        let mut tmp_v = vec![0u8; nb * 34];
+        for t in 0..add_tokens {
+            let slot = if ring_cap > 0 {
+                (past_len + t) % ring_cap
+            } else {
+                past_len + t
+            };
+            for kvh in 0..num_kv_heads {
+                let src_base = (t * num_kv_heads + kvh) * head_dim;
+                crate::backend::cpu::quantize_row_q8_0_bytes(
+                    &new_k[src_base..src_base + head_dim],
+                    &mut tmp_k,
+                );
+                crate::backend::cpu::quantize_row_q8_0_bytes(
+                    &new_v[src_base..src_base + head_dim],
+                    &mut tmp_v,
+                );
+                let dst_base = (slot * num_kv_heads + kvh) * stride_u32;
+                unsafe {
+                    let dst = std::slice::from_raw_parts_mut(kv_ptr.add(dst_base), stride_u32);
+                    for b in 0..nb {
+                        let kb = &tmp_k[b * 34..(b + 1) * 34];
+                        let vb = &tmp_v[b * 34..(b + 1) * 34];
+                        let ko = b * 9;
+                        let vo = q8_head_u32 + b * 9;
+                        dst[ko] = u16::from_le_bytes([kb[0], kb[1]]) as u32;
+                        dst[vo] = u16::from_le_bytes([vb[0], vb[1]]) as u32;
+                        for w in 0..8 {
+                            dst[ko + 1 + w] = u32::from_le_bytes([
+                                kb[2 + w * 4],
+                                kb[3 + w * 4],
+                                kb[4 + w * 4],
+                                kb[5 + w * 4],
+                            ]);
+                            dst[vo + 1 + w] = u32::from_le_bytes([
+                                vb[2 + w * 4],
+                                vb[3 + w * 4],
+                                vb[4 + w * 4],
+                                vb[5 + w * 4],
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Extract separate standard 34-byte GGML Q8_0 K and V byte vectors from the interleaved Vulkan KV buffer.
+    pub(crate) fn read_kv_q8_0_bytes(
+        &self,
+        kv_buf: &GpuBuffer,
+        stored_slots: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let nb = head_dim / 32;
+        let q8_head_u32 = nb * 9;
+        let stride_u32 = q8_head_u32 * 2;
+        let total_u32 = stored_slots * num_kv_heads * stride_u32;
+        let n_bytes = stored_slots * num_kv_heads * nb * 34;
+        let mut k_bytes = Vec::with_capacity(n_bytes);
+        let mut v_bytes = Vec::with_capacity(n_bytes);
+        if total_u32 == 0 || total_u32 > kv_buf.capacity_floats {
+            return (k_bytes, v_bytes);
+        }
+        let kv_ptr = kv_buf.mapped as *const u32;
+        for slot in 0..stored_slots {
+            for kvh in 0..num_kv_heads {
+                let base = (slot * num_kv_heads + kvh) * stride_u32;
+                unsafe {
+                    let src = std::slice::from_raw_parts(kv_ptr.add(base), stride_u32);
+                    for b in 0..nb {
+                        let ko = b * 9;
+                        let vo = q8_head_u32 + b * 9;
+                        k_bytes.extend_from_slice(&(src[ko] as u16).to_le_bytes());
+                        v_bytes.extend_from_slice(&(src[vo] as u16).to_le_bytes());
+                        for w in 0..8 {
+                            k_bytes.extend_from_slice(&src[ko + 1 + w].to_le_bytes());
+                            v_bytes.extend_from_slice(&src[vo + 1 + w].to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        (k_bytes, v_bytes)
+    }
+
+    /// Restore separate standard 34-byte GGML Q8_0 K and V byte slices into the interleaved Vulkan KV buffer.
+    pub(crate) fn write_kv_q8_0_bytes(
+        &self,
+        kv_buf: &GpuBuffer,
+        k_bytes: &[u8],
+        v_bytes: &[u8],
+        stored_slots: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) {
+        let nb = head_dim / 32;
+        let q8_head_u32 = nb * 9;
+        let stride_u32 = q8_head_u32 * 2;
+        let head_bytes = nb * 34;
+        let kv_ptr = kv_buf.mapped as *mut u32;
+        for slot in 0..stored_slots {
+            for kvh in 0..num_kv_heads {
+                let src_byte = (slot * num_kv_heads + kvh) * head_bytes;
+                if src_byte + head_bytes > k_bytes.len() || src_byte + head_bytes > v_bytes.len() {
+                    break;
+                }
+                let dst_base = (slot * num_kv_heads + kvh) * stride_u32;
+                unsafe {
+                    let dst = std::slice::from_raw_parts_mut(kv_ptr.add(dst_base), stride_u32);
+                    for b in 0..nb {
+                        let kb = &k_bytes[src_byte + b * 34..src_byte + (b + 1) * 34];
+                        let vb = &v_bytes[src_byte + b * 34..src_byte + (b + 1) * 34];
+                        let ko = b * 9;
+                        let vo = q8_head_u32 + b * 9;
+                        dst[ko] = u16::from_le_bytes([kb[0], kb[1]]) as u32;
+                        dst[vo] = u16::from_le_bytes([vb[0], vb[1]]) as u32;
+                        for w in 0..8 {
+                            dst[ko + 1 + w] = u32::from_le_bytes([
+                                kb[2 + w * 4],
+                                kb[3 + w * 4],
+                                kb[4 + w * 4],
+                                kb[5 + w * 4],
+                            ]);
+                            dst[vo + 1 + w] = u32::from_le_bytes([
+                                vb[2 + w * 4],
+                                vb[3 + w * 4],
+                                vb[4 + w * 4],
+                                vb[5 + w * 4],
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// GPU-accelerated causal / sliding-window GQA attention over persistent packed-F16 or Q8_0 Vulkan KV cache.
     /// Uses FlashDecoding Split-KV for single-token decode (`seq_len == 1`) with `kv_len >= 128`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gqa_attention(
@@ -1130,6 +1286,7 @@ impl VulkanBackend {
         head_dim: usize,
         sliding_window: Option<usize>,
         kv_ring_cap: usize,
+        kv_is_q8: bool,
     ) -> Result<Vec<f32>> {
         if head_dim > 512 || !head_dim.is_multiple_of(2) {
             return Err(Error::Backend(format!(
@@ -1169,6 +1326,7 @@ impl VulkanBackend {
             sliding_window: u32,
             kv_ring_cap: u32,
             num_splits: u32,
+            kv_is_q8: u32,
         }
         let pc = GqaPc {
             seq_len: seq_len as u32,
@@ -1180,6 +1338,7 @@ impl VulkanBackend {
             sliding_window: sliding_window.unwrap_or(0) as u32,
             kv_ring_cap: kv_ring_cap as u32,
             num_splits: num_splits as u32,
+            kv_is_q8: u32::from(kv_is_q8),
         };
 
         unsafe {
@@ -1438,6 +1597,7 @@ mod tests {
                 head_dim,
                 None,
                 0,
+                false,
             )
             .unwrap();
         let exp_pre = crate::backend::cpu::causal_gqa_attention(
@@ -1476,6 +1636,7 @@ mod tests {
                 head_dim,
                 None,
                 0,
+                false,
             )
             .unwrap();
         let exp_dec = crate::backend::cpu::causal_gqa_attention(
@@ -1540,6 +1701,7 @@ mod tests {
                 head_dim,
                 Some(sw),
                 ring_cap,
+                false,
             )
             .unwrap();
         let exp_sw = crate::backend::cpu::causal_gqa_attention(
@@ -1563,5 +1725,63 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_sw < 1e-5, "vulkan sliding ring gqa max_diff={max_sw}");
+
+        // 4. Q8_0 KV cache Split-KV decode parity vs CPU Q8_0 KV attention
+        let q8_tok_u32s = num_kv_heads * (head_dim / 32) * 18;
+        let mut q8_buf = None;
+        vk.ensure_kv_buf(
+            &mut q8_buf,
+            0,
+            total_kv * q8_tok_u32s,
+            total_kv * q8_tok_u32s,
+        )
+        .unwrap();
+        vk.append_kv_q8_0(
+            q8_buf.as_ref().unwrap(),
+            &k_f32,
+            &v_f32,
+            0,
+            total_kv,
+            num_kv_heads,
+            head_dim,
+            0,
+        );
+        let got_q8 = vk
+            .gqa_attention(
+                q_dec,
+                q8_buf.as_ref().unwrap(),
+                1,
+                total_kv - 1,
+                total_kv,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                None,
+                0,
+                true,
+            )
+            .unwrap();
+        let (k_q8_cpu, v_q8_cpu) =
+            vk.read_kv_q8_0_bytes(q8_buf.as_ref().unwrap(), total_kv, num_kv_heads, head_dim);
+        let exp_q8 = crate::backend::cpu::causal_gqa_attention_kv(
+            q_dec,
+            crate::backend::cpu::CpuKvRef::Q8_0(&k_q8_cpu, &v_q8_cpu),
+            1,
+            total_kv - 1,
+            total_kv,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            None,
+            None,
+            0,
+            4,
+        );
+        let max_q8 = got_q8
+            .iter()
+            .zip(exp_q8.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_q8 < 1e-4, "vulkan q8_0 split-kv gqa max_diff={max_q8}");
     }
 }

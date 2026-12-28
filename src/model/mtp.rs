@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use crate::backend::cpu::causal_gqa_attention;
+use crate::backend::cpu::causal_gqa_attention_kv;
 use crate::backend::cuda::{
     CudaBackend, SCRATCH_ATTN_OUT, SCRATCH_FF_OUT, SCRATCH_H, SCRATCH_K, SCRATCH_LOGITS,
     SCRATCH_MLP_ACT, SCRATCH_MLP_UP, SCRATCH_MOE_H1, SCRATCH_NORMED, SCRATCH_Q, SCRATCH_TMP,
@@ -288,7 +288,7 @@ impl Gemma4MtpDrafter {
                         .layers
                         .iter()
                         .flatten()
-                        .any(|kv| kv.seq_len > 0 && kv.k.is_empty());
+                        .any(|kv| kv.seq_len > 0 && !kv.has_cpu_data());
                     if gpu_only_kv {
                         panic!("CUDA MTP drafter failed with GPU-resident target KV cache: {e}");
                     }
@@ -361,10 +361,9 @@ impl Gemma4MtpDrafter {
             let kv = target_cache.layers[layer.kv_source_layer]
                 .as_ref()
                 .expect("MTP drafter KV source layer missing from target cache");
-            let attn_out = causal_gqa_attention(
+            let attn_out = causal_gqa_attention_kv(
                 &q,
-                &kv.k,
-                &kv.v,
+                kv.cpu_kv_ref(),
                 seq_len,
                 pos_start,
                 kv.seq_len,
@@ -474,7 +473,7 @@ impl Gemma4MtpDrafter {
                         .layers
                         .iter()
                         .flatten()
-                        .any(|kv| kv.seq_len > 0 && kv.k.is_empty());
+                        .any(|kv| kv.seq_len > 0 && !kv.has_cpu_data());
                     if gpu_only_kv {
                         panic!(
                             "CUDA MTP greedy drafter failed with GPU-resident target KV cache: {e}"
@@ -643,6 +642,10 @@ impl Gemma4MtpDrafter {
                 .as_ref()
                 .ok_or_else(|| Error::Backend("MTP target CUDA KV cache V missing".into()))?
                 .ptr();
+            let mtp_kv_mode = match target_cache.kv_type.effective_for_head_dim(layer.head_dim) {
+                crate::model::text::KvCacheType::Q8_0 => 2u32,
+                _ => 1u32,
+            };
             sess.gqa_attention(
                 q_ptr,
                 src_k,
@@ -660,7 +663,7 @@ impl Gemma4MtpDrafter {
                 } else {
                     None
                 },
-                true,
+                mtp_kv_mode,
                 kv.ring_cap,
             )?;
 
@@ -814,6 +817,7 @@ mod tests {
         let mut kv0 = LayerKvCache::new(1, head_dim, 0, 0);
         kv0.append(&[0.1, -0.2, 0.3, 0.4], &[0.5, 0.2, -0.1, 0.3], 1);
         let cache = KvCache {
+            kv_type: crate::model::text::KvCacheType::F32,
             layers: vec![Some(kv0)],
             seq_len: 1,
             cuda_graph: None,
