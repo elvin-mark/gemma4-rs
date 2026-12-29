@@ -143,12 +143,12 @@ impl Gemma4MtpDrafter {
             .unwrap_or(first_shared.saturating_sub(1));
 
         let load_wm = |name: &str| -> Result<WeightMatrix> {
-            let (info, raw) = gguf.tensor_raw(name)?;
-            WeightMatrix::from_quantized(
+            let (info, raw) = gguf.tensor_shared(name)?;
+            WeightMatrix::from_shared_quantized(
                 info.dims[1],
                 info.dims[0],
                 info.ggml_type,
-                raw.to_vec(),
+                raw,
                 backend,
             )
         };

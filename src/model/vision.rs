@@ -47,11 +47,11 @@ impl ClippableLinear {
     /// Load a linear layer from a GGUF `mmproj` file (preserving native quantized storage),
     /// along with optional `.input_min/.input_max/.output_min/.output_max` clamp scalars.
     pub fn load_gguf(gguf: &GgufFile, weight_name: &str, backend: &Backend) -> Result<Self> {
-        let (info, raw) = gguf.tensor_raw(weight_name)?;
+        let (info, raw) = gguf.tensor_shared(weight_name)?;
         let in_f = info.dims[0];
         let out_f = info.dims[1];
         let weight =
-            WeightMatrix::from_quantized(out_f, in_f, info.ggml_type, raw.to_vec(), backend)?;
+            WeightMatrix::from_shared_quantized(out_f, in_f, info.ggml_type, raw, backend)?;
 
         let stem = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
         let in_min_k = format!("{stem}.input_min");
@@ -121,12 +121,12 @@ impl MultimodalEmbedder {
         eps: f32,
         backend: &Backend,
     ) -> Result<Self> {
-        let (info, raw) = gguf.tensor_raw(weight_name)?;
-        let proj = WeightMatrix::from_quantized(
+        let (info, raw) = gguf.tensor_shared(weight_name)?;
+        let proj = WeightMatrix::from_shared_quantized(
             info.dims[1],
             info.dims[0],
             info.ggml_type,
-            raw.to_vec(),
+            raw,
             backend,
         )?;
         Ok(Self { eps, proj })
@@ -303,7 +303,7 @@ impl Gemma4VisionModel {
             .and_then(|v| v.as_usize())
             .unwrap_or(280);
 
-        let (pe_info, pe_raw) = gguf.tensor_raw("v.patch_embd.weight")?;
+        let (pe_info, pe_raw) = gguf.tensor_shared("v.patch_embd.weight")?;
         let patch_in = 3 * patch_size * patch_size;
         let input_proj = if pe_info.dims.len() == 4 {
             // llama.cpp exports `patch_embedder.input_proj.weight` as a 4D Conv2D kernel
@@ -338,11 +338,11 @@ impl Gemma4VisionModel {
             }
             WeightMatrix::new(hidden_size, patch_in, hwc, backend)?
         } else {
-            WeightMatrix::from_quantized(
+            WeightMatrix::from_shared_quantized(
                 hidden_size,
                 patch_in,
                 pe_info.ggml_type,
-                pe_raw.to_vec(),
+                pe_raw,
                 backend,
             )?
         };

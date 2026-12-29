@@ -10,6 +10,7 @@ use crate::backend::metal::{MetalBackend, MetalBuffer};
 use crate::backend::vulkan::{GpuBuffer, VulkanBackend};
 use crate::error::Result;
 use crate::formats::gguf::GgmlType;
+use crate::formats::SharedBytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevicePreference {
@@ -35,7 +36,7 @@ pub enum WeightStorage {
     F32(Arc<[f32]>),
     Quantized {
         ggml_type: GgmlType,
-        data: Arc<[u8]>,
+        data: SharedBytes,
     },
 }
 
@@ -209,19 +210,21 @@ impl WeightMatrix {
             out_features,
             in_features,
             ggml_type,
-            Arc::from(raw),
+            SharedBytes::from_vec(raw),
             backend,
         )
     }
 
-    /// Construct a quantized weight matrix backed by a shared `Arc<[u8]>` (e.g. tied `token_embd`/`lm_head`).
+    /// Construct a quantized weight matrix backed by a shared `SharedBytes` view
+    /// (zero-copy `mmap` slice or shared `Arc<[u8]>`, e.g. tied `token_embd`/`lm_head`).
     pub fn from_shared_quantized(
         out_features: usize,
         in_features: usize,
         ggml_type: GgmlType,
-        raw: Arc<[u8]>,
+        raw: impl Into<SharedBytes>,
         backend: &Backend,
     ) -> Result<Self> {
+        let raw = raw.into();
         if ggml_type == GgmlType::F32 {
             let data: Vec<f32> = raw
                 .as_chunks::<4>()
@@ -245,8 +248,8 @@ impl WeightMatrix {
             ))),
             Backend::Cpu { .. } => None,
         };
-        let host_data: Arc<[u8]> = if matches!(backend, Backend::Cuda(_) | Backend::Metal(_)) {
-            Arc::from([])
+        let host_data = if matches!(backend, Backend::Cuda(_) | Backend::Metal(_)) {
+            SharedBytes::empty()
         } else {
             raw
         };
@@ -269,6 +272,59 @@ impl WeightMatrix {
         in_features: usize,
         ggml_type: GgmlType,
         raw: &[u8],
+        backend: &Backend,
+    ) -> Result<Vec<Self>> {
+        if matches!(backend, Backend::Cuda(_) | Backend::Metal(_)) {
+            Self::from_packed_slices_inner(
+                num_slices,
+                out_features,
+                in_features,
+                ggml_type,
+                raw,
+                None,
+                backend,
+            )
+        } else {
+            Self::from_shared_quantized_packed_slices(
+                num_slices,
+                out_features,
+                in_features,
+                ggml_type,
+                SharedBytes::from(raw),
+                backend,
+            )
+        }
+    }
+
+    /// Zero-copy `SharedBytes` variant of [`Self::from_quantized_packed_slices`]: slices
+    /// `raw` directly without copying per-expert buffers on CPU/Vulkan.
+    pub fn from_shared_quantized_packed_slices(
+        num_slices: usize,
+        out_features: usize,
+        in_features: usize,
+        ggml_type: GgmlType,
+        raw: SharedBytes,
+        backend: &Backend,
+    ) -> Result<Vec<Self>> {
+        let slice = raw.as_slice();
+        Self::from_packed_slices_inner(
+            num_slices,
+            out_features,
+            in_features,
+            ggml_type,
+            slice,
+            Some(&raw),
+            backend,
+        )
+    }
+
+    fn from_packed_slices_inner(
+        num_slices: usize,
+        out_features: usize,
+        in_features: usize,
+        ggml_type: GgmlType,
+        raw: &[u8],
+        shared_raw: Option<&SharedBytes>,
         backend: &Backend,
     ) -> Result<Vec<Self>> {
         let slice_bytes = out_features * ggml_type.row_bytes(in_features);
@@ -297,7 +353,7 @@ impl WeightMatrix {
                 } else {
                     WeightStorage::Quantized {
                         ggml_type,
-                        data: Arc::from([]),
+                        data: SharedBytes::empty(),
                     }
                 };
                 out.push(Self {
@@ -321,7 +377,7 @@ impl WeightMatrix {
                 } else {
                     WeightStorage::Quantized {
                         ggml_type,
-                        data: Arc::from([]),
+                        data: SharedBytes::empty(),
                     }
                 };
                 out.push(Self {
@@ -333,6 +389,14 @@ impl WeightMatrix {
                         byte_offset: offset,
                     }),
                 });
+            } else if let Some(shared) = shared_raw {
+                out.push(Self::from_shared_quantized(
+                    out_features,
+                    in_features,
+                    ggml_type,
+                    shared.slice(offset..offset + slice_bytes),
+                    backend,
+                )?);
             } else {
                 out.push(Self::from_quantized(
                     out_features,

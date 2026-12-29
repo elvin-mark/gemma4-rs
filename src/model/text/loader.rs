@@ -258,10 +258,10 @@ impl Gemma4TextModel {
 
     pub fn load_gguf(gguf: &GgufFile, config: Gemma4TextConfig, backend: &Backend) -> Result<Self> {
         let load_wm = |name: &str| -> Result<WeightMatrix> {
-            let (info, raw) = gguf.tensor_raw(name)?;
+            let (info, raw) = gguf.tensor_shared(name)?;
             let in_f = info.dims[0];
             let out_f = info.dims[1];
-            WeightMatrix::from_quantized(out_f, in_f, info.ggml_type, raw.to_vec(), backend)
+            WeightMatrix::from_shared_quantized(out_f, in_f, info.ggml_type, raw, backend)
         };
 
         let embed_tokens =
@@ -365,8 +365,8 @@ impl Gemma4TextModel {
 
                 let gate_up_exps = if gguf.contains(&format!("blk.{i}.ffn_gate_up_exps.weight")) {
                     let (info, raw) =
-                        gguf.tensor_raw(&format!("blk.{i}.ffn_gate_up_exps.weight"))?;
-                    WeightMatrix::from_quantized_packed_slices(
+                        gguf.tensor_shared(&format!("blk.{i}.ffn_gate_up_exps.weight"))?;
+                    WeightMatrix::from_shared_quantized_packed_slices(
                         config.num_experts,
                         info.dims[1],
                         info.dims[0],
@@ -386,12 +386,12 @@ impl Gemma4TextModel {
                             packed.extend_from_slice(&graw[e * exp_bytes..(e + 1) * exp_bytes]);
                             packed.extend_from_slice(&uraw[e * exp_bytes..(e + 1) * exp_bytes]);
                         }
-                        WeightMatrix::from_quantized_packed_slices(
+                        WeightMatrix::from_shared_quantized_packed_slices(
                             config.num_experts,
                             rows * 2,
                             cols,
                             gi.ggml_type,
-                            &packed,
+                            crate::formats::SharedBytes::from_vec(packed),
                             backend,
                         )?
                     } else {
@@ -409,8 +409,8 @@ impl Gemma4TextModel {
                     }
                 };
 
-                let (di, draw) = gguf.tensor_raw(&format!("blk.{i}.ffn_down_exps.weight"))?;
-                let down_exps = WeightMatrix::from_quantized_packed_slices(
+                let (di, draw) = gguf.tensor_shared(&format!("blk.{i}.ffn_down_exps.weight"))?;
+                let down_exps = WeightMatrix::from_shared_quantized_packed_slices(
                     config.num_experts,
                     di.dims[1],
                     di.dims[0],

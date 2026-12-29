@@ -249,12 +249,12 @@ impl Gemma4Model {
             };
 
         let lm_head = if gguf.contains("output.weight") {
-            let (info, raw) = gguf.tensor_raw("output.weight")?;
-            WeightMatrix::from_quantized(
+            let (info, raw) = gguf.tensor_shared("output.weight")?;
+            WeightMatrix::from_shared_quantized(
                 info.dims[1],
                 info.dims[0],
                 info.ggml_type,
-                raw.to_vec(),
+                raw,
                 &backend,
             )?
         } else {

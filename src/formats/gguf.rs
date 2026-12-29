@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::formats::mmap::MmapFile;
+use crate::formats::mmap::{MmapFile, SharedBytes};
 use crate::formats::safetensors::f16_to_f32;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
@@ -210,7 +211,7 @@ impl GgufTensorInfo {
 
 /// Memory-mapped GGUF v2/v3 file.
 pub struct GgufFile {
-    mmap: MmapFile,
+    mmap: Arc<MmapFile>,
     pub version: u32,
     pub metadata: HashMap<String, GgufValue>,
     pub tensors: HashMap<String, GgufTensorInfo>,
@@ -219,7 +220,7 @@ pub struct GgufFile {
 
 impl GgufFile {
     pub fn open(path: &Path) -> Result<Self> {
-        let mmap = MmapFile::open(path)?;
+        let mmap = Arc::new(MmapFile::open(path)?);
         let bytes = mmap.as_slice();
         if bytes.len() < 24 {
             return Err(Error::Gguf("GGUF file too small".into()));
@@ -312,7 +313,7 @@ impl GgufFile {
         self.metadata.get(key)
     }
 
-    pub fn tensor_raw(&self, name: &str) -> Result<(&GgufTensorInfo, &[u8])> {
+    fn tensor_range(&self, name: &str) -> Result<(&GgufTensorInfo, usize, usize)> {
         let info = self
             .tensors
             .get(name)
@@ -331,7 +332,21 @@ impl GgufFile {
                 "GGUF tensor {name} exceeds file bounds"
             )));
         }
-        Ok((info, &bytes[start..end]))
+        Ok((info, start, end))
+    }
+
+    pub fn tensor_raw(&self, name: &str) -> Result<(&GgufTensorInfo, &[u8])> {
+        let (info, start, end) = self.tensor_range(name)?;
+        Ok((info, &self.mmap.as_slice()[start..end]))
+    }
+
+    /// Return a zero-copy `SharedBytes` view backed directly by this file's `mmap` region.
+    pub fn tensor_shared(&self, name: &str) -> Result<(&GgufTensorInfo, SharedBytes)> {
+        let (info, start, end) = self.tensor_range(name)?;
+        Ok((
+            info,
+            SharedBytes::from_mmap_range(Arc::clone(&self.mmap), start, end),
+        ))
     }
 
     /// Dequantize a tensor to contiguous `Vec<f32>` along with its GGML dimensions.
@@ -822,6 +837,85 @@ mod tests {
             offset: 0,
         };
         assert!(info.checked_byte_size().is_err());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn gguf_tensor_shared_keeps_cpu_weights_and_embeddings_zero_copy_mapped() {
+        use crate::backend::{Backend, DevicePreference, WeightMatrix, WeightStorage};
+        use crate::model::text::EmbeddingTable;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gemma4_zero_copy_gguf_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // Build a minimal valid GGUF v3 file containing one [32, 2] Q4_0 tensor (2 rows × 18 bytes).
+        // Row 0: scale=0.5 (0x3800), nibbles=0x97 => first 16 = -0.5, last 16 = +0.5
+        // Row 1: scale=1.0 (0x3C00), nibbles=0x99 => all 32 = +1.0
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version
+        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&0u64.to_le_bytes()); // kv_count
+        let name = b"w.weight";
+        buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&2u32.to_le_bytes()); // n_dims
+        buf.extend_from_slice(&32u64.to_le_bytes()); // cols = 32
+        buf.extend_from_slice(&2u64.to_le_bytes()); // rows = 2
+        buf.extend_from_slice(&(GgmlType::Q4_0 as u32).to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset = 0
+        while buf.len() % DEFAULT_ALIGNMENT != 0 {
+            buf.push(0);
+        }
+        let mut row0 = [0x97u8; 18];
+        row0[0..2].copy_from_slice(&0x3800u16.to_le_bytes());
+        let mut row1 = [0x99u8; 18];
+        row1[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        buf.extend_from_slice(&row0);
+        buf.extend_from_slice(&row1);
+        std::fs::write(&tmp, &buf).unwrap();
+
+        let cpu = Backend::new(DevicePreference::Cpu).unwrap();
+        let (wm, emb) = {
+            let gguf = GgufFile::open(&tmp).unwrap();
+            let (info, shared) = gguf.tensor_shared("w.weight").unwrap();
+            assert!(shared.is_mapped());
+            let wm = WeightMatrix::from_shared_quantized(
+                info.dims[1],
+                info.dims[0],
+                info.ggml_type,
+                shared,
+                &cpu,
+            )
+            .unwrap();
+            let emb = EmbeddingTable::from_gguf(&gguf, "w.weight", 32).unwrap();
+            (wm, emb)
+        }; // `gguf` dropped here; `wm` and `emb` must retain the mmap cleanly.
+
+        match &wm.storage {
+            WeightStorage::Quantized { data, .. } => assert!(data.is_mapped()),
+            _ => panic!("expected Quantized storage"),
+        }
+        match &emb {
+            EmbeddingTable::Quantized { data, .. } => assert!(data.is_mapped()),
+            _ => panic!("expected Quantized embedding table"),
+        }
+
+        let x = vec![1.0f32; 32];
+        let y = cpu.linear(&x, &wm, None, 1);
+        assert!((y[0] - 0.0).abs() < 1e-4, "row 0 dot = {}", y[0]);
+        assert!((y[1] - 32.0).abs() < 1e-3, "row 1 dot = {}", y[1]);
+
+        let mut emb_row = [0.0f32; 32];
+        emb.lookup_scaled(1, 2.0, &mut emb_row);
+        assert!(emb_row.iter().all(|&v| (v - 2.0).abs() < 1e-5));
 
         let _ = std::fs::remove_file(&tmp);
     }

@@ -3,6 +3,7 @@
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::Result;
 use crate::formats::gguf::{dequantize_row, GgmlType, GgufFile};
+use crate::formats::SharedBytes;
 
 pub enum EmbeddingTable {
     F32 {
@@ -11,7 +12,7 @@ pub enum EmbeddingTable {
     },
     Quantized {
         ggml_type: GgmlType,
-        data: std::sync::Arc<[u8]>,
+        data: SharedBytes,
         cols: usize,
         sub_rows: usize,
         sub_row_bytes: usize,
@@ -48,14 +49,14 @@ impl EmbeddingTable {
                 out_features,
                 in_features,
                 *ggml_type,
-                std::sync::Arc::clone(data),
+                data.clone(),
                 backend,
             ),
         }
     }
 
     pub fn from_gguf(gguf: &GgufFile, name: &str, dim: usize) -> Result<Self> {
-        let (info, raw) = gguf.tensor_raw(name)?;
+        let (info, raw) = gguf.tensor_shared(name)?;
         if info.ggml_type == GgmlType::F32 {
             let data: Vec<f32> = raw
                 .as_chunks::<4>()
@@ -74,7 +75,7 @@ impl EmbeddingTable {
         let sub_row_bytes = info.ggml_type.row_bytes(cols);
         Ok(Self::Quantized {
             ggml_type: info.ggml_type,
-            data: std::sync::Arc::from(raw),
+            data: raw,
             cols,
             sub_rows,
             sub_row_bytes,

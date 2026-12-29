@@ -269,12 +269,12 @@ impl Gemma4AudioModel {
             norm_weight: n1,
         };
 
-        let (ip_info, ip_raw) = gguf.tensor_raw("a.input_projection.weight")?;
-        let input_proj_linear = WeightMatrix::from_quantized(
+        let (ip_info, ip_raw) = gguf.tensor_shared("a.input_projection.weight")?;
+        let input_proj_linear = WeightMatrix::from_shared_quantized(
             ip_info.dims[1],
             ip_info.dims[0],
             ip_info.ggml_type,
-            ip_raw.to_vec(),
+            ip_raw,
             backend,
         )?;
 
@@ -328,12 +328,12 @@ impl Gemma4AudioModel {
                 post_layer_norm: gguf.load_f32(&format!("{lp}.ffn_post_norm_1.weight"))?.1,
             };
 
-            let (rk_info, rk_raw) = gguf.tensor_raw(&format!("{lp}.attn_k_rel.weight"))?;
-            let relative_k_proj = WeightMatrix::from_quantized(
+            let (rk_info, rk_raw) = gguf.tensor_shared(&format!("{lp}.attn_k_rel.weight"))?;
+            let relative_k_proj = WeightMatrix::from_shared_quantized(
                 rk_info.dims[1],
                 rk_info.dims[0],
                 rk_info.ggml_type,
-                rk_raw.to_vec(),
+                rk_raw,
                 backend,
             )?;
             let self_attn = AudioAttention {
@@ -374,13 +374,13 @@ impl Gemma4AudioModel {
             });
         }
 
-        let (op_info, op_raw) = gguf.tensor_raw("a.pre_encode.out.weight")?;
+        let (op_info, op_raw) = gguf.tensor_shared("a.pre_encode.out.weight")?;
         let output_proj_dims = op_info.dims[1];
-        let output_proj = WeightMatrix::from_quantized(
+        let output_proj = WeightMatrix::from_shared_quantized(
             op_info.dims[1],
             op_info.dims[0],
             op_info.ggml_type,
-            op_raw.to_vec(),
+            op_raw,
             backend,
         )?;
         let output_proj_bias = gguf.load_f32("a.pre_encode.out.bias")?.1;
