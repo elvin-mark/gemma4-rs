@@ -250,7 +250,18 @@ impl Gemma4TextModel {
             .cuda_ptr()
             .ok_or_else(|| Error::Backend("missing CUDA full_inv_freq".into()))?;
 
+        let prof_l0 = mode == ForwardMode::DiffusionDecoder
+            && std::env::var_os("GEMMA4_PROFILE")
+                .map(|v| !v.is_empty() && v != "0")
+                .unwrap_or(false);
+
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let t_l0 = if prof_l0 && layer_idx == 0 {
+                let _ = sess.sync();
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             // 1. Pre-attention RMSNorm
             sess.rmsnorm(
                 ptrs.h_ptr,
@@ -466,6 +477,17 @@ impl Gemma4TextModel {
             )?;
 
             // 3. Dense MLP (+ Optional Parallel MoE)
+            let attn_l0_ms = if let Some(t0) = t_l0 {
+                let _ = sess.sync();
+                t0.elapsed().as_secs_f64() * 1e3
+            } else {
+                0.0
+            };
+            let t_mlp_l0 = if t_l0.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             sess.rmsnorm(
                 ptrs.h_ptr,
                 layer.pre_feedforward_layernorm.cuda_ptr(),
@@ -511,6 +533,17 @@ impl Gemma4TextModel {
                 )?;
             }
             sess.linear(ptrs.mlp_act_ptr, dd, ptrs.ff_out_ptr, seq_len)?;
+            let mlp_l0_ms = if let Some(t0) = t_mlp_l0 {
+                let _ = sess.sync();
+                t0.elapsed().as_secs_f64() * 1e3
+            } else {
+                0.0
+            };
+            let t_moe_l0 = if t_l0.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
 
             let ff_src_ptr = if let Some(moe) = &layer.moe {
                 // Branch 1: post-norm dense MLP
@@ -658,6 +691,36 @@ impl Gemma4TextModel {
                     eps,
                     eff_layer_scalar,
                 )?;
+            }
+            if let Some(t0) = t_moe_l0 {
+                let _ = sess.sync();
+                let moe_l0_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let q_qt = layer
+                    .self_attn
+                    .q_proj
+                    .cuda_desc()
+                    .and_then(|d| d.quant.map(|q| q.0))
+                    .unwrap_or(0);
+                let o_qt = layer
+                    .self_attn
+                    .o_proj
+                    .cuda_desc()
+                    .and_then(|d| d.quant.map(|q| q.0))
+                    .unwrap_or(0);
+                let g_qt = layer
+                    .mlp
+                    .gate_proj
+                    .cuda_desc()
+                    .and_then(|d| d.quant.map(|q| q.0))
+                    .unwrap_or(0);
+                let r_qt = layer
+                    .moe
+                    .as_ref()
+                    .and_then(|m| m.router_proj.cuda_desc().and_then(|d| d.quant.map(|q| q.0)))
+                    .unwrap_or(0);
+                eprintln!(
+                    "[diffusion-prof-L0] attn={attn_l0_ms:.1}ms mlp={mlp_l0_ms:.1}ms moe={moe_l0_ms:.1}ms (q={q_qt} o={o_qt} gate={g_qt} router={r_qt})"
+                );
             }
         }
 

@@ -774,7 +774,8 @@ impl CudaBackend {
         let out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, m * out_dim * 4)?;
         sess.htod_f32(x_ptr, x)?;
 
-        if gate_w.quant == up_w.quant {
+        let use_batched_kquant_mlp = m >= 2 && matches!(gate_w.quant, Some((12..=14, _)));
+        if gate_w.quant == up_w.quant && !use_batched_kquant_mlp {
             sess.mlp_gate_up_geglu(x_ptr, gate_w, up_w, act_ptr, m, is_silu)?;
         } else {
             let g_ptr = sess.ensure_slot(SCRATCH_MLP_UP, m * inter * 4)?;
