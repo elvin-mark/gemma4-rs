@@ -13,19 +13,19 @@ Every subsystem is implemented directly in `src/` on top of Rust's standard libr
 ```mermaid
 flowchart TB
     subgraph Entry["Entrypoints"]
-        CLI["src/cli/mod.rs<br/>generate · embed · chat · serve · verify"]
-        SRV["src/server/mod.rs<br/>OpenAI / llama-server HTTP+SSE"]
+        CLI["src/cli/<br/>generate · embed · chat · serve · bench · pull · update · verify"]
+        SRV["src/server/<br/>OpenAI / llama-server HTTP+SSE"]
         TOOLS["src/server/gemma4_tools.rs<br/>tool calls &lt;|think|&gt; parser"]
         SRV --- TOOLS
     end
 
     subgraph Pre["Input Preprocessing (Pure Rust)"]
         TOK["src/tokenizer.rs<br/>BPE / Unigram / SentencePiece"]
-        IMG["src/media/image.rs<br/>PNG (DEFLATE) · BMP · PPM → bicubic patchify"]
+        IMG["src/media/image/ &amp; jpeg.rs<br/>JPEG · PNG (DEFLATE) · BMP · PPM → bicubic patchify"]
         AUD["src/media/audio.rs<br/>WAV → 512-pt FFT → 128-bin HTK Mel"]
     end
 
-    subgraph Load["Format Loaders (Zero-Copy mmap)"]
+    subgraph Load["Format Loaders (Zero-Copy mmap / SharedBytes)"]
         JSON["src/formats/json.rs<br/>&amp; base64.rs"]
         ST["src/formats/safetensors.rs<br/>F32 · BF16 · F16 (single/sharded)"]
         GGUF["src/formats/gguf.rs<br/>v2/v3 · 11 GGML types · mmproj · MTP"]
@@ -35,11 +35,13 @@ flowchart TB
         CFG["config.rs → Gemma4Config"]
         TOP["mod.rs → Gemma4Model"]
         TXT["text/ → Gemma4TextModel, KvCache, EmbeddingTable"]
+        GEN["generate.rs &amp; constrained/<br/>Sampling · Penalties · JSON Schema"]
         VIS["vision.rs → Gemma4VisionModel"]
         AU["audio.rs → Gemma4AudioModel"]
         MTP["mtp.rs → Gemma4MtpDrafter"]
         CFG --> TOP
         TOP --> TXT
+        TOP --> GEN
         TOP --> VIS
         TOP --> AU
         TOP --> MTP
@@ -48,9 +50,9 @@ flowchart TB
     subgraph HW["Hardware Abstraction Layer (src/backend/)"]
         BM["mod.rs → Backend &amp; WeightMatrix"]
         CU["cuda/<br/>NVRTC + CUDA Graphs"]
-        MT["metal.rs<br/>Metal.framework + MSL"]
-        VK["vulkan.rs<br/>GLSL → SPIR-V"]
-        CPU["cpu.rs<br/>AVX2+FMA / NEON pool"]
+        MT["metal/<br/>Metal.framework + MSL"]
+        VK["vulkan/<br/>GLSL → SPIR-V"]
+        CPU["cpu/<br/>AVX2+FMA / NEON pool"]
         BM --> CU
         BM --> MT
         BM --> VK
@@ -105,7 +107,7 @@ flowchart LR
 | **`attention_k_eq_v` detection** (GGUF) | Detected automatically by checking whether the first `full_attention` layer omits `blk.{idx}.attn_v.weight`. |
 | **Vision `mmproj` patch weights** | `llama.cpp` stores `v.patch_embd.weight` in 4D `CHW` order; `vision.rs` transposes it to `HWC` at load time to match Hugging Face. |
 | **Audio `per_dim_scale`** (`mmproj`) | Pre-softplus weights from GGUF are handled cleanly inside `audio.rs` so logits match PyTorch and `llama.cpp`. |
-| **Compact embeddings & MoE experts** | `EmbeddingTable` keeps GGUF token/PLE tables quantized in RAM and dequantizes only requested rows. Packed 3D MoE expert tensors are uploaded into a **single contiguous GPU buffer** (`from_quantized_packed_slices`) with per-expert byte offsets. |
+| **Compact embeddings & MoE experts** | `EmbeddingTable` keeps GGUF token/PLE tables quantized directly over zero-copy `mmap`-backed `SharedBytes` and dequantizes only requested rows. Packed 3D MoE expert tensors are uploaded into a **single contiguous GPU buffer** (`from_quantized_packed_slices`) with per-expert byte offsets. |
 
 ---
 
@@ -175,7 +177,7 @@ flowchart TB
 In `KvCache::new` (`src/model/text/kv_cache.rs`):
 - Layers with `config.is_kv_shared_layer(i) == true` store **`None`** in `cache.layers[i]`.
 - At runtime, shared layers look up `kv_source_layer` (the last non-sharing layer of the same attention type: `sliding_attention` or `full_attention`) and read its KV cache **in-place with zero extra VRAM/RAM and zero copies**.
-- On CUDA, KV buffers grow in **linear 512-token chunks** (amortizing reallocations and keeping buffer addresses stable for CUDA Graphs) and support `KvCache::truncate(len)` for lossless **MTP speculative rollback** and **multi-turn prefix reuse**.
+- All four backends support configurable KV storage precision via `--kv-type` / `GEMMA4_KV_TYPE`: `F16` *(default)* or `Q8_0` across CPU, CUDA, Metal, and Vulkan (plus `F32` on CPU). On CUDA, KV buffers grow in **linear 512-token chunks** (amortizing reallocations and keeping buffer addresses stable for CUDA Graphs) and support `KvCache::truncate(len)` for lossless **MTP speculative rollback** and **multi-turn prefix reuse**.
 
 ### Lossless MTP Speculative Decoding (`src/model/mtp.rs`)
 ```mermaid
@@ -219,23 +221,24 @@ Every 2D linear layer is held in a `WeightMatrix`:
 pub struct WeightMatrix {
     pub out_features: usize,
     pub in_features: usize,
-    pub storage: WeightStorage,      // F32(Vec<f32>) or Quantized { ggml_type, data }
+    pub storage: WeightStorage,      // F32(Arc<[f32]>) or Quantized { ggml_type, data: SharedBytes }
     gpu_buf: Option<GpuWeightBuf>,   // Cuda | Metal | Vulkan (with byte_offset for packed MoE)
 }
 ```
-- **Zero host duplication on CUDA & Metal**: When a quantized GGUF weight is uploaded to CUDA VRAM or Metal shared memory, `storage.data` is left **empty (`Vec::new()`)** so the model doesn't waste host RAM storing two copies of compressed weights.
+- **Zero-copy CPU mmap & zero host duplication on CUDA/Metal**: On CPU, GGUF weights and embeddings are backed directly by `mmap`-sliced `SharedBytes` without copying into heap `Vec<u8>` buffers. When a quantized GGUF weight is uploaded to CUDA VRAM or Metal shared memory, `storage.data` is left **empty (`SharedBytes::empty()`)** so the model doesn't waste host RAM storing two copies of compressed weights.
 - **Zero-copy packed MoE slicing**: `WeightMatrix::from_quantized_packed_slices` uploads all 128 experts of a layer into a **single contiguous GPU allocation**, returning lightweight `WeightMatrix` views with different `byte_offset` values.
 
 ### Hardware Backend Comparison
 
-| Dimension | NVIDIA CUDA (`cuda/`) | Apple Metal (`metal.rs`) | Vulkan (`vulkan.rs`) | CPU (`cpu.rs`) |
+| Dimension | NVIDIA CUDA (`cuda/`) | Apple Metal (`metal/`) | Vulkan (`vulkan/`) | CPU (`cpu/`) |
 |---|---|---|---|---|
 | **Discovery / Loading** | Dynamic `libcuda.so.1` + `libnvrtc.so` (no `nvcc` needed) | Dynamic `Metal.framework` + `libobjc.A.dylib` (no Xcode needed) | Dynamic `libvulkan.so.1` / MoltenVK + `build.rs` SPIR-V | Runtime CPU feature detection |
 | **Shader / Kernel Compilation** | Embedded CUDA C++ JIT-compiled at startup via NVRTC | Embedded MSL JIT-compiled at startup | GLSL (`shaders/*.comp`) → SPIR-V via `glslc` / `glslangValidator` | Rust `std::arch` intrinsics |
-| **Memory Model** | Dedicated GPU VRAM (`cuMemAlloc_v2`) | Unified Memory (`MTLResourceStorageModeShared`) | `DEVICE_LOCAL` VRAM staging | System RAM |
+| **Memory Model** | Dedicated GPU VRAM (`cuMemAlloc_v2`) | Unified Memory (`MTLResourceStorageModeShared`) | `DEVICE_LOCAL` VRAM staging | Zero-copy `mmap` (`SharedBytes`) |
 | **Quantization Support** | Native compressed VRAM kernels (`Q4_0`/`Q8_0`/`BF16`/`F16`/`Q4_K`/`Q5_K`/`Q6_K`/etc.) | Native compressed kernels for all 11 GGML quant types | Quantized `matvec_quant` + `matmul` shaders | `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` (AVX2) & NEON |
-| **Batch Prefill / MTP** | 8-token tiled weight-reusing GEMM + 512-token chunked prefill | 8-token tiled `Q4_0`/`Q8_0` batch prefill + batched MoE | Compute shader dispatch | Persistent worker thread pool |
-| **Key Fusions / Fast Paths** | **CUDA Graphs** (`m == 1`), **FlashDecoding Split-KV** (`uint4` F16 KV), `rmsnorm_rope_kv`, `rmsnorm_residual_add`, 128-bit `uint4`/`float4` SMEM dots, 4-byte GPU `argmax` | Fused MLP, lane-parallel K-quants, **GPU F16 KV + Split-KV GQA** (`half4`), RMSNorm, GeGLU, vision attention | Fused `rmsnorm`, `geglu`, **GPU packed-F16 KV + Split-KV GQA**, lane-parallel K-quants, 2D dispatch | Physical-core lock-free `CpuPool`, fused `gate+up+GeGLU`, L1-tiled `argmax`, **tiled Split-KV + GQA-grouped** attention |
+| **KV Cache Precision** | `F16` *(default)* or `Q8_0` | `F16` *(default)* or `Q8_0` | `F16` *(default)* or `Q8_0` | `F16` *(default)*, `Q8_0`, or `F32` |
+| **Batch Prefill / MTP** | 8-token tiled weight-reusing GEMM + 512-token chunked text & multimodal prefill | 8-token tiled `Q4_0`/`Q8_0` batch prefill + batched MoE | Compute shader dispatch | Persistent worker thread pool (`--threads` / physical cores) |
+| **Key Fusions / Fast Paths** | **CUDA Graphs** (`m == 1`), **FlashDecoding Split-KV** (`uint4` F16 / `Q8_0` KV), `rmsnorm_rope_kv`, `rmsnorm_residual_add`, 128-bit `uint4`/`float4` SMEM dots, bounded/trimmed scratch VRAM, 4-byte GPU `argmax` | Fused MLP, lane-parallel K-quants, **GPU F16/Q8_0 KV + Split-KV GQA** (`half4`), RMSNorm, GeGLU, vision attention | Fused `rmsnorm`, `geglu`, **GPU F16/Q8_0 KV + Split-KV GQA**, lane-parallel K-quants, 2D dispatch | Physical-core lock-free `CpuPool`, fused `gate+up+GeGLU`, L1-tiled `argmax`, **tiled Split-KV + GQA-grouped** attention |
 
 ### Two Execution Paths: Generic `Backend::linear` vs. GPU-Resident CUDA Graph Path
 
@@ -298,17 +301,18 @@ sequenceDiagram
 ### Summary of Module Responsibilities
 | Directory / File | Responsibility |
 |---|---|
-| `src/formats/` | Zero-copy `mmap` SafeTensors & GGUF v2/v3 parsers, 11 GGML dequantizers, JSON, Base64 |
-| `src/media/` | Pure-Rust PNG (DEFLATE), BMP, PPM image decoding/bicubic resize + WAV/FFT/Mel audio |
+| `src/formats/` | Zero-copy `mmap` (`MmapFile`, `SharedBytes`) SafeTensors & GGUF v2/v3 parsers, 11 GGML dequantizers, JSON, Base64 |
+| `src/media/` | Pure-Rust JPEG (`jpeg.rs`), PNG (DEFLATE), BMP, PPM image decoding/bicubic resize (`image/`) + WAV/FFT/Mel audio (`audio.rs`) |
 | `src/tokenizer.rs` | HF `tokenizer.json` (BPE/Unigram/SentencePiece) & embedded GGUF tokenizer + chat template |
 | `src/model/config.rs` | Normalizes SafeTensors `config.json` and GGUF metadata into `Gemma4Config` |
-| `src/model/text/` | Unified `Gemma4TextModel` & `DecoderLayer` (`mod.rs`), `KvCache`/`KvSnapshot`/`PrefixCacheLru` (`kv_cache.rs`), `EmbeddingTable` (`embedding.rs`) |
+| `src/model/text/` | Unified `Gemma4TextModel` & `DecoderLayer` (`mod.rs`), GPU-resident CUDA path (`cuda_forward.rs`), `KvCache`/`KvCacheType`/`KvSnapshot`/`PrefixCacheLru` (`kv_cache.rs`), `EmbeddingTable` (`embedding.rs`), weight loaders (`loader.rs`) |
+| `src/model/generate.rs` & `constrained/` | Autoregressive generation, multimodal chunked prefill, sampling (`temperature`, `top_p`, `top_k`, `min_p`, repetition/presence/frequency penalties), and JSON Schema constrained decoding |
 | `src/model/vision.rs` | `Gemma4VisionModel` (2D axial RoPE, spatial pooling, `mmproj` CHW→HWC) & `MultimodalEmbedder` |
 | `src/model/audio.rs` | `Gemma4AudioModel` (USM Conformer: Conv2d subsampling, chunked local attn, LightConv1d) |
 | `src/model/mtp.rs` | `Gemma4MtpDrafter` for lossless speculative decoding (`--mtp`) |
-| `src/backend/` | `Backend` & `WeightMatrix` abstraction over `cuda/` (`mod.rs`, `ffi.rs`, `kernels.cu`), `metal.rs`, `vulkan.rs`, `cpu.rs` |
-| `src/server/` | OpenAI & `llama-server` HTTP+SSE server, prefix KV reuse, `gemma4_tools.rs` tool/think parser |
-| `src/cli/mod.rs` | `generate`, `embed`, `chat` REPL, `serve`, and numerical `verify` subcommands |
+| `src/backend/` | `Backend` & `WeightMatrix` abstraction over `cuda/` (`mod.rs`, `ffi.rs`, `kernels.cu`, `session.rs`), `metal/` (`mod.rs`, `ffi.rs`, `shaders.metal`), `vulkan/` (`mod.rs`, `ffi.rs`), `cpu/` (`mod.rs`, `avx2.rs`, `neon.rs`, `ops.rs`, `pool.rs`, `quant.rs`) |
+| `src/server/` | OpenAI & `llama-server` HTTP+SSE server (`mod.rs`, `http.rs`, `routes.rs`), prefix KV reuse, `gemma4_tools.rs` tool/think parser |
+| `src/cli/` | `generate`, `embed`, `chat` REPL (`chat.rs`, `render.rs`, `term.rs`), `serve`, `bench` (`bench.rs`), `pull` (`hub.rs`), `update` (`update.rs`), and numerical `verify` subcommands |
 
 ---
 

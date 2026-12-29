@@ -17,15 +17,15 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
   - HuggingFace `tokenizer.json` tokenizer & Gemma 4 chat template formatter
   - Pure-Rust **JPEG** (baseline SOF0, extended SOF1, progressive SOF2), PNG (with RFC 1951 DEFLATE/zlib), BMP, and PPM image decoder + Gemma 4 aspect-ratio-preserving bicubic resizer & patchifier (`--image-tokens 70..1120`)
   - Pure-Rust WAV PCM decoder + radix-2 FFT + HTK Mel filterbank audio feature extractor
-  - **CPU backend**: Persistent worker pool with runtime-dispatched **x86_64 AVX2 + FMA + F16C** (`Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` quantized GEMV/GEMM), **ARM64 NEON** SIMD (`dot_f32`, `axpy_f32`, `Q4_0`, `Q8_0`, `BF16` kernels for Apple Silicon & ARM servers), tiled Split-KV + GQA KV-head-grouped attention, and scalar fallback
-  - **GPU backends** (`--device auto` picks `CUDA → Metal → Vulkan → CPU`):
-    - **NVIDIA CUDA (NVRTC)** via dynamic `libcuda.so.1` + `libnvrtc.so` loading (works out of the box on **Google Colab T4/L4/A100/H100** with zero `nvcc` build dependency): full GPU-resident decoder on a dedicated `CUstream`, **CUDA Graph capture & replay** for `m == 1` greedy decode, **FlashDecoding Split-KV GQA attention** with 128-bit `uint4` F16 KV loads, 128-bit (`uint4`) coalesced SMEM-staged exact-`f32` `Q4_0`/`Q8_0`/`BF16` GEMV/MLP/MoE, **8-token tiled weight-reusing prefill & MTP verification** (`m >= 2`), fused `rmsnorm_rope_kv` & `rmsnorm_residual_add`, linear 512-token F16 KV-cache growth + sliding-window ring buffers + 512-token chunked prefill, GPU vision attention, GPU MTP drafter, and 4-byte on-GPU greedy `argmax`
-    - **Apple Metal** (`--device metal`) via zero-dependency dynamic `Metal.framework` + `libobjc.A.dylib` loading on macOS (Apple Silicon unified memory via `MTLResourceStorageModeShared`): embedded MSL shaders JIT-compiled at startup covering all 11 GGML quant types, 8-token tiled `Q4_0`/`Q8_0` batch prefill, fused MLP, batched MoE, persistent GPU F16 KV cache + **FlashDecoding Split-KV GQA attention** (`half4` vectorized), RMSNorm, GeGLU, and vision attention
-    - **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` (and macOS MoltenVK `libvulkan.1.dylib`/`libMoltenVK.dylib`) FFI with custom GLSL → SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`, `geglu`, `gqa_attn`, `gqa_attn_reduce`), persistent interleaved packed-F16 GPU KV cache + **FlashDecoding Split-KV GQA attention**, and `DEVICE_LOCAL` VRAM staging for discrete GPUs
+  - **CPU backend**: Persistent worker pool (`--threads` / `GEMMA4_THREADS` override, defaulting to physical cores) with runtime-dispatched **x86_64 AVX2 + FMA + F16C** (`Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` quantized GEMV/GEMM), **ARM64 NEON** SIMD (`dot_f32`, `axpy_f32`, `Q4_0`, `Q8_0`, `BF16` kernels for Apple Silicon & ARM servers), `F16` (default) / `Q8_0` / `F32` KV cache (`--kv-type`), tiled Split-KV + GQA KV-head-grouped attention, and scalar fallback
+  - **GPU backends** (`--device auto` picks `CUDA → Metal → Vulkan → CPU`, all supporting `F16` default and `--kv-type q8_0` quantized GPU KV caches):
+    - **NVIDIA CUDA (NVRTC)** via dynamic `libcuda.so.1` + `libnvrtc.so` loading (works out of the box on **Google Colab T4/L4/A100/H100** with zero `nvcc` build dependency): full GPU-resident decoder on a dedicated `CUstream`, **CUDA Graph capture & replay** for `m == 1` greedy decode, **FlashDecoding Split-KV GQA attention** with 128-bit `uint4` F16 & `Q8_0` KV loads, 128-bit (`uint4`) coalesced SMEM-staged exact-`f32` `Q4_0`/`Q8_0`/`BF16` GEMV/MLP/MoE, **8-token tiled weight-reusing prefill & MTP verification** (`m >= 2`), fused `rmsnorm_rope_kv` & `rmsnorm_residual_add`, linear 512-token `F16`/`Q8_0` KV-cache growth + sliding-window ring buffers + 512-token chunked text & multimodal prefill + bounded/trimmed scratch VRAM, GPU vision attention, GPU MTP drafter, and 4-byte on-GPU greedy `argmax`
+    - **Apple Metal** (`--device metal`) via zero-dependency dynamic `Metal.framework` + `libobjc.A.dylib` loading on macOS (Apple Silicon unified memory via `MTLResourceStorageModeShared`): embedded MSL shaders JIT-compiled at startup covering all 11 GGML quant types, 8-token tiled `Q4_0`/`Q8_0` batch prefill, fused MLP, batched MoE, persistent GPU `F16`/`Q8_0` KV cache + **FlashDecoding Split-KV GQA attention** (`half4` vectorized), RMSNorm, GeGLU, and vision attention
+    - **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` (and macOS MoltenVK `libvulkan.1.dylib`/`libMoltenVK.dylib`) FFI with custom GLSL → SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`, `geglu`, `gqa_attn`, `gqa_attn_reduce`), persistent `F16`/`Q8_0` GPU KV cache + **FlashDecoding Split-KV GQA attention**, and `DEVICE_LOCAL` VRAM staging for discrete GPUs
 - **Full Gemma 4 & EmbeddingGemma 2 fidelity**:
   - Per-Layer Embeddings (both token+projection PLE for E2B/E4B and projection-only PLE for EmbeddingGemma 2), cross-layer KV sharing, interleaved sliding-window (causal & symmetric bidirectional) & full attention, proportional & default RoPE, Q/K/V RMSNorm, `attention_k_eq_v`, double-wide MLP, Top-K MoE router & experts, `layer_scalar`, final logit softcapping, and **lossless MTP speculative decoding** (`--mtp`)
   - Full **Vision Tower** (2D axial RoPE, clippable linears, 4D CHW `mmproj` support, padding-patch compaction, spatial average pooling, optional standardization, `embed_vision`) and **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`)
-- **CLI (`generate`, `embed`, `chat`, `serve`, `verify`), Interactive REPL Chat, and OpenAI / `llama-server`-Compatible HTTP Server** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/props`) with full multimodal support (text, images, and audio), **structured outputs / JSON Schema constrained decoding** (`response_format`, `--json`, `--json-schema`), **coding-agent compatibility** (`pi`, `OpenCode`, Cline): native Gemma 4 tool calling, `<|think|>` / `reasoning_content` streaming, `stream_options.include_usage`, `stop` sequences, chunked HTTP request decoding, SSE keep-alive heartbeats, and **multi-turn text & multimodal prefix KV-cache reuse**.
+- **CLI (`generate`, `embed`, `chat`, `serve`, `bench`, `pull`, `update`, `verify`), Interactive REPL Chat, and OpenAI / `llama-server`-Compatible HTTP Server** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/props`) with full multimodal support (text, images, and audio), **sampling controls** (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`/`repeat_penalty`, `presence_penalty`, `frequency_penalty`), **structured outputs / JSON Schema constrained decoding** (`response_format`, `--json`, `--json-schema`), **coding-agent compatibility** (`pi`, `OpenCode`, Cline): native Gemma 4 tool calling, `<|think|>` / `reasoning_content` streaming, `stream_options.include_usage`, `stop` sequences, chunked HTTP request decoding, SSE keep-alive heartbeats, and **multi-turn text & multimodal prefix KV-cache reuse**.
 
 ## Project Layout
 
@@ -39,9 +39,9 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 │   ├── main.rs              # Minimal binary entrypoint
 │   ├── lib.rs               # Library root
 │   ├── error.rs             # Unified Error / Result
-│   ├── cli/                 # CLI subcommands (generate, embed, chat REPL, serve, verify)
-│   ├── formats/             # Zero-dependency JSON, Base64, mmap Safetensors & GGUF loaders
-│   ├── media/               # Pure-Rust PNG/BMP/PPM image & WAV/FFT/Mel audio preprocessors
+│   ├── cli/                 # CLI subcommands (generate, embed, chat REPL, serve, bench, pull, update, verify)
+│   ├── formats/             # Zero-dependency JSON, Base64, zero-copy mmap Safetensors & GGUF loaders
+│   ├── media/               # Pure-Rust JPEG/PNG/BMP/PPM image & WAV/FFT/Mel audio preprocessors
 │   ├── backend/             # AVX2+FMA+F16C & ARM NEON CPU, NVIDIA CUDA, Apple Metal, & Vulkan GPU backends
 │   ├── model/               # Gemma 4 / EmbeddingGemma 2 text, vision, audio, and MTP drafter
 │   ├── server/              # OpenAI / llama-server HTTP+SSE server & native Gemma 4 tool/thinking parser
@@ -92,9 +92,11 @@ gemma4 pull e4b
 # Or pull any HuggingFace GGUF repo directly
 gemma4 pull <org>/<repo>:Q4_K_M
 
-# Save defaults so you don't have to repeat --model / --device
+# Save defaults so you don't have to repeat --model / --device / --kv-type / --threads
 export GEMMA4_MODEL=e4b
 export GEMMA4_DEVICE=auto   # auto | cuda | metal | vulkan | cpu
+export GEMMA4_KV_TYPE=f16   # f16 | q8_0 | f32
+export GEMMA4_THREADS=8     # override CPU worker thread count (defaults to physical cores)
 
 # Start an interactive chat REPL (also accepts aliases or hf://org/repo:Q4_K_M directly)
 gemma4 chat --model e4b
@@ -210,6 +212,30 @@ Open the repository in VS Code / Cursor and select **Reopen in Container**. The 
   --mtp-steps 4 \
   --prompt "Explain how Vulkan compute shaders work." \
   --device auto --max-tokens 128
+
+# Sampling, KV cache precision, and CPU thread controls
+./target/release/gemma4 generate \
+  --model e4b \
+  --prompt "Write a concise haiku about Rust." \
+  --temperature 0.7 --top-p 0.95 --top-k 40 --min-p 0.05 \
+  --repeat-penalty 1.1 --presence-penalty 0.1 --frequency-penalty 0.1 \
+  --kv-type q8_0 --threads 8 --max-tokens 128
+```
+
+### Benchmarking (`gemma4 bench`)
+```bash
+# Standard prompt-prefill (pp512) and token-generation (tg128) benchmark
+./target/release/gemma4 bench --model e4b --device auto
+
+# Sweep prefill lengths, decode lengths, KV depths, and Q8_0 KV cache (Markdown, JSON, or CSV)
+./target/release/gemma4 bench \
+  --model /path/to/gemma-4-E4B-it-Q4_0.gguf \
+  -p 128,512,2048 -n 128 -d 0,4096 -r 3 \
+  --kv-type q8_0 --format md
+
+# Benchmark MTP speculative decoding or EmbeddingGemma 2 throughput
+./target/release/gemma4 bench --model e4b --mtp /path/to/gemma-4-E4B-it-mtp-Q8_0.gguf --mtp-steps 4
+./target/release/gemma4 bench --model embeddinggemma2 -p 128,512 --format json
 ```
 
 ### Multimodal Embeddings (`google/embeddinggemma-2`)
@@ -238,10 +264,17 @@ Open the repository in VS Code / Cursor and select **Reopen in Container**. The 
   --device auto
 ```
 Inside the REPL:
-- `/image <path>` — attach a PNG/BMP/PPM image to the next turn
+- `/image <path>` — attach a JPEG/PNG/BMP/PPM image to the next turn
 - `/audio <path>` — attach a WAV audio file to the next turn
-- `/reset` — clear conversation history
-- `/quit` — exit
+- `/unattach` — discard pending media attachments
+- `/undo` | `/retry` — pop the last turn or regenerate the last reply
+- `/system [text]` — show or update the system prompt
+- `/set <key> <val>` — update sampling params (`temperature`, `top_p`, `top_k`, `min_p`, penalties) or think mode live
+- `/think [on|off]` — toggle reasoning/thought display
+- `/status` — show context usage, media, and params
+- `/save <path>` — export transcript (`.md` or `.json`)
+- `/reset` | `/clear` — clear conversation history and KV cache
+- `/quit` | `/exit` — exit (run `/help` for the full list)
 
 ### OpenAI-Compatible API Server
 ```bash
@@ -266,7 +299,7 @@ Supported endpoints (OpenAI & `llama-server` compatible):
   - Native Gemma 4 **tool calling** (`tools`, `tool_choice`, `role: "tool"`, `tool_calls`, `finish_reason: "tool_calls"`)
   - Native **thinking / reasoning** (`enable_thinking`, `reasoning_effort`, `<|think|>` injection, and `reasoning_content` / `delta.reasoning_content` separation)
   - **Structured outputs** (`response_format`: `json_object` and `json_schema` with `properties`, `required`, `additionalProperties`, `enum`/`const`, `anyOf`/`oneOf`, `$ref`, and `items` constraints)
-  - `role: "developer"`, `top_k`, `stop` sequences, `stream_options.include_usage`, `Transfer-Encoding: chunked` request decoding, SSE `: keep-alive` heartbeats, and **multi-turn text & multimodal prefix KV-cache reuse**
+  - `role: "developer"`, `top_k`, `min_p`, `repetition_penalty` (`repeat_penalty`), `presence_penalty`, `frequency_penalty`, `stop` sequences, `stream_options.include_usage`, `Transfer-Encoding: chunked` request decoding, SSE `: keep-alive` heartbeats, and **multi-turn text & multimodal prefix KV-cache reuse**
 - `POST /v1/embeddings` (text, batched strings, multimodal content arrays, and `dimensions` for Matryoshka truncation, alias `/embeddings`)
 
 Works out of the box with coding agents such as **`pi`**, **`OpenCode`**, and **Cline** by pointing their custom OpenAI-compatible provider at `http://<host>:<port>/v1` (with `api: "openai-completions"`).

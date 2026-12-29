@@ -13,9 +13,9 @@ Welcome to the technical documentation for **`gemma4-rs`**, a zero-dependency pu
    - Exact mathematical formulations for PLE (token+projection and projection-only), cross-layer KV sharing, proportional & default RoPE, causal & symmetric bidirectional sliding/full attention, parallel Dense+MoE blocks, Vision Tower (2D axial RoPE + spatial pooling), Audio Tower (Conformer), and Matryoshka embeddings
 3. **[Inference Engine Internals](engine-internals.md)**
    - End-to-end execution flow from raw text/image/audio inputs to streamed tokens or pooled embeddings
-   - Zero-dependency subsystems: `mmap` Safetensors & GGUF (`gemma4`, `gemma-embedding2`, `mmproj`, `gemma4-assistant`), JSON, Base64, Tokenizer, PNG/BMP/PPM & WAV/FFT/Mel preprocessors, OpenAI/`llama-server` HTTP/SSE server with native Gemma 4 tool calling, `reasoning_content`, and multi-turn prefix KV-cache reuse
-   - Multimodal token expansion, linear KV-cache growth & chunked prefill, MTP speculative decoding, and cross-validation against Hugging Face `transformers` and `llama.cpp`
+   - Zero-dependency subsystems: zero-copy `mmap` (`SharedBytes`) Safetensors & GGUF (`gemma4`, `gemma-embedding2`, `mmproj`, `gemma4-assistant`), JSON, Base64, Tokenizer, JPEG/PNG/BMP/PPM & WAV/FFT/Mel preprocessors, JSON Schema constrained decoding, OpenAI/`llama-server` HTTP/SSE server with native Gemma 4 tool calling, `reasoning_content`, and multi-turn prefix KV-cache reuse
+   - Multimodal token expansion, linear `F16`/`Q8_0` KV-cache growth & chunked text/multimodal prefill, MTP speculative decoding, `gemma4 bench`, and cross-validation against Hugging Face `transformers` and `llama.cpp`
 4. **[Performance Engineering](performance.md)**
-   - CPU SIMD (x86_64 AVX2+FMA+F16C `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` kernels, ARM64 NEON SIMD, persistent worker pool, multi-threaded GQA)
-   - NVIDIA CUDA (NVRTC) full GPU-resident decoder, CUDA Graph capture & replay, 128-bit coalesced SMEM kernels, 8-token tiled prefill, fused RoPE/KV/residual kernels, 4-byte greedy argmax, and Colab L4 benchmarks
-   - Apple Metal unified-memory GPU backend (`Metal.framework` + embedded MSL), Vulkan 1.1+ compute pipeline (`DEVICE_LOCAL` VRAM staging + MoltenVK), and roadmap for further speedups
+   - CPU SIMD (x86_64 AVX2+FMA+F16C `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` kernels, ARM64 NEON SIMD, persistent worker pool with `--threads` override, `F16`/`Q8_0` CPU KV cache, multi-threaded GQA)
+   - NVIDIA CUDA (NVRTC) full GPU-resident decoder, CUDA Graph capture & replay, `F16`/`Q8_0` GPU KV cache, 128-bit coalesced SMEM kernels, 8-token tiled prefill, fused RoPE/KV/residual kernels, 4-byte greedy argmax, `gemma4 bench`, and Colab L4 benchmarks
+   - Apple Metal unified-memory GPU backend (`Metal.framework` + embedded MSL, `F16`/`Q8_0` KV cache), Vulkan 1.1+ compute pipeline (`DEVICE_LOCAL` VRAM staging + `F16`/`Q8_0` KV cache + MoltenVK), and roadmap for further speedups
