@@ -471,6 +471,10 @@ impl Gemma4Model {
         }
         .min(canvas_len.max(1));
 
+        let profile = std::env::var_os("GEMMA4_PROFILE")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false);
+
         // 2. Outer block-autoregressive canvas loop
         for canvas_idx in 0..num_canvases {
             if cache.seq_len + canvas_len > self.max_ctx_len {
@@ -483,12 +487,20 @@ impl Gemma4Model {
             let mut prev_sparse_probs: Option<Vec<Vec<(u32, f32)>>> = None;
             let mut stopper =
                 StableAndConfidentStopper::new(diff.stability_threshold, diff.confidence_threshold);
+            let mut steps_run = 0usize;
 
             // 3. Inner reverse-diffusion denoising loop (N down to 1)
             for cur_step in (1..=diff.max_denoising_steps).rev() {
+                steps_run += 1;
+                let t_step = std::time::Instant::now();
                 let soft_embeds = prev_sparse_probs
                     .as_deref()
                     .map(|sp| self.compute_soft_embeddings(sp));
+                let soft_ms = if profile {
+                    t_step.elapsed().as_secs_f64() * 1e3
+                } else {
+                    0.0
+                };
 
                 let inv_temp = 1.0 / diff.temperature_for_step(cur_step);
                 let step_base_seed = xorshift64(&mut rng_state);
@@ -497,6 +509,7 @@ impl Gemma4Model {
                 // and copies back only `(argmax, sampled, entropies, top-64 sparse probs)` (~135 KB).
                 let (new_argmax, denoiser_canvas, entropies, next_sparse_probs) =
                     if let Backend::Cuda(cu) = &self.backend {
+                        let t_sc = std::time::Instant::now();
                         let raw_embeds = self.language_model.embed_ids(&current_canvas);
                         let inputs_embeds = self.language_model.apply_self_conditioning(
                             &raw_embeds,
@@ -504,6 +517,11 @@ impl Gemma4Model {
                             canvas_len,
                             &self.backend,
                         );
+                        let sc_ms = if profile {
+                            t_sc.elapsed().as_secs_f64() * 1e3
+                        } else {
+                            0.0
+                        };
                         let u_rand: Vec<f32> = (0..canvas_len)
                             .map(|pos| {
                                 let mut s = step_base_seed
@@ -511,7 +529,7 @@ impl Gemma4Model {
                                 next_uniform_f32(&mut s)
                             })
                             .collect();
-                        self.language_model.forward_cuda_diffusion_step(
+                        let res = self.language_model.forward_cuda_diffusion_step(
                             &inputs_embeds,
                             canvas_len,
                             cache,
@@ -520,7 +538,16 @@ impl Gemma4Model {
                             &u_rand,
                             inv_temp,
                             cu,
-                        )?
+                            profile && steps_run <= 3,
+                        )?;
+                        if profile && steps_run <= 3 {
+                            eprintln!(
+                                "[diffusion-prof] step {steps_run}/{}: soft_emb={soft_ms:.1}ms self_cond={sc_ms:.1}ms total_step={:.1}ms",
+                                diff.max_denoising_steps,
+                                t_step.elapsed().as_secs_f64() * 1e3
+                            );
+                        }
+                        res
                     } else {
                         let raw_logits = self.forward_diffusion_decoder(
                             &current_canvas,
@@ -577,6 +604,12 @@ impl Gemma4Model {
                 if stop_now {
                     break;
                 }
+            }
+            if profile {
+                eprintln!(
+                    "[diffusion-prof] canvas {canvas_idx} finished in {steps_run}/{} steps",
+                    diff.max_denoising_steps
+                );
             }
 
             // 4. Emit finalized canvas tokens up to EOS / max_new_tokens / callback stop

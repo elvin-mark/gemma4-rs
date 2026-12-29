@@ -867,12 +867,14 @@ impl Gemma4TextModel {
         u_rand: &[f32],
         inv_temp: f32,
         cu: &CudaBackend,
+        profile: bool,
     ) -> Result<(Vec<u32>, Vec<u32>, Vec<f32>, Vec<Vec<(u32, f32)>>)> {
         let vocab = lm_head.out_features;
         let lm_desc = lm_head
             .cuda_desc()
             .ok_or_else(|| Error::Backend("missing CUDA lm_head".into()))?;
         let mut sess = cu.begin_session()?;
+        let t0 = std::time::Instant::now();
         let h_ptr = self.forward_cuda_core_with_mode(
             &mut sess,
             inputs_embeds,
@@ -882,12 +884,61 @@ impl Gemma4TextModel {
             cache,
             ForwardMode::DiffusionDecoder,
         )?;
+        let layers_ms = if profile {
+            sess.sync()?;
+            t0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+        let t1 = std::time::Instant::now();
         let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, seq_len * vocab * 4)?;
         sess.linear(h_ptr, lm_desc, logits_ptr, seq_len)?;
         if let Some(cap) = softcap {
             sess.softcap_inplace(logits_ptr, seq_len * vocab, cap)?;
         }
-        sess.diffusion_step_sample(logits_ptr, u_rand, seq_len, vocab, inv_temp)
+        let lm_ms = if profile {
+            sess.sync()?;
+            t1.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+        let t2 = std::time::Instant::now();
+        let res = sess.diffusion_step_sample(logits_ptr, u_rand, seq_len, vocab, inv_temp)?;
+        if profile {
+            let samp_ms = t2.elapsed().as_secs_f64() * 1e3;
+            let (gu_qt, dn_qt) = self
+                .layers
+                .first()
+                .and_then(|l| l.moe.as_ref())
+                .map(|m| {
+                    (
+                        m.gate_up_exps
+                            .first()
+                            .and_then(|w| w.cuda_desc().and_then(|d| d.quant.map(|q| q.0)))
+                            .unwrap_or(0),
+                        m.down_exps
+                            .first()
+                            .and_then(|w| w.cuda_desc().and_then(|d| d.quant.map(|q| q.0)))
+                            .unwrap_or(0),
+                    )
+                })
+                .unwrap_or((0, 0));
+            let lm_qt = lm_desc.quant.map(|q| q.0).unwrap_or(0);
+            let mlp_dn_qt = self
+                .layers
+                .first()
+                .and_then(|l| {
+                    l.mlp
+                        .down_proj
+                        .cuda_desc()
+                        .and_then(|d| d.quant.map(|q| q.0))
+                })
+                .unwrap_or(0);
+            eprintln!(
+                "[diffusion-prof] layers={layers_ms:.1}ms lm_head={lm_ms:.1}ms sample={samp_ms:.1}ms (qtypes: lm={lm_qt} gu_exp={gu_qt} dn_exp={dn_qt} mlp_dn={mlp_dn_qt})"
+            );
+        }
+        Ok(res)
     }
 
     /// Full GPU-resident forward pass + `lm_head` + `softcap`, copying only the final

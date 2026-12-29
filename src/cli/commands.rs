@@ -369,7 +369,15 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
         }
     }
     let dt = t0.elapsed().as_secs_f64();
-    if let (Some(t1), true) = (first_tok_at, gen.len() > 1) {
+    if model.config.text_config.is_diffusion() && !gen.is_empty() {
+        eprintln!(
+            "Diffusion: {} tok in {:.2}s ({:.1} tok/s) | Prompt: {} tok",
+            gen.len(),
+            dt,
+            gen.len() as f64 / dt.max(1e-6),
+            input_ids.len(),
+        );
+    } else if let (Some(t1), true) = (first_tok_at, gen.len() > 1) {
         let prefill_s = t1.duration_since(t0).as_secs_f64();
         let decode_s = t1.elapsed().as_secs_f64();
         let decode_toks = gen.len() - 1;

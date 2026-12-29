@@ -30,6 +30,15 @@ impl<'a> CudaSession<'a> {
         self.cu.handle.stream
     }
 
+    pub(crate) fn sync(&self) -> Result<()> {
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                "cuStreamSynchronize",
+            )
+        }
+    }
+
     #[inline]
     fn invalidate_xq8(&mut self) {
         self.xq8_src_ptr = 0;
