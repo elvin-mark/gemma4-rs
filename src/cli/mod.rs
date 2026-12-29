@@ -1,5 +1,6 @@
-//! Command-line interface: `generate`, interactive `chat` REPL, `serve`, and `verify`.
+//! Command-line interface: `generate`, interactive `chat` REPL, `serve`, `bench`, and `verify`.
 
+mod bench;
 pub mod chat;
 mod commands;
 pub mod hub;
@@ -28,6 +29,7 @@ pub fn run() -> Result<()> {
         "embed" => commands::cmd_embed(&args[2..]),
         "chat" => chat::cmd_chat(&args[2..]),
         "serve" => commands::cmd_serve(&args[2..]),
+        "bench" => bench::cmd_bench(&args[2..]),
         "verify" => commands::cmd_verify(&args[2..]),
         "pull" => hub::cmd_pull(&args[2..]),
         "update" => update::cmd_update(&args[2..]),
@@ -54,6 +56,7 @@ USAGE:
   gemma4 embed    --model <DIR> [--prompt <TEXT>] [--image <PATH>] [--audio <PATH>] [OPTIONS]
   gemma4 chat     --model <DIR> [OPTIONS]
   gemma4 serve    --model <DIR> [--host 127.0.0.1] [--port 8080] [OPTIONS]
+  gemma4 bench    --model <DIR> [-p 512] [-n 128] [-d 0] [-r 3] [--format md|json|csv]
   gemma4 pull     <SPEC> [--quant Q4_K_M] [--no-mmproj] [--list]
   gemma4 update   [--check] [--from-source] [--version TAG]
   gemma4 verify   --model <DIR> --input-ids <IDS> --out-logits <BIN> [OPTIONS]
@@ -92,6 +95,14 @@ STRUCTURED OUTPUT OPTIONS (generate):
 EMBEDDING OPTIONS (embed):
   --dim <N>              Matryoshka output dimension (e.g. 768, 512, 256, 128)
   --no-normalize         Skip L2 normalization of the pooled embedding vector
+
+BENCHMARK OPTIONS (bench):
+  -p, --prompt-tokens CSV Prompt prefill lengths to sweep (0 to skip) [default: 512]
+  -n, --gen-tokens CSV   Decode token lengths to sweep (0 to skip) [default: 128]
+  -d, --depth CSV        Prefilled KV depths before decode [default: 0]
+  -r, --reps <N>         Timed repetitions per test [default: 3]
+  --no-warmup            Skip untimed warmup pass
+  --format <FMT>         Output format: md | json | csv [default: md]
 
 CHAT OPTIONS:
   --system <TEXT>        Initial system prompt

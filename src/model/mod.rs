@@ -7,7 +7,7 @@ mod multimodal;
 pub mod text;
 pub mod vision;
 
-pub use generate::SamplingParams;
+pub use generate::{MtpBenchStats, SamplingParams};
 pub use multimodal::{
     align_prefix_to_media_boundary, expand_multimodal_tokens, hash_processed_audio,
     hash_processed_image, multimodal_cache_keys, multimodal_common_prefix,

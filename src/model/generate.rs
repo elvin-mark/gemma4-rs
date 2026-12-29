@@ -12,6 +12,15 @@ use crate::model::text::KvCache;
 
 use super::{multimodal_cache_keys, multimodal_common_prefix, Gemma4Model};
 
+/// Summary statistics from a greedy MTP speculative decode benchmark run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MtpBenchStats {
+    pub generated: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+    pub verify_steps: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
     pub max_new_tokens: usize,
@@ -676,6 +685,167 @@ impl Gemma4Model {
         }
 
         Ok(generated)
+    }
+
+    /// Chunked text-only prefill helper for benchmarking (`pp<N>`), returning the greedy next token.
+    pub fn bench_prefill(&self, input_ids: &[u32], cache: &mut KvCache) -> Result<u32> {
+        if input_ids.is_empty() {
+            return Ok(self.config.text_config.bos_token_id);
+        }
+        self.check_ctx_capacity(cache.seq_len, input_ids.len())?;
+        const PREFILL_CHUNK: usize = 512;
+        let mut offset = 0usize;
+        while input_ids.len() - offset > PREFILL_CHUNK {
+            self.prefill_hidden_only(&input_ids[offset..offset + PREFILL_CHUNK], &[], &[], cache)?;
+            offset += PREFILL_CHUNK;
+        }
+        self.forward_greedy_next_token(&input_ids[offset..], &[], &[], cache)
+    }
+
+    /// Chunked text-only prefill returning `(greedy_next_token, last_post_norm_hidden)` for MTP benchmarks.
+    pub fn bench_prefill_with_hidden(
+        &self,
+        input_ids: &[u32],
+        cache: &mut KvCache,
+    ) -> Result<(u32, Vec<f32>)> {
+        if input_ids.is_empty() {
+            return Ok((
+                self.config.text_config.bos_token_id,
+                vec![0.0f32; self.config.text_config.hidden_size],
+            ));
+        }
+        self.check_ctx_capacity(cache.seq_len, input_ids.len())?;
+        const PREFILL_CHUNK: usize = 512;
+        let mut offset = 0usize;
+        while input_ids.len() - offset > PREFILL_CHUNK {
+            self.prefill_hidden_only(&input_ids[offset..offset + PREFILL_CHUNK], &[], &[], cache)?;
+            offset += PREFILL_CHUNK;
+        }
+        let (logits, hidden) =
+            self.forward_with_hidden(&input_ids[offset..], &[], &[], cache, false)?;
+        Ok((argmax(&logits), hidden))
+    }
+
+    /// Run `num_tokens` greedy single-token decode steps (ignoring EOS) for `tg<N>` benchmarking.
+    pub fn bench_decode_greedy(
+        &self,
+        start_token: u32,
+        num_tokens: usize,
+        cache: &mut KvCache,
+    ) -> Result<usize> {
+        let mut cur = start_token;
+        let mut decoded = 0usize;
+        while decoded < num_tokens && cache.seq_len < self.max_ctx_len {
+            cur = self.forward_greedy_next_token(&[cur], &[], &[], cache)?;
+            decoded += 1;
+        }
+        Ok(decoded)
+    }
+
+    /// Run greedy MTP speculative decoding for `num_tokens` tokens (ignoring EOS) for benchmarking.
+    pub fn bench_decode_mtp(
+        &self,
+        start_token: u32,
+        start_hidden: &[f32],
+        num_tokens: usize,
+        mtp_steps: usize,
+        cache: &mut KvCache,
+    ) -> Result<MtpBenchStats> {
+        let drafter = self
+            .mtp_drafter
+            .as_ref()
+            .ok_or_else(|| crate::error::Error::InvalidArg("no MTP drafter attached".into()))?;
+        let hidden = self.config.text_config.hidden_size;
+        let vocab = self.config.text_config.vocab_size;
+
+        let mut cur_tok = start_token;
+        let mut h_state = start_hidden.to_vec();
+        let mut stats = MtpBenchStats::default();
+
+        while stats.generated < num_tokens && cache.seq_len < self.max_ctx_len {
+            let remaining = num_tokens - stats.generated;
+            let ctx_rem = self.max_ctx_len.saturating_sub(cache.seq_len);
+            let k_steps = mtp_steps.min(remaining).min(ctx_rem.saturating_sub(1));
+            if k_steps == 0 {
+                let _ = self.forward_greedy_next_token(&[cur_tok], &[], &[], cache)?;
+                stats.generated += 1;
+                break;
+            }
+            let base_pos = cache.seq_len;
+
+            let mut draft_tokens = Vec::with_capacity(k_steps);
+            let mut d_tok = cur_tok;
+            let mut d_h = h_state.clone();
+            for step in 0..k_steps {
+                let emb = self.language_model.embed_ids(&[d_tok]);
+                let (next_d, h_next) =
+                    drafter.forward_greedy(&emb, &d_h, base_pos + step, cache, &self.backend);
+                draft_tokens.push(next_d);
+                d_tok = next_d;
+                d_h = h_next;
+            }
+            stats.drafted += k_steps;
+            stats.verify_steps += 1;
+
+            let mut verify_ids = Vec::with_capacity(1 + k_steps);
+            verify_ids.push(cur_tok);
+            verify_ids.extend_from_slice(&draft_tokens);
+
+            let (t_tokens, all_hidden) = if let Backend::Cuda(cu) = &self.backend {
+                let (inputs_embeds, token_ple, vis_opt) =
+                    self.prepare_embeddings(&verify_ids, &[], &[])?;
+                match self.language_model.forward_cuda_greedy_batch_with_hidden(
+                    &inputs_embeds,
+                    token_ple.as_deref(),
+                    vis_opt.as_deref(),
+                    verify_ids.len(),
+                    cache,
+                    &self.lm_head,
+                    cu,
+                ) {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        let (all_logits, h_out) =
+                            self.forward_with_hidden(&verify_ids, &[], &[], cache, true)?;
+                        let toks: Vec<u32> = (0..verify_ids.len())
+                            .map(|j| argmax(&all_logits[j * vocab..(j + 1) * vocab]))
+                            .collect();
+                        (toks, h_out)
+                    }
+                }
+            } else {
+                let (all_logits, h_out) =
+                    self.forward_with_hidden(&verify_ids, &[], &[], cache, true)?;
+                let toks: Vec<u32> = (0..verify_ids.len())
+                    .map(|j| argmax(&all_logits[j * vocab..(j + 1) * vocab]))
+                    .collect();
+                (toks, h_out)
+            };
+
+            let mut accepted = 0usize;
+            let mut next_tok = t_tokens[k_steps];
+            for (j, &dt) in draft_tokens.iter().enumerate() {
+                let t_tok = t_tokens[j];
+                if t_tok == dt {
+                    accepted += 1;
+                    stats.generated += 1;
+                    if stats.generated >= num_tokens {
+                        break;
+                    }
+                } else {
+                    next_tok = t_tok;
+                    break;
+                }
+            }
+            stats.accepted += accepted;
+            if stats.generated < num_tokens {
+                stats.generated += 1;
+            }
+            cache.truncate(base_pos + accepted + 1);
+            h_state = all_hidden[accepted * hidden..(accepted + 1) * hidden].to_vec();
+            cur_tok = next_tok;
+        }
+        Ok(stats)
     }
 }
 
