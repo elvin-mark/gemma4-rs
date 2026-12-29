@@ -3118,8 +3118,9 @@ __global__ void gqa_attn_split_q8_0(
     }
 }
 
-// 8-token weight-reusing dp4a GEMM for K-quants (Q4_K=12, Q5_K=13, Q6_K=14):
-// each warp computes 1 output row across up to 8 tokens, loading each super-block ONCE per 8 tokens.
+// 16-token SMEM-staged weight-reusing dp4a GEMM for K-quants (Q4_K=12, Q5_K=13, Q6_K=14):
+// 8 warps (256 threads) per CTA cooperatively stage 16 tokens x 1 super-block (5 KB) into SMEM
+// so activation traffic drops 8x and weight traffic drops 16x vs unbatched GEMV.
 __global__ void matvec_q8_1_dp4a_batch(
     const BlockQ8_1* __restrict__ Xq,
     const unsigned char* __restrict__ W,
@@ -3130,127 +3131,141 @@ __global__ void matvec_q8_1_dp4a_batch(
     unsigned int qtype,
     unsigned int row_bytes
 ) {
-    unsigned int row = blockIdx.x * 4u + threadIdx.y;
-    unsigned int m0 = blockIdx.y * 8u;
-    if (row >= N || m0 >= M) return;
-    unsigned int mt = (M - m0 < 8u) ? (M - m0) : 8u;
+    unsigned int m0 = blockIdx.y * 16u;
+    if (m0 >= M) return;
+    unsigned int mt = (M - m0 < 16u) ? (M - m0) : 16u;
     unsigned int tid = threadIdx.x;
+    unsigned int wid = threadIdx.y; // 0..7
+    unsigned int flat_tid = wid * 32u + tid;
+    unsigned int row = blockIdx.x * 8u + wid;
     unsigned int nb_k = K >> 5;
-    const unsigned char* wrow = W + (size_t)row * row_bytes;
+    unsigned int nb = K >> 8;
+    const unsigned char* wrow = (row < N) ? (W + (size_t)row * row_bytes) : W;
 
-    float acc[8];
+    __shared__ BlockQ8_1 sm_x[16][8];
+
+    float acc[16];
     #pragma unroll
-    for (unsigned int t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (unsigned int t = 0u; t < 16u; ++t) acc[t] = 0.0f;
 
-    if (qtype == 12u) {
-        unsigned int nb = K >> 8;
-        unsigned int g = tid >> 3;
-        unsigned int l8 = tid & 7u;
-        for (unsigned int b = 0u; b < nb; ++b) {
-            const unsigned char* blk = wrow + (size_t)b * 144u;
-            float d = f16_to_f32(read_u16(blk));
-            float dmin = f16_to_f32(read_u16(blk + 2u));
-            unsigned char sc1, m1, sc2, m2;
-            get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
-            get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
-            unsigned int v = read_u32_2b(blk + 16u + g * 32u + l8 * 4u);
-            unsigned int v_lo = v & 0x0F0F0F0Fu;
-            unsigned int v_hi = (v >> 4) & 0x0F0F0F0Fu;
-            float d_sc1 = d * (float)sc1;
-            float d_sc2 = d * (float)sc2;
-            float dm1 = dmin * (float)m1 * 0.125f;
-            float dm2 = dmin * (float)m2 * 0.125f;
-            unsigned int xb1 = b * 8u + g * 2u;
-            #pragma unroll
-            for (unsigned int t = 0u; t < 8u; ++t) {
-                if (t < mt) {
-                    const BlockQ8_1* xqt = Xq + (size_t)(m0 + t) * nb_k;
-                    int s1 = dp4a_u32_s32(v_lo, xqt[xb1].qs[l8], 0);
-                    int s2 = dp4a_u32_s32(v_hi, xqt[xb1 + 1u].qs[l8], 0);
-                    acc[t] += d_sc1 * xqt[xb1].d * (float)s1
-                            + d_sc2 * xqt[xb1 + 1u].d * (float)s2
-                            - dm1 * xqt[xb1].s
-                            - dm2 * xqt[xb1 + 1u].s;
+    unsigned int total_u32 = mt * 8u * 10u;
+
+    for (unsigned int b = 0u; b < nb; ++b) {
+        unsigned int b0 = b * 8u;
+        for (unsigned int i = flat_tid; i < total_u32; i += 256u) {
+            unsigned int blk_idx = i / 10u;
+            unsigned int word = i % 10u;
+            unsigned int t = blk_idx >> 3;
+            unsigned int j = blk_idx & 7u;
+            const unsigned int* src = (const unsigned int*)(Xq + (size_t)(m0 + t) * nb_k + b0 + j);
+            ((unsigned int*)&sm_x[t][j])[word] = src[word];
+        }
+        __syncthreads();
+
+        if (row < N) {
+            if (qtype == 12u) {
+                unsigned int g = tid >> 3;
+                unsigned int l8 = tid & 7u;
+                const unsigned char* blk = wrow + (size_t)b * 144u;
+                float d = f16_to_f32(read_u16(blk));
+                float dmin = f16_to_f32(read_u16(blk + 2u));
+                unsigned char sc1, m1, sc2, m2;
+                get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
+                get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
+                unsigned int v = read_u32_2b(blk + 16u + g * 32u + l8 * 4u);
+                unsigned int v_lo = v & 0x0F0F0F0Fu;
+                unsigned int v_hi = (v >> 4) & 0x0F0F0F0Fu;
+                float d_sc1 = d * (float)sc1;
+                float d_sc2 = d * (float)sc2;
+                float dm1 = dmin * (float)m1 * 0.125f;
+                float dm2 = dmin * (float)m2 * 0.125f;
+                unsigned int j1 = g * 2u;
+                #pragma unroll
+                for (unsigned int t = 0u; t < 16u; ++t) {
+                    if (t < mt) {
+                        const BlockQ8_1* x1 = &sm_x[t][j1];
+                        const BlockQ8_1* x2 = &sm_x[t][j1 + 1u];
+                        int s1 = dp4a_u32_s32(v_lo, x1->qs[l8], 0);
+                        int s2 = dp4a_u32_s32(v_hi, x2->qs[l8], 0);
+                        acc[t] += d_sc1 * x1->d * (float)s1 + d_sc2 * x2->d * (float)s2
+                                - dm1 * x1->s - dm2 * x2->s;
+                    }
+                }
+            } else if (qtype == 13u) {
+                unsigned int g = tid >> 3;
+                unsigned int l8 = tid & 7u;
+                unsigned int sh1 = g * 2u;
+                unsigned int sh2 = g * 2u + 1u;
+                const unsigned char* blk = wrow + (size_t)b * 176u;
+                float d = f16_to_f32(read_u16(blk));
+                float dmin = f16_to_f32(read_u16(blk + 2u));
+                unsigned char sc1, m1, sc2, m2;
+                get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
+                get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
+                unsigned int qh4 = read_u32_2b(blk + 16u + l8 * 4u);
+                unsigned int v = read_u32_2b(blk + 48u + g * 32u + l8 * 4u);
+                unsigned int v1 = (v & 0x0F0F0F0Fu) | (((qh4 >> sh1) & 0x01010101u) << 4);
+                unsigned int v2 = ((v >> 4) & 0x0F0F0F0Fu) | (((qh4 >> sh2) & 0x01010101u) << 4);
+                float d_sc1 = d * (float)sc1;
+                float d_sc2 = d * (float)sc2;
+                float dm1 = dmin * (float)m1 * 0.125f;
+                float dm2 = dmin * (float)m2 * 0.125f;
+                unsigned int j1 = g * 2u;
+                #pragma unroll
+                for (unsigned int t = 0u; t < 16u; ++t) {
+                    if (t < mt) {
+                        const BlockQ8_1* x1 = &sm_x[t][j1];
+                        const BlockQ8_1* x2 = &sm_x[t][j1 + 1u];
+                        int s1 = dp4a_u32_s32(v1, x1->qs[l8], 0);
+                        int s2 = dp4a_u32_s32(v2, x2->qs[l8], 0);
+                        acc[t] += d_sc1 * x1->d * (float)s1 + d_sc2 * x2->d * (float)s2
+                                - dm1 * x1->s - dm2 * x2->s;
+                    }
+                }
+            } else if (qtype == 14u) {
+                unsigned int h = tid >> 4;
+                unsigned int q_pair = (tid >> 3) & 1u;
+                unsigned int l8 = tid & 7u;
+                unsigned int is = l8 >> 2;
+                unsigned int qh_sh_a = q_pair * 2u;
+                unsigned int qh_sh_b = 4u + q_pair * 2u;
+                unsigned int sc_off_a = h * 8u + q_pair * 2u + is;
+                unsigned int sc_off_b = sc_off_a + 4u;
+                const unsigned char* blk = wrow + (size_t)b * 210u;
+                unsigned int ql4 = read_u32_2b(blk + h * 64u + q_pair * 32u + l8 * 4u);
+                unsigned int qh4 = read_u32_2b(blk + 128u + h * 32u + l8 * 4u);
+                const signed char* sc = (const signed char*)(blk + 192u);
+                float d = f16_to_f32(read_u16(blk + 208u));
+                unsigned int va = (ql4 & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_a) & 0x03030303u) << 4);
+                unsigned int vb = ((ql4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_b) & 0x03030303u) << 4);
+                float d_sca = d * (float)sc[sc_off_a];
+                float d_scb = d * (float)sc[sc_off_b];
+                unsigned int ja = h * 4u + q_pair;
+                unsigned int jb = ja + 2u;
+                #pragma unroll
+                for (unsigned int t = 0u; t < 16u; ++t) {
+                    if (t < mt) {
+                        const BlockQ8_1* xa = &sm_x[t][ja];
+                        const BlockQ8_1* xb = &sm_x[t][jb];
+                        int qxa = xa->qs[l8];
+                        int qxb = xb->qs[l8];
+                        int sa = dp4a_u32_s32(va, qxa, 0) - 32 * dp4a_s32(0x01010101, qxa, 0);
+                        int sb = dp4a_u32_s32(vb, qxb, 0) - 32 * dp4a_s32(0x01010101, qxb, 0);
+                        acc[t] += d_sca * xa->d * (float)sa + d_scb * xb->d * (float)sb;
+                    }
                 }
             }
         }
-    } else if (qtype == 13u) {
-        unsigned int nb = K >> 8;
-        unsigned int g = tid >> 3;
-        unsigned int l8 = tid & 7u;
-        unsigned int sh1 = g * 2u;
-        unsigned int sh2 = g * 2u + 1u;
-        for (unsigned int b = 0u; b < nb; ++b) {
-            const unsigned char* blk = wrow + (size_t)b * 176u;
-            float d = f16_to_f32(read_u16(blk));
-            float dmin = f16_to_f32(read_u16(blk + 2u));
-            unsigned char sc1, m1, sc2, m2;
-            get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
-            get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
-            unsigned int qh4 = read_u32_2b(blk + 16u + l8 * 4u);
-            unsigned int v = read_u32_2b(blk + 48u + g * 32u + l8 * 4u);
-            unsigned int v1 = (v & 0x0F0F0F0Fu) | (((qh4 >> sh1) & 0x01010101u) << 4);
-            unsigned int v2 = ((v >> 4) & 0x0F0F0F0Fu) | (((qh4 >> sh2) & 0x01010101u) << 4);
-            float d_sc1 = d * (float)sc1;
-            float d_sc2 = d * (float)sc2;
-            float dm1 = dmin * (float)m1 * 0.125f;
-            float dm2 = dmin * (float)m2 * 0.125f;
-            unsigned int xb1 = b * 8u + g * 2u;
-            #pragma unroll
-            for (unsigned int t = 0u; t < 8u; ++t) {
-                if (t < mt) {
-                    const BlockQ8_1* xqt = Xq + (size_t)(m0 + t) * nb_k;
-                    int s1 = dp4a_u32_s32(v1, xqt[xb1].qs[l8], 0);
-                    int s2 = dp4a_u32_s32(v2, xqt[xb1 + 1u].qs[l8], 0);
-                    acc[t] += d_sc1 * xqt[xb1].d * (float)s1
-                            + d_sc2 * xqt[xb1 + 1u].d * (float)s2
-                            - dm1 * xqt[xb1].s
-                            - dm2 * xqt[xb1 + 1u].s;
-                }
-            }
-        }
-    } else if (qtype == 14u) {
-        unsigned int nb = K >> 8;
-        unsigned int h = tid >> 4;
-        unsigned int q_pair = (tid >> 3) & 1u;
-        unsigned int l8 = tid & 7u;
-        unsigned int is = l8 >> 2;
-        unsigned int qh_sh_a = q_pair * 2u;
-        unsigned int qh_sh_b = 4u + q_pair * 2u;
-        unsigned int sc_off_a = h * 8u + q_pair * 2u + is;
-        unsigned int sc_off_b = sc_off_a + 4u;
-        for (unsigned int b = 0u; b < nb; ++b) {
-            const unsigned char* blk = wrow + (size_t)b * 210u;
-            unsigned int ql4 = read_u32_2b(blk + h * 64u + q_pair * 32u + l8 * 4u);
-            unsigned int qh4 = read_u32_2b(blk + 128u + h * 32u + l8 * 4u);
-            const signed char* sc = (const signed char*)(blk + 192u);
-            float d = f16_to_f32(read_u16(blk + 208u));
-            unsigned int va = (ql4 & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_a) & 0x03030303u) << 4);
-            unsigned int vb = ((ql4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_b) & 0x03030303u) << 4);
-            float d_sca = d * (float)sc[sc_off_a];
-            float d_scb = d * (float)sc[sc_off_b];
-            unsigned int blk_a = b * 8u + h * 4u + q_pair;
-            unsigned int blk_b = blk_a + 2u;
-            #pragma unroll
-            for (unsigned int t = 0u; t < 8u; ++t) {
-                if (t < mt) {
-                    const BlockQ8_1* xqt = Xq + (size_t)(m0 + t) * nb_k;
-                    int qxa = xqt[blk_a].qs[l8];
-                    int qxb = xqt[blk_b].qs[l8];
-                    int sa = dp4a_u32_s32(va, qxa, 0) - 32 * dp4a_s32(0x01010101, qxa, 0);
-                    int sb = dp4a_u32_s32(vb, qxb, 0) - 32 * dp4a_s32(0x01010101, qxb, 0);
-                    acc[t] += d_sca * xqt[blk_a].d * (float)sa
-                            + d_scb * xqt[blk_b].d * (float)sb;
-                }
-            }
-        }
+        __syncthreads();
     }
 
-    #pragma unroll
-    for (unsigned int t = 0u; t < 8u; ++t) {
-        if (t < mt) {
-            float s = warp_sum(acc[t]);
-            if (tid == 0u) Y[(size_t)(m0 + t) * N + row] = s;
+    if (row < N) {
+        #pragma unroll
+        for (unsigned int t = 0u; t < 16u; ++t) {
+            if (t < mt) {
+                float s = warp_sum(acc[t]);
+                if (tid == 0u) Y[(size_t)(m0 + t) * N + row] = s;
+            }
         }
     }
 }
@@ -3505,28 +3520,22 @@ __global__ void moe_group_tokens_by_expert(
     }
 }
 
-// Compute 1 quantized weight row against up to 8 indexed Q8_1 activation rows, loading each
-// weight block ONCE across all `mt` tokens (supports Q4_0=2, Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14).
-__device__ __forceinline__ void dot_q8_1_dp4a_grouped_8(
-    const BlockQ8_1* __restrict__ Xq_base,
-    unsigned int nb_k,
-    const unsigned int row_idx[8],
+// Accumulate one 8-block (256-elem) chunk of quantized weight row against SMEM-staged `sm_x[8][8]`.
+__device__ __forceinline__ void dot_q8_1_smem_chunk_8(
+    const BlockQ8_1 sm_x[8][8],
     unsigned int mt,
     const unsigned char* __restrict__ wrow,
-    unsigned int K,
+    unsigned int b0,
+    unsigned int nblk,
     unsigned int qtype,
     unsigned int tid,
     float acc[8]
 ) {
-    #pragma unroll
-    for (unsigned int t = 0u; t < 8u; ++t) acc[t] = 0.0f;
-
     if (qtype == 2u) {
-        unsigned int nb = K >> 5;
         unsigned int grp = tid >> 2;
         unsigned int lane4 = tid & 3u;
-        for (unsigned int b = grp; b < nb; b += 8u) {
-            const unsigned char* blk = wrow + (size_t)b * 18u;
+        if (grp < nblk) {
+            const unsigned char* blk = wrow + (size_t)(b0 + grp) * 18u;
             float dw = f16_to_f32(*(const unsigned short*)blk);
             unsigned int v = read_u32_2b(blk + 2u + lane4 * 4u);
             unsigned int v_lo = v & 0x0F0F0F0Fu;
@@ -3534,7 +3543,7 @@ __device__ __forceinline__ void dot_q8_1_dp4a_grouped_8(
             #pragma unroll
             for (unsigned int t = 0u; t < 8u; ++t) {
                 if (t < mt) {
-                    const BlockQ8_1* xqb = Xq_base + (size_t)row_idx[t] * nb_k + b;
+                    const BlockQ8_1* xqb = &sm_x[t][grp];
                     int sumi = dp4a_u32_s32(v_lo, xqb->qs[lane4], 0);
                     sumi = dp4a_u32_s32(v_hi, xqb->qs[lane4 + 4u], sumi);
                     acc[t] = fmaf(dw, fmaf(xqb->d, (float)sumi, -2.0f * xqb->s), acc[t]);
@@ -3542,91 +3551,84 @@ __device__ __forceinline__ void dot_q8_1_dp4a_grouped_8(
             }
         }
     } else if (qtype == 8u) {
-        unsigned int nb = K >> 5;
         unsigned int grp = tid >> 3;
         unsigned int lane8 = tid & 7u;
-        for (unsigned int b = grp; b < nb; b += 4u) {
-            const unsigned char* blk = wrow + (size_t)b * 34u;
+        for (unsigned int j = grp; j < nblk; j += 4u) {
+            const unsigned char* blk = wrow + (size_t)(b0 + j) * 34u;
             float dw = f16_to_f32(*(const unsigned short*)blk);
             int vw = (int)read_u32_2b(blk + 2u + lane8 * 4u);
             #pragma unroll
             for (unsigned int t = 0u; t < 8u; ++t) {
                 if (t < mt) {
-                    const BlockQ8_1* xqb = Xq_base + (size_t)row_idx[t] * nb_k + b;
+                    const BlockQ8_1* xqb = &sm_x[t][j];
                     int sumi = dp4a_s32(vw, xqb->qs[lane8], 0);
                     acc[t] = fmaf(dw * xqb->d, (float)sumi, acc[t]);
                 }
             }
         }
     } else if (qtype == 12u) {
-        unsigned int nb = K >> 8;
+        unsigned int sb = b0 >> 3;
         unsigned int g = tid >> 3;
         unsigned int l8 = tid & 7u;
-        for (unsigned int b = 0u; b < nb; ++b) {
-            const unsigned char* blk = wrow + (size_t)b * 144u;
-            float d = f16_to_f32(read_u16(blk));
-            float dmin = f16_to_f32(read_u16(blk + 2u));
-            unsigned char sc1, m1, sc2, m2;
-            get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
-            get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
-            unsigned int v = read_u32_2b(blk + 16u + g * 32u + l8 * 4u);
-            unsigned int v_lo = v & 0x0F0F0F0Fu;
-            unsigned int v_hi = (v >> 4) & 0x0F0F0F0Fu;
-            float d_sc1 = d * (float)sc1;
-            float d_sc2 = d * (float)sc2;
-            float dm1 = dmin * (float)m1 * 0.125f;
-            float dm2 = dmin * (float)m2 * 0.125f;
-            unsigned int xb1 = b * 8u + g * 2u;
-            #pragma unroll
-            for (unsigned int t = 0u; t < 8u; ++t) {
-                if (t < mt) {
-                    const BlockQ8_1* xqt = Xq_base + (size_t)row_idx[t] * nb_k;
-                    int s1 = dp4a_u32_s32(v_lo, xqt[xb1].qs[l8], 0);
-                    int s2 = dp4a_u32_s32(v_hi, xqt[xb1 + 1u].qs[l8], 0);
-                    acc[t] += d_sc1 * xqt[xb1].d * (float)s1
-                            + d_sc2 * xqt[xb1 + 1u].d * (float)s2
-                            - dm1 * xqt[xb1].s
-                            - dm2 * xqt[xb1 + 1u].s;
-                }
+        const unsigned char* blk = wrow + (size_t)sb * 144u;
+        float d = f16_to_f32(read_u16(blk));
+        float dmin = f16_to_f32(read_u16(blk + 2u));
+        unsigned char sc1, m1, sc2, m2;
+        get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
+        get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
+        unsigned int v = read_u32_2b(blk + 16u + g * 32u + l8 * 4u);
+        unsigned int v_lo = v & 0x0F0F0F0Fu;
+        unsigned int v_hi = (v >> 4) & 0x0F0F0F0Fu;
+        float d_sc1 = d * (float)sc1;
+        float d_sc2 = d * (float)sc2;
+        float dm1 = dmin * (float)m1 * 0.125f;
+        float dm2 = dmin * (float)m2 * 0.125f;
+        unsigned int j1 = g * 2u;
+        #pragma unroll
+        for (unsigned int t = 0u; t < 8u; ++t) {
+            if (t < mt) {
+                const BlockQ8_1* x1 = &sm_x[t][j1];
+                const BlockQ8_1* x2 = &sm_x[t][j1 + 1u];
+                int s1 = dp4a_u32_s32(v_lo, x1->qs[l8], 0);
+                int s2 = dp4a_u32_s32(v_hi, x2->qs[l8], 0);
+                acc[t] += d_sc1 * x1->d * (float)s1 + d_sc2 * x2->d * (float)s2
+                        - dm1 * x1->s - dm2 * x2->s;
             }
         }
     } else if (qtype == 13u) {
-        unsigned int nb = K >> 8;
+        unsigned int sb = b0 >> 3;
         unsigned int g = tid >> 3;
         unsigned int l8 = tid & 7u;
         unsigned int sh1 = g * 2u;
         unsigned int sh2 = g * 2u + 1u;
-        for (unsigned int b = 0u; b < nb; ++b) {
-            const unsigned char* blk = wrow + (size_t)b * 176u;
-            float d = f16_to_f32(read_u16(blk));
-            float dmin = f16_to_f32(read_u16(blk + 2u));
-            unsigned char sc1, m1, sc2, m2;
-            get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
-            get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
-            unsigned int qh4 = read_u32_2b(blk + 16u + l8 * 4u);
-            unsigned int v = read_u32_2b(blk + 48u + g * 32u + l8 * 4u);
-            unsigned int v1 = (v & 0x0F0F0F0Fu) | (((qh4 >> sh1) & 0x01010101u) << 4);
-            unsigned int v2 = ((v >> 4) & 0x0F0F0F0Fu) | (((qh4 >> sh2) & 0x01010101u) << 4);
-            float d_sc1 = d * (float)sc1;
-            float d_sc2 = d * (float)sc2;
-            float dm1 = dmin * (float)m1 * 0.125f;
-            float dm2 = dmin * (float)m2 * 0.125f;
-            unsigned int xb1 = b * 8u + g * 2u;
-            #pragma unroll
-            for (unsigned int t = 0u; t < 8u; ++t) {
-                if (t < mt) {
-                    const BlockQ8_1* xqt = Xq_base + (size_t)row_idx[t] * nb_k;
-                    int s1 = dp4a_u32_s32(v1, xqt[xb1].qs[l8], 0);
-                    int s2 = dp4a_u32_s32(v2, xqt[xb1 + 1u].qs[l8], 0);
-                    acc[t] += d_sc1 * xqt[xb1].d * (float)s1
-                            + d_sc2 * xqt[xb1 + 1u].d * (float)s2
-                            - dm1 * xqt[xb1].s
-                            - dm2 * xqt[xb1 + 1u].s;
-                }
+        const unsigned char* blk = wrow + (size_t)sb * 176u;
+        float d = f16_to_f32(read_u16(blk));
+        float dmin = f16_to_f32(read_u16(blk + 2u));
+        unsigned char sc1, m1, sc2, m2;
+        get_scale_min_k4((int)(g * 2u), blk + 4u, &sc1, &m1);
+        get_scale_min_k4((int)(g * 2u + 1u), blk + 4u, &sc2, &m2);
+        unsigned int qh4 = read_u32_2b(blk + 16u + l8 * 4u);
+        unsigned int v = read_u32_2b(blk + 48u + g * 32u + l8 * 4u);
+        unsigned int v1 = (v & 0x0F0F0F0Fu) | (((qh4 >> sh1) & 0x01010101u) << 4);
+        unsigned int v2 = ((v >> 4) & 0x0F0F0F0Fu) | (((qh4 >> sh2) & 0x01010101u) << 4);
+        float d_sc1 = d * (float)sc1;
+        float d_sc2 = d * (float)sc2;
+        float dm1 = dmin * (float)m1 * 0.125f;
+        float dm2 = dmin * (float)m2 * 0.125f;
+        unsigned int j1 = g * 2u;
+        #pragma unroll
+        for (unsigned int t = 0u; t < 8u; ++t) {
+            if (t < mt) {
+                const BlockQ8_1* x1 = &sm_x[t][j1];
+                const BlockQ8_1* x2 = &sm_x[t][j1 + 1u];
+                int s1 = dp4a_u32_s32(v1, x1->qs[l8], 0);
+                int s2 = dp4a_u32_s32(v2, x2->qs[l8], 0);
+                acc[t] += d_sc1 * x1->d * (float)s1 + d_sc2 * x2->d * (float)s2
+                        - dm1 * x1->s - dm2 * x2->s;
             }
         }
     } else if (qtype == 14u) {
-        unsigned int nb = K >> 8;
+        unsigned int sb = b0 >> 3;
         unsigned int h = tid >> 4;
         unsigned int q_pair = (tid >> 3) & 1u;
         unsigned int l8 = tid & 7u;
@@ -3635,29 +3637,27 @@ __device__ __forceinline__ void dot_q8_1_dp4a_grouped_8(
         unsigned int qh_sh_b = 4u + q_pair * 2u;
         unsigned int sc_off_a = h * 8u + q_pair * 2u + is;
         unsigned int sc_off_b = sc_off_a + 4u;
-        for (unsigned int b = 0u; b < nb; ++b) {
-            const unsigned char* blk = wrow + (size_t)b * 210u;
-            unsigned int ql4 = read_u32_2b(blk + h * 64u + q_pair * 32u + l8 * 4u);
-            unsigned int qh4 = read_u32_2b(blk + 128u + h * 32u + l8 * 4u);
-            const signed char* sc = (const signed char*)(blk + 192u);
-            float d = f16_to_f32(read_u16(blk + 208u));
-            unsigned int va = (ql4 & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_a) & 0x03030303u) << 4);
-            unsigned int vb = ((ql4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_b) & 0x03030303u) << 4);
-            float d_sca = d * (float)sc[sc_off_a];
-            float d_scb = d * (float)sc[sc_off_b];
-            unsigned int blk_a = b * 8u + h * 4u + q_pair;
-            unsigned int blk_b = blk_a + 2u;
-            #pragma unroll
-            for (unsigned int t = 0u; t < 8u; ++t) {
-                if (t < mt) {
-                    const BlockQ8_1* xqt = Xq_base + (size_t)row_idx[t] * nb_k;
-                    int qxa = xqt[blk_a].qs[l8];
-                    int qxb = xqt[blk_b].qs[l8];
-                    int sa = dp4a_u32_s32(va, qxa, 0) - 32 * dp4a_s32(0x01010101, qxa, 0);
-                    int sb = dp4a_u32_s32(vb, qxb, 0) - 32 * dp4a_s32(0x01010101, qxb, 0);
-                    acc[t] += d_sca * xqt[blk_a].d * (float)sa
-                            + d_scb * xqt[blk_b].d * (float)sb;
-                }
+        const unsigned char* blk = wrow + (size_t)sb * 210u;
+        unsigned int ql4 = read_u32_2b(blk + h * 64u + q_pair * 32u + l8 * 4u);
+        unsigned int qh4 = read_u32_2b(blk + 128u + h * 32u + l8 * 4u);
+        const signed char* sc = (const signed char*)(blk + 192u);
+        float d = f16_to_f32(read_u16(blk + 208u));
+        unsigned int va = (ql4 & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_a) & 0x03030303u) << 4);
+        unsigned int vb = ((ql4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh_b) & 0x03030303u) << 4);
+        float d_sca = d * (float)sc[sc_off_a];
+        float d_scb = d * (float)sc[sc_off_b];
+        unsigned int ja = h * 4u + q_pair;
+        unsigned int jb = ja + 2u;
+        #pragma unroll
+        for (unsigned int t = 0u; t < 8u; ++t) {
+            if (t < mt) {
+                const BlockQ8_1* xa = &sm_x[t][ja];
+                const BlockQ8_1* xb = &sm_x[t][jb];
+                int qxa = xa->qs[l8];
+                int qxb = xb->qs[l8];
+                int sa = dp4a_u32_s32(va, qxa, 0) - 32 * dp4a_s32(0x01010101, qxa, 0);
+                int sb = dp4a_u32_s32(vb, qxb, 0) - 32 * dp4a_s32(0x01010101, qxb, 0);
+                acc[t] += d_sca * xa->d * (float)sa + d_scb * xb->d * (float)sb;
             }
         }
     }
@@ -3683,44 +3683,64 @@ __global__ void moe_gate_up_geglu_dp4a_grouped(
 ) {
     unsigned int tile = blockIdx.y;
     if (tile >= *d_num_tiles) return;
-    unsigned int r = blockIdx.x * 4u + threadIdx.y;
-    if (r >= moe_inter) return;
     unsigned int tid = threadIdx.x;
+    unsigned int wid = threadIdx.y; // 0..7
+    unsigned int flat_tid = wid * 32u + tid;
+    unsigned int r = blockIdx.x * 8u + wid;
 
     unsigned int exp_id = tile_expert[tile];
     unsigned int start = tile_start[tile];
     unsigned int mt = tile_len[tile];
 
-    unsigned int tok_idx[8];
-    unsigned int slot_idx[8];
-    #pragma unroll
-    for (unsigned int t = 0u; t < 8u; ++t) {
-        if (t < mt) {
-            tok_idx[t] = sorted_tok[start + t];
-            slot_idx[t] = sorted_slot[start + t];
-        } else {
-            tok_idx[t] = 0u;
-            slot_idx[t] = 0u;
-        }
+    __shared__ unsigned int sm_tok[8];
+    __shared__ unsigned int sm_slot[8];
+    __shared__ BlockQ8_1 sm_x[8][8];
+
+    if (flat_tid < mt) {
+        sm_tok[flat_tid] = sorted_tok[start + flat_tid];
+        sm_slot[flat_tid] = sorted_slot[start + flat_tid];
     }
+    __syncthreads();
 
     const unsigned char* exp_base = W_gu + (size_t)exp_id * (size_t)expert_stride;
-    const unsigned char* w_gate = exp_base + (size_t)r * row_bytes;
-    const unsigned char* w_up = exp_base + (size_t)(moe_inter + r) * row_bytes;
+    const unsigned char* w_gate = (r < moe_inter) ? (exp_base + (size_t)r * row_bytes) : exp_base;
+    const unsigned char* w_up = (r < moe_inter) ? (exp_base + (size_t)(moe_inter + r) * row_bytes) : exp_base;
     unsigned int nb_k = hidden >> 5;
 
     float g_acc[8], u_acc[8];
-    dot_q8_1_dp4a_grouped_8(Xq, nb_k, tok_idx, mt, w_gate, hidden, qtype, tid, g_acc);
-    dot_q8_1_dp4a_grouped_8(Xq, nb_k, tok_idx, mt, w_up, hidden, qtype, tid, u_acc);
-
     #pragma unroll
-    for (unsigned int t = 0u; t < 8u; ++t) {
-        if (t < mt) {
-            float gv = warp_sum(g_acc[t]);
-            float uv = warp_sum(u_acc[t]);
-            if (tid == 0u) {
-                size_t out_off = ((size_t)tok_idx[t] * top_k + slot_idx[t]) * moe_inter + r;
-                Act[out_off] = apply_act(gv, act_mode) * uv;
+    for (unsigned int t = 0u; t < 8u; ++t) { g_acc[t] = 0.0f; u_acc[t] = 0.0f; }
+
+    for (unsigned int b0 = 0u; b0 < nb_k; b0 += 8u) {
+        unsigned int nblk = (nb_k - b0 < 8u) ? (nb_k - b0) : 8u;
+        unsigned int total_u32 = mt * nblk * 10u;
+        for (unsigned int i = flat_tid; i < total_u32; i += 256u) {
+            unsigned int blk_idx = i / 10u;
+            unsigned int word = i % 10u;
+            unsigned int t = blk_idx / nblk;
+            unsigned int j = blk_idx % nblk;
+            const unsigned int* src = (const unsigned int*)(Xq + (size_t)sm_tok[t] * nb_k + b0 + j);
+            ((unsigned int*)&sm_x[t][j])[word] = src[word];
+        }
+        __syncthreads();
+
+        if (r < moe_inter) {
+            dot_q8_1_smem_chunk_8(sm_x, mt, w_gate, b0, nblk, qtype, tid, g_acc);
+            dot_q8_1_smem_chunk_8(sm_x, mt, w_up, b0, nblk, qtype, tid, u_acc);
+        }
+        __syncthreads();
+    }
+
+    if (r < moe_inter) {
+        #pragma unroll
+        for (unsigned int t = 0u; t < 8u; ++t) {
+            if (t < mt) {
+                float gv = warp_sum(g_acc[t]);
+                float uv = warp_sum(u_acc[t]);
+                if (tid == 0u) {
+                    size_t out_off = ((size_t)sm_tok[t] * top_k + sm_slot[t]) * moe_inter + r;
+                    Act[out_off] = apply_act(gv, act_mode) * uv;
+                }
             }
         }
     }
@@ -3746,44 +3766,65 @@ __global__ void moe_down_reduce_dp4a_grouped(
 ) {
     unsigned int tile = blockIdx.y;
     if (tile >= *d_num_tiles) return;
-    unsigned int r = blockIdx.x * 4u + threadIdx.y;
-    if (r >= hidden) return;
     unsigned int tid = threadIdx.x;
+    unsigned int wid = threadIdx.y; // 0..7
+    unsigned int flat_tid = wid * 32u + tid;
+    unsigned int r = blockIdx.x * 8u + wid;
 
     unsigned int exp_id = tile_expert[tile];
     unsigned int start = tile_start[tile];
     unsigned int mt = tile_len[tile];
 
-    unsigned int tok_idx[8];
-    unsigned int act_row[8];
-    float wt[8];
-    #pragma unroll
-    for (unsigned int t = 0u; t < 8u; ++t) {
-        if (t < mt) {
-            unsigned int tk = sorted_tok[start + t];
-            unsigned int sl = sorted_slot[start + t];
-            tok_idx[t] = tk;
-            act_row[t] = tk * top_k + sl;
-            wt[t] = sorted_wt[start + t];
-        } else {
-            tok_idx[t] = 0u;
-            act_row[t] = 0u;
-            wt[t] = 0.0f;
-        }
-    }
+    __shared__ unsigned int sm_tok[8];
+    __shared__ unsigned int sm_act_row[8];
+    __shared__ float sm_wt[8];
+    __shared__ BlockQ8_1 sm_x[8][8];
 
-    const unsigned char* w_down = W_down + (size_t)exp_id * (size_t)expert_stride + (size_t)r * row_bytes;
+    if (flat_tid < mt) {
+        unsigned int tk = sorted_tok[start + flat_tid];
+        unsigned int sl = sorted_slot[start + flat_tid];
+        sm_tok[flat_tid] = tk;
+        sm_act_row[flat_tid] = tk * top_k + sl;
+        sm_wt[flat_tid] = sorted_wt[start + flat_tid];
+    }
+    __syncthreads();
+
+    const unsigned char* w_down = (r < hidden)
+        ? (W_down + (size_t)exp_id * (size_t)expert_stride + (size_t)r * row_bytes)
+        : W_down;
     unsigned int nb_k = moe_inter >> 5;
 
     float d_acc[8];
-    dot_q8_1_dp4a_grouped_8(Act_q, nb_k, act_row, mt, w_down, moe_inter, qtype, tid, d_acc);
-
     #pragma unroll
-    for (unsigned int t = 0u; t < 8u; ++t) {
-        if (t < mt) {
-            float dv = warp_sum(d_acc[t]);
-            if (tid == 0u) {
-                atomicAdd(&Out[(size_t)tok_idx[t] * hidden + r], wt[t] * dv);
+    for (unsigned int t = 0u; t < 8u; ++t) d_acc[t] = 0.0f;
+
+    for (unsigned int b0 = 0u; b0 < nb_k; b0 += 8u) {
+        unsigned int nblk = (nb_k - b0 < 8u) ? (nb_k - b0) : 8u;
+        unsigned int total_u32 = mt * nblk * 10u;
+        for (unsigned int i = flat_tid; i < total_u32; i += 256u) {
+            unsigned int blk_idx = i / 10u;
+            unsigned int word = i % 10u;
+            unsigned int t = blk_idx / nblk;
+            unsigned int j = blk_idx % nblk;
+            const unsigned int* src = (const unsigned int*)(Act_q + (size_t)sm_act_row[t] * nb_k + b0 + j);
+            ((unsigned int*)&sm_x[t][j])[word] = src[word];
+        }
+        __syncthreads();
+
+        if (r < hidden) {
+            dot_q8_1_smem_chunk_8(sm_x, mt, w_down, b0, nblk, qtype, tid, d_acc);
+        }
+        __syncthreads();
+    }
+
+    if (r < hidden) {
+        #pragma unroll
+        for (unsigned int t = 0u; t < 8u; ++t) {
+            if (t < mt) {
+                float dv = warp_sum(d_acc[t]);
+                if (tid == 0u) {
+                    atomicAdd(&Out[(size_t)sm_tok[t] * hidden + r], sm_wt[t] * dv);
+                }
             }
         }
     }

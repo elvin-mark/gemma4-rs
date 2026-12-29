@@ -513,11 +513,11 @@ impl<'a> CudaSession<'a> {
                         return check_cu(
                             (self.cu.fns.cuLaunchKernel)(
                                 self.cu.fn_matvec_q8_1_dp4a_batch,
-                                n_u.div_ceil(4),
-                                m_u.div_ceil(8),
+                                n_u.div_ceil(8),
+                                m_u.div_ceil(16),
                                 1,
                                 32,
-                                4,
+                                8,
                                 1,
                                 0,
                                 self.stream(),
@@ -1675,11 +1675,11 @@ impl<'a> CudaSession<'a> {
                 check_cu(
                     (self.cu.fns.cuLaunchKernel)(
                         self.cu.fn_moe_gate_up_geglu_dp4a_grouped,
-                        mi_u.div_ceil(4),
+                        mi_u.div_ceil(8),
                         max_tiles_u,
                         1,
                         32,
-                        4,
+                        8,
                         1,
                         0,
                         self.stream(),
@@ -1819,11 +1819,11 @@ impl<'a> CudaSession<'a> {
                 return check_cu(
                     (self.cu.fns.cuLaunchKernel)(
                         self.cu.fn_moe_down_reduce_dp4a_grouped,
-                        hid_u.div_ceil(4),
+                        hid_u.div_ceil(8),
                         max_tiles_u,
                         1,
                         32,
-                        4,
+                        8,
                         1,
                         0,
                         self.stream(),
