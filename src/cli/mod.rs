@@ -65,6 +65,7 @@ COMMON OPTIONS:
   --mtp <PATH>           Optional Gemma 4 MTP drafter GGUF (gemma4-assistant) for speculative decode
   --mtp-steps <N>        Draft tokens per speculative step [default: 4]
   --device <MODE>        auto | cpu | gpu | cuda | metal | vulkan [default: auto]
+  --threads, -t <N>      CPU worker thread count [default: $GEMMA4_THREADS or physical cores]
   --ctx-size, -c <N>     Maximum context length [default: model max_position_embeddings]
   --kv-type <TYPE>       KV cache precision: f16 | q8_0 | f32 [default: $GEMMA4_KV_TYPE or f16]
   --kv-cache <PATH>      Load/save prefix KV cache snapshot on disk (generate/chat/serve)
@@ -102,6 +103,7 @@ ENVIRONMENT VARIABLES:
   GEMMA4_MMPROJ          Default value for --mmproj
   GEMMA4_MTP             Default value for --mtp
   GEMMA4_DEVICE          Default value for --device
+  GEMMA4_THREADS         Default value for --threads (-t)
   GEMMA4_KV_TYPE         Default value for --kv-type (f16 | q8_0 | f32)
   GEMMA4_CACHE_DIR       Override model cache directory [default: ~/.cache/gemma4/models]
   HF_TOKEN               Optional HuggingFace token for gated repos
@@ -139,6 +141,24 @@ pub(crate) fn env_device(default: DevicePreference) -> Result<DevicePreference> 
     }
 }
 
+pub(crate) fn parse_threads(s: &str) -> Result<usize> {
+    let n: usize = s
+        .trim()
+        .parse()
+        .map_err(|_| Error::InvalidArg(format!("invalid --threads '{s}'")))?;
+    if n == 0 {
+        return Err(Error::InvalidArg("--threads must be >= 1".into()));
+    }
+    Ok(n)
+}
+
+pub(crate) fn env_threads() -> Result<Option<usize>> {
+    match std::env::var("GEMMA4_THREADS") {
+        Ok(val) if !val.trim().is_empty() => Ok(Some(parse_threads(&val)?)),
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn env_kv_type() -> Result<crate::model::text::KvCacheType> {
     match std::env::var("GEMMA4_KV_TYPE") {
         Ok(v) if !v.trim().is_empty() => crate::model::text::KvCacheType::parse(&v),
@@ -164,6 +184,7 @@ pub(crate) fn load_model_and_tokenizer(
     no_mmproj: bool,
     mtp_path: Option<&Path>,
     device: DevicePreference,
+    threads: Option<usize>,
 ) -> Result<(Gemma4Model, Tokenizer)> {
     let t0 = Instant::now();
     let auto_mmproj = mmproj_path.is_none() && !no_mmproj;
@@ -180,7 +201,7 @@ pub(crate) fn load_model_and_tokenizer(
     if let Some(mp) = effective_mmproj {
         eprintln!("MMProj: {}", mp.display());
     }
-    let backend = Backend::new(device)?;
+    let backend = Backend::new_with_threads(device, threads)?;
     eprintln!("Backend: {}", backend.name());
     let is_gguf = model_path.is_file()
         && model_path
@@ -216,4 +237,22 @@ pub(crate) fn req_arg<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'
     args.get(i)
         .map(|s| s.as_str())
         .ok_or_else(|| Error::InvalidArg(format!("missing value for {flag}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_threads_and_backend_override_validate_positive_counts() {
+        assert_eq!(parse_threads("4").unwrap(), 4);
+        assert_eq!(parse_threads(" 1 ").unwrap(), 1);
+        assert!(parse_threads("0").is_err());
+        assert!(parse_threads("-2").is_err());
+        assert!(parse_threads("abc").is_err());
+
+        let cpu = Backend::new_with_threads(DevicePreference::Cpu, Some(3)).unwrap();
+        assert!(matches!(cpu, Backend::Cpu { num_threads: 3 }));
+        assert!(Backend::new_with_threads(DevicePreference::Cpu, Some(0)).is_err());
+    }
 }

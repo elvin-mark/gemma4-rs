@@ -30,6 +30,7 @@ struct ChatArgs {
     no_mmproj: bool,
     mtp_path: Option<PathBuf>,
     device: DevicePreference,
+    threads: Option<usize>,
     ctx_size: Option<usize>,
     kv_type: crate::model::text::KvCacheType,
     kv_cache_path: Option<PathBuf>,
@@ -47,6 +48,7 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
         no_mmproj: false,
         mtp_path: crate::cli::env_path("GEMMA4_MTP"),
         device: crate::cli::env_device(DevicePreference::Auto)?,
+        threads: crate::cli::env_threads()?,
         ctx_size: None,
         kv_type: crate::cli::env_kv_type()?,
         kv_cache_path: None,
@@ -84,6 +86,14 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
             "--device" => {
                 i += 1;
                 cfg.device = crate::cli::parse_device(crate::cli::req_arg(args, i, "--device")?)?;
+            }
+            "--threads" | "-t" => {
+                i += 1;
+                cfg.threads = Some(crate::cli::parse_threads(crate::cli::req_arg(
+                    args,
+                    i,
+                    "--threads",
+                )?)?);
             }
             "--ctx-size" | "-c" => {
                 i += 1;
@@ -435,6 +445,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
         cfg.no_mmproj,
         cfg.mtp_path.as_deref(),
         cfg.device,
+        cfg.threads,
     )?;
     if let Some(c) = cfg.ctx_size {
         model.set_ctx_size(c)?;
@@ -1041,6 +1052,16 @@ mod tests {
             "0.9",
             "--top-k",
             "20",
+            "--min-p",
+            "0.05",
+            "--repeat-penalty",
+            "1.1",
+            "--presence-penalty",
+            "0.2",
+            "--frequency-penalty",
+            "0.3",
+            "-t",
+            "4",
             "--seed",
             "99",
             "--think",
@@ -1051,9 +1072,14 @@ mod tests {
         .collect();
         let cfg = parse_chat_args(&args).unwrap();
         assert_eq!(cfg.model_dir.as_deref(), Some(Path::new("m.gguf")));
+        assert_eq!(cfg.threads, Some(4));
         assert!((cfg.params.temperature - 0.7).abs() < 1e-6);
         assert!((cfg.params.top_p - 0.9).abs() < 1e-6);
         assert_eq!(cfg.params.top_k, 20);
+        assert!((cfg.params.min_p - 0.05).abs() < 1e-6);
+        assert!((cfg.params.repetition_penalty - 1.1).abs() < 1e-6);
+        assert!((cfg.params.presence_penalty - 0.2).abs() < 1e-6);
+        assert!((cfg.params.frequency_penalty - 0.3).abs() < 1e-6);
         assert_eq!(cfg.params.seed, 99);
         assert!(cfg.think);
         assert!(cfg.no_color);

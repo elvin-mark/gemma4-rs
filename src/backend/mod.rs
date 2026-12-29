@@ -413,7 +413,20 @@ impl WeightMatrix {
 
 impl Backend {
     pub fn new(pref: DevicePreference) -> Result<Self> {
-        let num_threads = cpu::default_cpu_threads();
+        Self::new_with_threads(pref, None)
+    }
+
+    /// Initialize a compute backend, optionally overriding the CPU worker thread count.
+    pub fn new_with_threads(pref: DevicePreference, threads: Option<usize>) -> Result<Self> {
+        let num_threads = match threads {
+            Some(0) => {
+                return Err(crate::error::Error::InvalidArg(
+                    "--threads must be >= 1".into(),
+                ));
+            }
+            Some(n) => n,
+            None => cpu::default_cpu_threads(),
+        };
         match pref {
             DevicePreference::Cpu => Ok(Backend::Cpu { num_threads }),
             DevicePreference::Cuda => Ok(Backend::Cuda(Arc::new(CudaBackend::new()?))),

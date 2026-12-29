@@ -16,7 +16,10 @@ use crate::model::{expand_multimodal_tokens, Gemma4Model, SamplingParams};
 use crate::server;
 use crate::tokenizer::format_chat_prompt;
 
-use super::{env_device, env_kv_type, env_path, load_model_and_tokenizer, parse_device, req_arg};
+use super::{
+    env_device, env_kv_type, env_path, env_threads, load_model_and_tokenizer, parse_device,
+    parse_threads, req_arg,
+};
 
 pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = env_path("GEMMA4_MODEL");
@@ -25,6 +28,7 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
     let mut mtp_path: Option<PathBuf> = env_path("GEMMA4_MTP");
     let mut prompt = String::new();
     let mut device = env_device(DevicePreference::Auto)?;
+    let mut threads = env_threads()?;
     let mut ctx_size: Option<usize> = None;
     let mut kv_type = env_kv_type()?;
     let mut kv_cache_path: Option<PathBuf> = None;
@@ -66,6 +70,10 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
             "--device" => {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--threads" | "-t" => {
+                i += 1;
+                threads = Some(parse_threads(req_arg(args, i, "--threads")?)?);
             }
             "--ctx-size" | "-c" => {
                 i += 1;
@@ -188,6 +196,7 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
         no_mmproj,
         mtp_path.as_deref(),
         device,
+        threads,
     )?;
     if let Some(c) = ctx_size {
         model.set_ctx_size(c)?;
@@ -371,6 +380,7 @@ pub(super) fn cmd_embed(args: &[String]) -> Result<()> {
     let mut no_mmproj = false;
     let mut prompt = String::new();
     let mut device = env_device(DevicePreference::Auto)?;
+    let mut threads = env_threads()?;
     let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut audio_paths: Vec<PathBuf> = Vec::new();
     let mut image_tokens: Option<usize> = None;
@@ -398,6 +408,10 @@ pub(super) fn cmd_embed(args: &[String]) -> Result<()> {
             "--device" => {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--threads" | "-t" => {
+                i += 1;
+                threads = Some(parse_threads(req_arg(args, i, "--threads")?)?);
             }
             "--image" => {
                 i += 1;
@@ -433,8 +447,14 @@ pub(super) fn cmd_embed(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("missing --model".into()))?;
-    let (model, tok) =
-        load_model_and_tokenizer(&model_dir, mmproj_path.as_deref(), no_mmproj, None, device)?;
+    let (model, tok) = load_model_and_tokenizer(
+        &model_dir,
+        mmproj_path.as_deref(),
+        no_mmproj,
+        None,
+        device,
+        threads,
+    )?;
 
     let mut images = Vec::new();
     for p in &image_paths {
@@ -517,6 +537,7 @@ pub(super) fn cmd_serve(args: &[String]) -> Result<()> {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut device = env_device(DevicePreference::Auto)?;
+    let mut threads = env_threads()?;
     let mut ctx_size: Option<usize> = None;
     let mut kv_type = env_kv_type()?;
     let mut kv_cache_path: Option<PathBuf> = None;
@@ -554,6 +575,10 @@ pub(super) fn cmd_serve(args: &[String]) -> Result<()> {
             "--device" => {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--threads" | "-t" => {
+                i += 1;
+                threads = Some(parse_threads(req_arg(args, i, "--threads")?)?);
             }
             "--ctx-size" | "-c" => {
                 i += 1;
@@ -600,6 +625,7 @@ pub(super) fn cmd_serve(args: &[String]) -> Result<()> {
         no_mmproj,
         mtp_path.as_deref(),
         device,
+        threads,
     )?;
     if let Some(c) = ctx_size {
         model.set_ctx_size(c)?;
@@ -626,6 +652,7 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<()> {
     let mut input_ids_str: Option<String> = None;
     let mut out_logits_path: Option<PathBuf> = None;
     let mut device = DevicePreference::Cpu;
+    let mut threads = env_threads()?;
     let mut image_bin: Option<PathBuf> = None;
     let mut image_pos_bin: Option<PathBuf> = None;
     let mut max_patches: usize = 0;
@@ -657,6 +684,10 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<()> {
             "--device" => {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--threads" | "-t" => {
+                i += 1;
+                threads = Some(parse_threads(req_arg(args, i, "--threads")?)?);
             }
             "--image-bin" => {
                 i += 1;
@@ -731,7 +762,7 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<()> {
     let out_path =
         out_logits_path.ok_or_else(|| Error::InvalidArg("missing --out-logits".into()))?;
 
-    let backend = Backend::new(device)?;
+    let backend = Backend::new_with_threads(device, threads)?;
     eprintln!("Verify backend: {}", backend.name());
     let mut model = Gemma4Model::load_with_mmproj(&model_dir, mmproj_path.as_deref(), backend)?;
     if let Some(mp) = &mtp_path {
