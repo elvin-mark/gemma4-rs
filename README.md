@@ -33,6 +33,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 .
 ├── .devcontainer/           # VS Code Dev Container (Rust, Vulkan, glslang, Python)
 ├── Dockerfile               # Multi-target production container (CPU, Vulkan GPU, NVIDIA CUDA)
+├── k8s/                     # Kubernetes Kustomize manifests (base + CPU, CUDA, Vulkan overlays)
 ├── build.rs                 # Compiles GLSL compute shaders -> SPIR-V (glslc or glslangValidator)
 ├── shaders/                 # Vulkan GLSL compute shaders (matmul, matvec, matvec_quant, rmsnorm, geglu, gqa_attn, gqa_attn_reduce)
 ├── src/
@@ -171,6 +172,16 @@ docker run --rm --device /dev/dri -p 8080:8080 -v /path/to/model:/model:ro \
 # Run with NVIDIA CUDA acceleration (requires NVIDIA Container Toolkit)
 docker run --rm --gpus all -p 8080:8080 -v /path/to/model:/model:ro \
   gemma4-rs:cuda serve --model /model --host 0.0.0.0 --port 8080 --device cuda
+```
+
+### Kubernetes
+
+Ready-to-use Kustomize manifests for CPU, NVIDIA CUDA, and Vulkan GPU deployments are provided in [k8s/](k8s/README.md):
+
+```bash
+kubectl apply -k k8s/overlays/cpu      # CPU-only
+kubectl apply -k k8s/overlays/cuda     # NVIDIA CUDA (nvidia.com/gpu: 1)
+kubectl apply -k k8s/overlays/vulkan   # Vulkan GPU (/dev/dri)
 ```
 
 ### Dev Container

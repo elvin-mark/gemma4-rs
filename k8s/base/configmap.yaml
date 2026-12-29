@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gemma4-config
+data:
+  # Local path inside /models, built-in alias (e2b, e4b, 26b-a4b, embeddinggemma2),
+  # or HuggingFace GGUF spec (e.g. hf://org/repo:Q4_K_M).
+  GEMMA4_MODEL: "e4b"
+  # Optional companion mmproj or MTP drafter paths (leave empty to auto-resolve or disable).
+  GEMMA4_MMPROJ: ""
+  GEMMA4_MTP: ""
+  # Backend selection: auto | cuda | vulkan | cpu
+  GEMMA4_DEVICE: "auto"
+  # KV cache storage precision: f16 | q8_0 | f32
+  GEMMA4_KV_TYPE: "f16"
+  # Optional CPU worker thread count (empty = auto-detect physical cores).
+  GEMMA4_THREADS: ""
+  # Persist downloaded HuggingFace models on the mounted PVC.
+  GEMMA4_CACHE_DIR: "/models"
