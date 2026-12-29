@@ -107,6 +107,30 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
                     .parse()
                     .map_err(|_| Error::InvalidArg("invalid --top-k".into()))?;
             }
+            "--min-p" => {
+                i += 1;
+                params.min_p = req_arg(args, i, "--min-p")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --min-p".into()))?;
+            }
+            "--repeat-penalty" | "--repetition-penalty" => {
+                i += 1;
+                params.repetition_penalty = req_arg(args, i, "--repeat-penalty")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --repeat-penalty".into()))?;
+            }
+            "--presence-penalty" => {
+                i += 1;
+                params.presence_penalty = req_arg(args, i, "--presence-penalty")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --presence-penalty".into()))?;
+            }
+            "--frequency-penalty" => {
+                i += 1;
+                params.frequency_penalty = req_arg(args, i, "--frequency-penalty")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --frequency-penalty".into()))?;
+            }
             "--seed" => {
                 i += 1;
                 params.seed = req_arg(args, i, "--seed")?

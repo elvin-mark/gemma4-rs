@@ -131,6 +131,30 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
                     .parse()
                     .map_err(|_| Error::InvalidArg("invalid --top-k".into()))?;
             }
+            "--min-p" => {
+                i += 1;
+                cfg.params.min_p = crate::cli::req_arg(args, i, "--min-p")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --min-p".into()))?;
+            }
+            "--repeat-penalty" | "--repetition-penalty" => {
+                i += 1;
+                cfg.params.repetition_penalty = crate::cli::req_arg(args, i, "--repeat-penalty")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --repeat-penalty".into()))?;
+            }
+            "--presence-penalty" => {
+                i += 1;
+                cfg.params.presence_penalty = crate::cli::req_arg(args, i, "--presence-penalty")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --presence-penalty".into()))?;
+            }
+            "--frequency-penalty" => {
+                i += 1;
+                cfg.params.frequency_penalty = crate::cli::req_arg(args, i, "--frequency-penalty")?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --frequency-penalty".into()))?;
+            }
             "--seed" => {
                 i += 1;
                 cfg.params.seed = crate::cli::req_arg(args, i, "--seed")?
@@ -285,6 +309,26 @@ fn apply_set_command(
             params.top_k = v;
             Ok(format!("top-k = {v}"))
         }
+        "min-p" | "min_p" => {
+            let v: f32 = val.parse().map_err(|_| "invalid float".to_string())?;
+            params.min_p = v;
+            Ok(format!("min-p = {v}"))
+        }
+        "repeat-penalty" | "repeat_penalty" | "repetition-penalty" | "repetition_penalty" => {
+            let v: f32 = val.parse().map_err(|_| "invalid float".to_string())?;
+            params.repetition_penalty = v;
+            Ok(format!("repeat-penalty = {v}"))
+        }
+        "presence-penalty" | "presence_penalty" => {
+            let v: f32 = val.parse().map_err(|_| "invalid float".to_string())?;
+            params.presence_penalty = v;
+            Ok(format!("presence-penalty = {v}"))
+        }
+        "frequency-penalty" | "frequency_penalty" => {
+            let v: f32 = val.parse().map_err(|_| "invalid float".to_string())?;
+            params.frequency_penalty = v;
+            Ok(format!("frequency-penalty = {v}"))
+        }
         "max-tokens" | "max_tokens" => {
             let v: usize = val.parse().map_err(|_| "invalid integer".to_string())?;
             params.max_new_tokens = v;
@@ -312,7 +356,7 @@ fn apply_set_command(
             _ => Err("expected on or off".into()),
         },
         other => Err(format!(
-            "unknown setting '{other}' (try temperature, top-p, top-k, max-tokens, seed, mtp-steps, think)"
+            "unknown setting '{other}' (try temperature, top-p, top-k, min-p, repeat-penalty, presence-penalty, frequency-penalty, max-tokens, seed, mtp-steps, think)"
         )),
     }
 }
@@ -569,7 +613,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
             if trimmed == "/status" {
                 let msg_count = history.iter().filter(|m| m.role != "system").count();
                 println!(
-                    "{}\n  model:       {}\n  context:     {} / {} tokens cached\n  messages:    {}\n  media:       {} img ({} pending), {} aud ({} pending)\n  think:       {}\n  sampling:    temp={} top-p={} top-k={} max-tokens={} seed={} mtp-steps={}",
+                    "{}\n  model:       {}\n  context:     {} / {} tokens cached\n  messages:    {}\n  media:       {} img ({} pending), {} aud ({} pending)\n  think:       {}\n  sampling:    temp={} top-p={} top-k={} min-p={} rep={} pres={} freq={} max-tokens={} seed={} mtp-steps={}",
                     style.bold("Session status:"),
                     model_dir.display(),
                     cached_tokens.len(),
@@ -583,6 +627,10 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                     params.temperature,
                     params.top_p,
                     params.top_k,
+                    params.min_p,
+                    params.repetition_penalty,
+                    params.presence_penalty,
+                    params.frequency_penalty,
                     params.max_new_tokens,
                     params.seed,
                     params.mtp_steps,

@@ -73,6 +73,10 @@ COMMON OPTIONS:
   --temperature <F>      Sampling temperature (0 = greedy) [default: 0.0]
   --top-p <F>            Nucleus sampling probability [default: 0.95]
   --top-k <N>            Top-K sampling cutoff [default: 40]
+  --min-p <F>            Min-P relative probability cutoff (0 = disabled) [default: 0.0]
+  --repeat-penalty <F>   Repetition penalty (1.0 = disabled) [default: 1.0]
+  --presence-penalty <F> OpenAI presence penalty [default: 0.0]
+  --frequency-penalty <F> OpenAI frequency penalty [default: 0.0]
   --seed <N>             RNG seed [default: 42]
 
 MULTIMODAL OPTIONS (generate / embed / chat):

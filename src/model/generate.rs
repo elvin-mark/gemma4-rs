@@ -1,5 +1,7 @@
 //! Sampling parameters, autoregressive generation, constrained decoding, and MTP speculative decoding.
 
+use std::collections::HashMap;
+
 use crate::backend::cpu::softmax_inplace;
 use crate::backend::Backend;
 use crate::error::Result;
@@ -16,6 +18,10 @@ pub struct SamplingParams {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
     pub seed: u64,
     pub mtp_steps: usize,
 }
@@ -27,9 +33,23 @@ impl Default for SamplingParams {
             temperature: 0.0, // greedy by default
             top_p: 0.95,
             top_k: 40,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 42,
             mtp_steps: 4,
         }
+    }
+}
+
+impl SamplingParams {
+    /// Returns `true` when any repetition, presence, or frequency penalty is non-neutral.
+    #[inline]
+    pub fn has_penalties(&self) -> bool {
+        (self.repetition_penalty - 1.0).abs() > 1e-6
+            || self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
     }
 }
 
@@ -163,7 +183,7 @@ impl Gemma4Model {
         }
         let tail_prompt = &prompt_ids[prefill_start..];
 
-        if params.temperature <= 0.0 {
+        if params.temperature <= 0.0 && !params.has_penalties() {
             let mut next_id =
                 self.forward_greedy_next_token(tail_prompt, rem_images, rem_audios, &mut cache)?;
             for step in 0..params.max_new_tokens {
@@ -185,6 +205,7 @@ impl Gemma4Model {
         let mut logits = self.forward(tail_prompt, rem_images, rem_audios, &mut cache, false)?;
 
         for step in 0..params.max_new_tokens {
+            apply_penalties(&mut logits, &generated, params);
             let next_id = sample_token(&mut logits, params, &mut rng_state);
             if self.config.eos_token_ids.contains(&next_id) {
                 break;
@@ -320,7 +341,7 @@ impl Gemma4Model {
             (&prefill_slice[offset..], &prefill_keys[offset..]);
 
         // Fast unconstrained greedy path (uses on-GPU argmax + CUDA Graphs when available)
-        if params.temperature <= 0.0 && constrained.is_none() {
+        if params.temperature <= 0.0 && constrained.is_none() && !params.has_penalties() {
             let mut next_id =
                 self.forward_greedy_next_token(final_prefill, rem_images, rem_audios, cache)?;
             cached_tokens.extend_from_slice(final_prefill_keys);
@@ -348,6 +369,7 @@ impl Gemma4Model {
         cached_tokens.extend_from_slice(final_prefill_keys);
 
         for step in 0..params.max_new_tokens {
+            apply_penalties(&mut logits, &generated, params);
             let next_id = match constrained.as_deref_mut() {
                 Some(dec) => {
                     let id = if params.temperature <= 0.0 {
@@ -447,18 +469,34 @@ impl Gemma4Model {
             let mut d_tok = cur_tok;
             let mut d_h = h_state.clone();
 
+            let has_penalties = params.has_penalties();
+            let mut draft_history: Vec<u32> = if has_penalties {
+                generated.clone()
+            } else {
+                Vec::new()
+            };
             for step in 0..k_steps {
                 let emb = self.language_model.embed_ids(&[d_tok]);
-                let (next_d, h_next) = if params.temperature <= 0.0 {
+                let (next_d, h_next) = if params.temperature <= 0.0 && !has_penalties {
                     drafter.forward_greedy(&emb, &d_h, base_pos + step, &cache, &self.backend)
                 } else {
                     let (mut d_logits, h_next) =
                         drafter.forward(&emb, &d_h, base_pos + step, 1, &cache, &self.backend);
-                    let probs = logits_to_probs(&mut d_logits, params);
-                    let tok = sample_from_probs(&probs, &mut rng_state);
-                    draft_probs.push(probs);
-                    (tok, h_next)
+                    if has_penalties {
+                        apply_penalties(&mut d_logits, &draft_history, params);
+                    }
+                    if params.temperature <= 0.0 {
+                        (argmax(&d_logits), h_next)
+                    } else {
+                        let probs = logits_to_probs(&mut d_logits, params);
+                        let tok = sample_from_probs(&probs, &mut rng_state);
+                        draft_probs.push(probs);
+                        (tok, h_next)
+                    }
                 };
+                if has_penalties {
+                    draft_history.push(next_d);
+                }
                 draft_tokens.push(next_d);
                 d_tok = next_d;
                 d_h = h_next;
@@ -477,7 +515,7 @@ impl Gemma4Model {
             let mut hit_eos = false;
             let all_hidden: Vec<f32>;
 
-            if params.temperature <= 0.0 {
+            if params.temperature <= 0.0 && !has_penalties {
                 // Fast greedy CUDA verification: argmax on GPU (copies ~20 bytes instead of 5.2 MB!)
                 let (t_tokens, h_out) = if let Backend::Cuda(cu) = &self.backend {
                     let (inputs_embeds, token_ple, vis_opt) =
@@ -538,50 +576,80 @@ impl Gemma4Model {
                 let (mut all_logits, h_out) =
                     self.forward_with_hidden(&verify_ids, &[], &[], &mut cache, true)?;
                 all_hidden = h_out;
-                for (j, &dt) in draft_tokens.iter().enumerate() {
-                    let p_t = logits_to_probs(&mut all_logits[j * vocab..(j + 1) * vocab], params);
-                    let p_d = &draft_probs[j];
-                    let ratio = if p_d[dt as usize] > 0.0 {
-                        (p_t[dt as usize] / p_d[dt as usize]).min(1.0)
-                    } else {
-                        1.0
-                    };
-                    if rand_f32(&mut rng_state) < ratio {
-                        accepted += 1;
-                        if self.config.eos_token_ids.contains(&dt) {
-                            hit_eos = true;
-                            break;
-                        }
-                        generated.push(dt);
-                        on_token(dt);
-                        if generated.len() >= params.max_new_tokens {
-                            hit_eos = true;
-                            break;
-                        }
-                    } else {
-                        let mut residual: Vec<f32> = p_t
-                            .iter()
-                            .zip(p_d.iter())
-                            .map(|(&a, &b)| (a - b).max(0.0))
-                            .collect();
-                        let sum: f32 = residual.iter().sum();
-                        if sum > 0.0 {
-                            for v in &mut residual {
-                                *v /= sum;
+                if params.temperature <= 0.0 {
+                    for (j, &dt) in draft_tokens.iter().enumerate() {
+                        let slot = &mut all_logits[j * vocab..(j + 1) * vocab];
+                        apply_penalties(slot, &generated, params);
+                        let t_tok = argmax(slot);
+                        if t_tok == dt {
+                            accepted += 1;
+                            if self.config.eos_token_ids.contains(&dt) {
+                                hit_eos = true;
+                                break;
                             }
-                            next_tok = sample_from_probs(&residual, &mut rng_state);
+                            generated.push(dt);
+                            on_token(dt);
+                            if generated.len() >= params.max_new_tokens {
+                                hit_eos = true;
+                                break;
+                            }
                         } else {
-                            next_tok = sample_from_probs(&p_t, &mut rng_state);
+                            next_tok = t_tok;
+                            break;
                         }
-                        break;
                     }
-                }
-                if !hit_eos && accepted == k_steps {
-                    let p_bonus = logits_to_probs(
-                        &mut all_logits[k_steps * vocab..(k_steps + 1) * vocab],
-                        params,
-                    );
-                    next_tok = sample_from_probs(&p_bonus, &mut rng_state);
+                    if !hit_eos && accepted == k_steps {
+                        let slot = &mut all_logits[k_steps * vocab..(k_steps + 1) * vocab];
+                        apply_penalties(slot, &generated, params);
+                        next_tok = argmax(slot);
+                    }
+                } else {
+                    for (j, &dt) in draft_tokens.iter().enumerate() {
+                        let slot = &mut all_logits[j * vocab..(j + 1) * vocab];
+                        apply_penalties(slot, &generated, params);
+                        let p_t = logits_to_probs(slot, params);
+                        let p_d = &draft_probs[j];
+                        let ratio = if p_d[dt as usize] > 0.0 {
+                            (p_t[dt as usize] / p_d[dt as usize]).min(1.0)
+                        } else {
+                            1.0
+                        };
+                        if rand_f32(&mut rng_state) < ratio {
+                            accepted += 1;
+                            if self.config.eos_token_ids.contains(&dt) {
+                                hit_eos = true;
+                                break;
+                            }
+                            generated.push(dt);
+                            on_token(dt);
+                            if generated.len() >= params.max_new_tokens {
+                                hit_eos = true;
+                                break;
+                            }
+                        } else {
+                            let mut residual: Vec<f32> = p_t
+                                .iter()
+                                .zip(p_d.iter())
+                                .map(|(&a, &b)| (a - b).max(0.0))
+                                .collect();
+                            let sum: f32 = residual.iter().sum();
+                            if sum > 0.0 {
+                                for v in &mut residual {
+                                    *v /= sum;
+                                }
+                                next_tok = sample_from_probs(&residual, &mut rng_state);
+                            } else {
+                                next_tok = sample_from_probs(&p_t, &mut rng_state);
+                            }
+                            break;
+                        }
+                    }
+                    if !hit_eos && accepted == k_steps {
+                        let slot = &mut all_logits[k_steps * vocab..(k_steps + 1) * vocab];
+                        apply_penalties(slot, &generated, params);
+                        let p_bonus = logits_to_probs(slot, params);
+                        next_tok = sample_from_probs(&p_bonus, &mut rng_state);
+                    }
                 }
             }
 
@@ -630,28 +698,63 @@ fn rand_f32(rng: &mut u64) -> f32 {
     ((*rng).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / ((1u32 << 24) as f32)
 }
 
-pub(super) fn logits_to_probs(logits: &mut [f32], params: &SamplingParams) -> Vec<f32> {
-    let inv_t = 1.0 / params.temperature.max(1e-6);
-    for v in logits.iter_mut() {
-        *v *= inv_t;
+/// Apply repetition, presence, and frequency penalties in-place to raw logits based on
+/// previously generated tokens. No-op when all penalties are at their neutral defaults.
+pub(super) fn apply_penalties(logits: &mut [f32], generated: &[u32], params: &SamplingParams) {
+    if !params.has_penalties() || generated.is_empty() {
+        return;
     }
-    softmax_inplace(logits);
-
-    let need_top_k = params.top_k > 0 && params.top_k < logits.len();
-    let need_top_p = params.top_p > 0.0 && params.top_p < 1.0;
-    if !need_top_k && !need_top_p {
-        return logits.to_vec();
+    let mut counts: HashMap<u32, u32> = HashMap::with_capacity(generated.len().min(256));
+    for &tok in generated {
+        *counts.entry(tok).or_insert(0) += 1;
     }
+    let use_rep = (params.repetition_penalty - 1.0).abs() > 1e-6 && params.repetition_penalty > 0.0;
+    let rep = params.repetition_penalty;
+    let pres = params.presence_penalty;
+    let freq = params.frequency_penalty;
 
-    let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    if need_top_k {
+    for (tok, count) in counts {
+        let idx = tok as usize;
+        if idx >= logits.len() {
+            continue;
+        }
+        let mut l = logits[idx];
+        if use_rep {
+            if l > 0.0 {
+                l /= rep;
+            } else {
+                l *= rep;
+            }
+        }
+        if pres != 0.0 || freq != 0.0 {
+            l -= pres + freq * (count as f32);
+        }
+        logits[idx] = l;
+    }
+}
+
+/// Filter post-softmax probabilities using `top_k`, `min_p`, and `top_p`, returning
+/// `(token_id, prob)` pairs sorted descending. Always keeps at least 1 token.
+fn filter_prob_pairs(probs: &[f32], params: &SamplingParams) -> Vec<(usize, f32)> {
+    let mut pairs: Vec<(usize, f32)> = probs.iter().copied().enumerate().collect();
+    if params.top_k > 0 && params.top_k < pairs.len() {
         let k = params.top_k;
         pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
         pairs.truncate(k);
     }
     pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    if need_top_p {
+    if params.min_p > 0.0 && !pairs.is_empty() {
+        let threshold = pairs[0].1 * params.min_p;
+        let keep = pairs
+            .iter()
+            .take_while(|&&(_, p)| p >= threshold)
+            .count()
+            .max(1);
+        pairs.truncate(keep);
+    }
+
+    if params.top_p > 0.0 && params.top_p < 1.0 {
         let mut cum = 0.0f32;
         let mut keep = pairs.len();
         for (i, &(_, p)) in pairs.iter().enumerate() {
@@ -661,9 +764,27 @@ pub(super) fn logits_to_probs(logits: &mut [f32], params: &SamplingParams) -> Ve
                 break;
             }
         }
-        pairs.truncate(keep);
+        pairs.truncate(keep.max(1));
     }
 
+    pairs
+}
+
+pub(super) fn logits_to_probs(logits: &mut [f32], params: &SamplingParams) -> Vec<f32> {
+    let inv_t = 1.0 / params.temperature.max(1e-6);
+    for v in logits.iter_mut() {
+        *v *= inv_t;
+    }
+    softmax_inplace(logits);
+
+    let need_top_k = params.top_k > 0 && params.top_k < logits.len();
+    let need_min_p = params.min_p > 0.0;
+    let need_top_p = params.top_p > 0.0 && params.top_p < 1.0;
+    if !need_top_k && !need_min_p && !need_top_p {
+        return logits.to_vec();
+    }
+
+    let pairs = filter_prob_pairs(logits, params);
     let total: f32 = pairs.iter().map(|(_, p)| *p).sum();
     let mut probs = vec![0.0f32; logits.len()];
     if total > 0.0 {
@@ -691,15 +812,7 @@ fn sample_from_probs(probs: &[f32], rng: &mut u64) -> u32 {
 
 fn sample_token(logits: &mut [f32], params: &SamplingParams, rng: &mut u64) -> u32 {
     if params.temperature <= 0.0 {
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > best_val {
-                best_val = v;
-                best_idx = i;
-            }
-        }
-        return best_idx as u32;
+        return argmax(logits);
     }
 
     let inv_t = 1.0 / params.temperature;
@@ -708,31 +821,10 @@ fn sample_token(logits: &mut [f32], params: &SamplingParams, rng: &mut u64) -> u
     }
     softmax_inplace(logits);
 
-    let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    if params.top_k > 0 && params.top_k < pairs.len() {
-        let k = params.top_k;
-        pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        pairs.truncate(k);
-    }
-    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    let mut cum = 0.0f32;
-    let mut keep = pairs.len();
-    for (i, &(_, p)) in pairs.iter().enumerate() {
-        cum += p;
-        if cum >= params.top_p {
-            keep = i + 1;
-            break;
-        }
-    }
-    pairs.truncate(keep);
+    let pairs = filter_prob_pairs(logits, params);
     let total: f32 = pairs.iter().map(|(_, p)| *p).sum();
 
-    // xorshift64*
-    *rng ^= *rng >> 12;
-    *rng ^= *rng << 25;
-    *rng ^= *rng >> 27;
-    let r = ((*rng).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / ((1u32 << 24) as f32);
+    let r = rand_f32(rng);
     let mut target = r * total;
     for &(idx, p) in &pairs {
         target -= p;
@@ -800,5 +892,73 @@ mod tests {
         assert_eq!(b1, 700);
         let b2 = next_prefill_chunk_end_with_ids(&big, b1, 512, IMG, 998, 997);
         assert_eq!(b2, 750);
+    }
+
+    #[test]
+    fn min_p_filters_relative_to_top_probability_and_keeps_top_token() {
+        // Softmax([0.0, -1.0, -3.0, -6.0]) ≈ [0.697, 0.256, 0.035, 0.002]
+        // With min_p = 0.2, cutoff ≈ 0.139 => keeps indices 0 and 1, zeroes 2 and 3.
+        let mut logits = vec![0.0f32, -1.0, -3.0, -6.0];
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.2,
+            ..SamplingParams::default()
+        };
+        let probs = logits_to_probs(&mut logits, &params);
+        assert!(probs[0] > 0.7);
+        assert!(probs[1] > 0.2);
+        assert_eq!(probs[2], 0.0);
+        assert_eq!(probs[3], 0.0);
+        assert!((probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+        // Even with min_p = 1.0, at least the top-1 token is always retained.
+        let mut logits2 = vec![0.0f32, -1.0, -3.0];
+        let params_strict = SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 1.0,
+            ..SamplingParams::default()
+        };
+        let probs2 = logits_to_probs(&mut logits2, &params_strict);
+        assert!((probs2[0] - 1.0).abs() < 1e-6);
+        assert_eq!(probs2[1], 0.0);
+        assert_eq!(probs2[2], 0.0);
+    }
+
+    #[test]
+    fn repetition_presence_and_frequency_penalties_adjust_logits_accurately() {
+        let default = SamplingParams::default();
+        assert!(!default.has_penalties());
+
+        // Repetition penalty: positive logits divided, negative logits multiplied.
+        let mut logits = vec![4.0f32, -2.0, 3.0];
+        let rep_params = SamplingParams {
+            repetition_penalty: 2.0,
+            ..SamplingParams::default()
+        };
+        assert!(rep_params.has_penalties());
+        apply_penalties(&mut logits, &[0, 1, 0], &rep_params);
+        assert!((logits[0] - 2.0).abs() < 1e-6);
+        assert!((logits[1] - (-4.0)).abs() < 1e-6);
+        assert!((logits[2] - 3.0).abs() < 1e-6);
+
+        // Presence + frequency penalties: tok 0 seen 3×, tok 1 seen 1×, tok 2 unseen.
+        let mut logits2 = vec![10.0f32, 10.0, 10.0];
+        let pf_params = SamplingParams {
+            presence_penalty: 0.5,
+            frequency_penalty: 1.25,
+            ..SamplingParams::default()
+        };
+        assert!(pf_params.has_penalties());
+        apply_penalties(&mut logits2, &[0, 1, 0, 0], &pf_params);
+        // tok 0: 10 - (0.5 + 3 * 1.25) = 5.75
+        // tok 1: 10 - (0.5 + 1 * 1.25) = 8.25
+        // tok 2: unchanged = 10.0
+        assert!((logits2[0] - 5.75).abs() < 1e-6);
+        assert!((logits2[1] - 8.25).abs() < 1e-6);
+        assert!((logits2[2] - 10.0).abs() < 1e-6);
     }
 }

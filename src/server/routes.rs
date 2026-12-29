@@ -71,6 +71,58 @@ fn parse_stop_sequences(req: &JsonValue) -> Vec<String> {
     }
 }
 
+fn parse_sampling_params(req: &JsonValue, max_new_tokens: usize) -> SamplingParams {
+    let temperature = req
+        .get("temperature")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let top_p = req
+        .get("top_p")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(0.95);
+    let top_k = req.get("top_k").and_then(|v| v.as_usize()).unwrap_or(40);
+    let min_p = req
+        .get("min_p")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let repetition_penalty = req
+        .get("repetition_penalty")
+        .or_else(|| req.get("repeat_penalty"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let presence_penalty = req
+        .get("presence_penalty")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let frequency_penalty = req
+        .get("frequency_penalty")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(0.0);
+    let seed = req
+        .get("seed")
+        .and_then(|v| v.as_usize())
+        .map(|v| v as u64)
+        .unwrap_or(42);
+    SamplingParams {
+        max_new_tokens,
+        temperature,
+        top_p,
+        top_k,
+        min_p,
+        repetition_penalty,
+        presence_penalty,
+        frequency_penalty,
+        seed,
+        ..SamplingParams::default()
+    }
+}
+
 pub(super) fn handle_chat_completions(
     stream: &mut TcpStream,
     body: &[u8],
@@ -108,22 +160,7 @@ pub(super) fn handle_chat_completions(
         .or_else(|| req.get("max_tokens"))
         .and_then(|v| v.as_usize())
         .unwrap_or(4096);
-    let temperature = req
-        .get("temperature")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or(0.0);
-    let top_p = req
-        .get("top_p")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or(0.95);
-    let top_k = req.get("top_k").and_then(|v| v.as_usize()).unwrap_or(40);
-    let seed = req
-        .get("seed")
-        .and_then(|v| v.as_usize())
-        .map(|v| v as u64)
-        .unwrap_or(42);
+    let params = parse_sampling_params(&req, max_tokens);
     let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = req
         .get("stream_options")
@@ -232,15 +269,6 @@ pub(super) fn handle_chat_completions(
     let raw_ids = state.tokenizer.encode(&prompt, true);
     let input_ids = expand_multimodal_tokens(&raw_ids, cfg, &images, &audios);
     let prompt_tokens = input_ids.len();
-
-    let params = SamplingParams {
-        max_new_tokens: max_tokens,
-        temperature,
-        top_p,
-        top_k,
-        seed,
-        ..SamplingParams::default()
-    };
 
     let req_id = format!(
         "chatcmpl-{}",
@@ -579,33 +607,11 @@ pub(super) fn handle_completions(
         .get("max_tokens")
         .and_then(|v| v.as_usize())
         .unwrap_or(256);
-    let temperature = req
-        .get("temperature")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or(0.0);
-    let top_p = req
-        .get("top_p")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or(0.95);
-    let seed = req
-        .get("seed")
-        .and_then(|v| v.as_usize())
-        .map(|v| v as u64)
-        .unwrap_or(42);
+    let params = parse_sampling_params(&req, max_tokens);
     let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let input_ids = state.tokenizer.encode(prompt, true);
     let prompt_tokens = input_ids.len();
-    let params = SamplingParams {
-        max_new_tokens: max_tokens,
-        temperature,
-        top_p,
-        top_k: 40,
-        seed,
-        ..SamplingParams::default()
-    };
 
     let req_id = format!("cmpl-{}", state.req_counter.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
