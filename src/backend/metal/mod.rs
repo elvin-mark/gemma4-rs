@@ -4,11 +4,20 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 mod ffi;
+pub(crate) mod session;
 
 pub use ffi::MetalBuffer;
 use ffi::{
     AutoreleasePoolGuard, Id, MTLSize, MetalContextHandle, ObjcFns, Sel,
     MTL_RESOURCE_STORAGE_MODE_SHARED,
+};
+pub(crate) use session::{
+    MetalSession, METAL_SCRATCH_ARGMAX_OUT, METAL_SCRATCH_ARGMAX_TMP, METAL_SCRATCH_ATTN_OUT,
+    METAL_SCRATCH_ATTN_SPLIT, METAL_SCRATCH_FF_OUT, METAL_SCRATCH_H, METAL_SCRATCH_K,
+    METAL_SCRATCH_LOGITS, METAL_SCRATCH_MLP_ACT, METAL_SCRATCH_MLP_UP, METAL_SCRATCH_MOE_H1,
+    METAL_SCRATCH_MOE_META, METAL_SCRATCH_MOE_SCORES, METAL_SCRATCH_MOE_X2, METAL_SCRATCH_NORMED,
+    METAL_SCRATCH_PLE_ALL, METAL_SCRATCH_PLE_TOK, METAL_SCRATCH_Q, METAL_SCRATCH_TMP,
+    METAL_SCRATCH_V, METAL_SCRATCH_VIS_BIDS,
 };
 
 use std::ffi::c_void;
@@ -16,10 +25,21 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
+use crate::formats::SharedBytes;
 
 const MSL_KERNELS_SRC: &str = include_str!("shaders.metal");
 
-const NUM_METAL_SCRATCH: usize = 6;
+const NUM_METAL_SCRATCH: usize = 24;
+
+/// Lightweight descriptor for a Metal-resident weight matrix.
+#[derive(Clone, Copy)]
+pub struct MetalWeightDesc<'a> {
+    pub buf: &'a MetalBuffer,
+    pub byte_offset: usize,
+    pub quant: Option<(u32, usize)>, // (qtype_id, row_bytes)
+    pub out_features: usize,
+    pub in_features: usize,
+}
 
 struct MetalScratch {
     slots: [Option<MetalBuffer>; NUM_METAL_SCRATCH],
@@ -36,6 +56,10 @@ impl MetalScratch {
 pub struct MetalBackend {
     handle: Arc<MetalContextHandle>,
     device_name: String,
+    page_size: usize,
+    max_buffer_length: usize,
+    recommended_max_working_set_size: usize,
+    has_unified_memory: bool,
     sel_cmd_buf: Sel,
     sel_comp_enc: Sel,
     sel_set_pso: Sel,
@@ -47,15 +71,22 @@ pub struct MetalBackend {
     sel_wait: Sel,
     sel_new_buf_len: Sel,
     sel_new_buf_bytes: Sel,
+    sel_new_buf_no_copy: Sel,
     pso_matmul_f32: Id,
     pso_matvec_f32: Id,
     pso_matvec_quant: Id,
+    pso_matvec_q4_0_fast: Id,
+    pso_matvec_q8_0_fast: Id,
     pso_matvec_q4_0_batch: Id,
     pso_matvec_q8_0_batch: Id,
     pso_mlp_gate_up_geglu: Id,
+    pso_mlp_gate_up_geglu_q4_0_batch: Id,
     pso_moe_gate_up_geglu: Id,
     pso_moe_down_reduce: Id,
     pso_rmsnorm: Id,
+    pso_rmsnorm_residual_add: Id,
+    pso_rmsnorm_rope_kv: Id,
+    pso_rmsnorm_rope_kv_q8_0: Id,
     pso_geglu: Id,
     pso_vision_attn: Id,
     pso_gqa_attn: Id,
@@ -63,6 +94,14 @@ pub struct MetalBackend {
     pso_gqa_attn_q8_0: Id,
     pso_gqa_attn_split_q8_0: Id,
     pso_gqa_attn_reduce: Id,
+    pso_scale_inplace: Id,
+    pso_ple_combine: Id,
+    pso_ple_gate_act_mul: Id,
+    pso_moe_router_scale: Id,
+    pso_moe_topk_softmax: Id,
+    pso_softcap_inplace: Id,
+    pso_argmax_stage1: Id,
+    pso_argmax_stage2: Id,
     scratch: Mutex<MetalScratch>,
 }
 
@@ -82,12 +121,18 @@ impl Drop for MetalBackend {
                 self.pso_matmul_f32,
                 self.pso_matvec_f32,
                 self.pso_matvec_quant,
+                self.pso_matvec_q4_0_fast,
+                self.pso_matvec_q8_0_fast,
                 self.pso_matvec_q4_0_batch,
                 self.pso_matvec_q8_0_batch,
                 self.pso_mlp_gate_up_geglu,
+                self.pso_mlp_gate_up_geglu_q4_0_batch,
                 self.pso_moe_gate_up_geglu,
                 self.pso_moe_down_reduce,
                 self.pso_rmsnorm,
+                self.pso_rmsnorm_residual_add,
+                self.pso_rmsnorm_rope_kv,
+                self.pso_rmsnorm_rope_kv_q8_0,
                 self.pso_geglu,
                 self.pso_vision_attn,
                 self.pso_gqa_attn,
@@ -95,6 +140,14 @@ impl Drop for MetalBackend {
                 self.pso_gqa_attn_q8_0,
                 self.pso_gqa_attn_split_q8_0,
                 self.pso_gqa_attn_reduce,
+                self.pso_scale_inplace,
+                self.pso_ple_combine,
+                self.pso_ple_gate_act_mul,
+                self.pso_moe_router_scale,
+                self.pso_moe_topk_softmax,
+                self.pso_softcap_inplace,
+                self.pso_argmax_stage1,
+                self.pso_argmax_stage2,
             ] {
                 self.handle.fns.release(pso);
             }
@@ -200,12 +253,18 @@ impl MetalBackend {
                 )));
             }
             let pso_matvec_quant = make_pso("matvec_quant")?;
+            let pso_matvec_q4_0_fast = make_pso("matvec_q4_0_fast")?;
+            let pso_matvec_q8_0_fast = make_pso("matvec_q8_0_fast")?;
             let pso_matvec_q4_0_batch = make_pso("matvec_q4_0_batch")?;
             let pso_matvec_q8_0_batch = make_pso("matvec_q8_0_batch")?;
             let pso_mlp_gate_up_geglu = make_pso("mlp_gate_up_geglu")?;
+            let pso_mlp_gate_up_geglu_q4_0_batch = make_pso("mlp_gate_up_geglu_q4_0_batch")?;
             let pso_moe_gate_up_geglu = make_pso("moe_gate_up_geglu_quant")?;
             let pso_moe_down_reduce = make_pso("moe_down_reduce_quant")?;
             let pso_rmsnorm = make_pso("rmsnorm_f32")?;
+            let pso_rmsnorm_residual_add = make_pso("rmsnorm_residual_add_f32")?;
+            let pso_rmsnorm_rope_kv = make_pso("rmsnorm_rope_kv_f32")?;
+            let pso_rmsnorm_rope_kv_q8_0 = make_pso("rmsnorm_rope_kv_q8_0")?;
             let pso_geglu = make_pso("geglu_f32")?;
             let pso_vision_attn = make_pso("vision_attn_f32")?;
             let pso_gqa_attn = make_pso("gqa_attn_f16")?;
@@ -213,6 +272,20 @@ impl MetalBackend {
             let pso_gqa_attn_q8_0 = make_pso("gqa_attn_q8_0")?;
             let pso_gqa_attn_split_q8_0 = make_pso("gqa_attn_split_q8_0")?;
             let pso_gqa_attn_reduce = make_pso("gqa_attn_reduce_f32")?;
+            let pso_scale_inplace = make_pso("scale_inplace_f32")?;
+            let pso_ple_combine = make_pso("ple_combine_f32")?;
+            let pso_ple_gate_act_mul = make_pso("ple_gate_act_mul_f32")?;
+            let pso_moe_router_scale = make_pso("moe_router_scale_f32")?;
+            let pso_moe_topk_softmax = make_pso("moe_topk_softmax_f32")?;
+            let pso_softcap_inplace = make_pso("softcap_inplace_f32")?;
+            let pso_argmax_stage1 = make_pso("argmax_stage1_f32")?;
+            let pso_argmax_stage2 = make_pso("argmax_stage2_f32")?;
+
+            let max_buffer_length = fns.msg0_usize(device, fns.sel("maxBufferLength"));
+            let recommended_max_working_set_size =
+                fns.msg0_u64(device, fns.sel("recommendedMaxWorkingSetSize")) as usize;
+            let has_unified_memory = fns.msg0_bool(device, fns.sel("hasUnifiedMemory"));
+            let page_size = query_os_page_size();
 
             let sel_release = fns.sel("release");
             let sel_contents = fns.sel("contents");
@@ -227,6 +300,8 @@ impl MetalBackend {
             let sel_wait = fns.sel("waitUntilCompleted");
             let sel_new_buf_len = fns.sel("newBufferWithLength:options:");
             let sel_new_buf_bytes = fns.sel("newBufferWithBytes:length:options:");
+            let sel_new_buf_no_copy =
+                fns.sel("newBufferWithBytesNoCopy:length:options:deallocator:");
 
             fns.msg0_void(pool, fns.sel("drain"));
 
@@ -242,6 +317,10 @@ impl MetalBackend {
             Ok(Self {
                 handle,
                 device_name,
+                page_size,
+                max_buffer_length,
+                recommended_max_working_set_size,
+                has_unified_memory,
                 sel_cmd_buf,
                 sel_comp_enc,
                 sel_set_pso,
@@ -253,15 +332,22 @@ impl MetalBackend {
                 sel_wait,
                 sel_new_buf_len,
                 sel_new_buf_bytes,
+                sel_new_buf_no_copy,
                 pso_matmul_f32,
                 pso_matvec_f32,
                 pso_matvec_quant,
+                pso_matvec_q4_0_fast,
+                pso_matvec_q8_0_fast,
                 pso_matvec_q4_0_batch,
                 pso_matvec_q8_0_batch,
                 pso_mlp_gate_up_geglu,
+                pso_mlp_gate_up_geglu_q4_0_batch,
                 pso_moe_gate_up_geglu,
                 pso_moe_down_reduce,
                 pso_rmsnorm,
+                pso_rmsnorm_residual_add,
+                pso_rmsnorm_rope_kv,
+                pso_rmsnorm_rope_kv_q8_0,
                 pso_geglu,
                 pso_vision_attn,
                 pso_gqa_attn,
@@ -269,6 +355,14 @@ impl MetalBackend {
                 pso_gqa_attn_q8_0,
                 pso_gqa_attn_split_q8_0,
                 pso_gqa_attn_reduce,
+                pso_scale_inplace,
+                pso_ple_combine,
+                pso_ple_gate_act_mul,
+                pso_moe_router_scale,
+                pso_moe_topk_softmax,
+                pso_softcap_inplace,
+                pso_argmax_stage1,
+                pso_argmax_stage2,
                 scratch: Mutex::new(MetalScratch::new()),
             })
         }
@@ -276,6 +370,56 @@ impl MetalBackend {
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    pub fn recommended_max_working_set_size(&self) -> usize {
+        self.recommended_max_working_set_size
+    }
+
+    pub fn has_unified_memory(&self) -> bool {
+        self.has_unified_memory
+    }
+
+    /// Begin a single-command-buffer GPU-resident Metal session.
+    pub(crate) fn begin_session(&self) -> Result<MetalSession<'_>> {
+        MetalSession::new(self)
+    }
+
+    /// Create a Metal buffer from `SharedBytes`, using zero-copy `newBufferWithBytesNoCopy`
+    /// when backed by a page-aligned `mmap` region on unified memory (saving RAM and load time
+    /// on 8 GB Macs like MacBook Neo), with transparent copy fallback otherwise.
+    /// Returns `(buffer, byte_offset)` where `byte_offset` is the tensor's start inside `buffer`.
+    pub fn create_buffer_from_shared(&self, raw: &SharedBytes) -> Result<(MetalBuffer, usize)> {
+        if self.has_unified_memory {
+            if let Some((aligned_ptr, aligned_len, offset)) =
+                raw.mmap_page_aligned_range(self.page_size)
+            {
+                if aligned_len <= self.max_buffer_length {
+                    let buf = unsafe {
+                        self.handle.fns.new_buf_bytes_no_copy(
+                            self.handle.device,
+                            self.sel_new_buf_no_copy,
+                            aligned_ptr as *mut c_void,
+                            aligned_len,
+                            MTL_RESOURCE_STORAGE_MODE_SHARED,
+                            ptr::null(),
+                        )
+                    };
+                    if !buf.is_null() {
+                        return Ok((
+                            MetalBuffer {
+                                handle: Arc::clone(&self.handle),
+                                buf,
+                                capacity_bytes: aligned_len,
+                                _backing: Some(raw.clone()),
+                            },
+                            offset,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok((self.create_buffer_bytes(raw.as_slice())?, 0))
     }
 
     pub fn create_buffer_bytes(&self, data: &[u8]) -> Result<MetalBuffer> {
@@ -307,6 +451,7 @@ impl MetalBackend {
                 handle: Arc::clone(&self.handle),
                 buf,
                 capacity_bytes: len,
+                _backing: None,
             })
         }
     }
@@ -353,6 +498,7 @@ impl MetalBackend {
                 handle: Arc::clone(&self.handle),
                 buf,
                 capacity_bytes: cap,
+                _backing: None,
             });
         }
         slot.as_ref()
@@ -553,6 +699,74 @@ impl MetalBackend {
                     MTLSize {
                         width: n.div_ceil(4),
                         height: m.div_ceil(8),
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 32,
+                        height: 4,
+                        depth: 1,
+                    },
+                );
+            } else if m == 1 && qtype_id == 2 && k.is_multiple_of(32) {
+                self.handle
+                    .fns
+                    .msg1_void(enc, self.sel_set_pso, self.pso_matvec_q4_0_fast);
+                self.handle
+                    .fns
+                    .set_buffer(enc, self.sel_set_buf, x_buf.raw(), 0, 0);
+                self.handle
+                    .fns
+                    .set_buffer(enc, self.sel_set_buf, w_gpu.raw(), w_byte_offset, 1);
+                self.handle
+                    .fns
+                    .set_buffer(enc, self.sel_set_buf, y_buf.raw(), 0, 2);
+                self.handle.fns.set_bytes(
+                    enc,
+                    self.sel_set_bytes,
+                    params.as_ptr() as *const c_void,
+                    std::mem::size_of_val(&params),
+                    3,
+                );
+                self.handle.fns.dispatch_threadgroups(
+                    enc,
+                    self.sel_dispatch,
+                    MTLSize {
+                        width: n.div_ceil(4),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 32,
+                        height: 4,
+                        depth: 1,
+                    },
+                );
+            } else if m == 1 && qtype_id == 8 && k.is_multiple_of(32) {
+                self.handle
+                    .fns
+                    .msg1_void(enc, self.sel_set_pso, self.pso_matvec_q8_0_fast);
+                self.handle
+                    .fns
+                    .set_buffer(enc, self.sel_set_buf, x_buf.raw(), 0, 0);
+                self.handle
+                    .fns
+                    .set_buffer(enc, self.sel_set_buf, w_gpu.raw(), w_byte_offset, 1);
+                self.handle
+                    .fns
+                    .set_buffer(enc, self.sel_set_buf, y_buf.raw(), 0, 2);
+                self.handle.fns.set_bytes(
+                    enc,
+                    self.sel_set_bytes,
+                    params.as_ptr() as *const c_void,
+                    std::mem::size_of_val(&params),
+                    3,
+                );
+                self.handle.fns.dispatch_threadgroups(
+                    enc,
+                    self.sel_dispatch,
+                    MTLSize {
+                        width: n.div_ceil(4),
+                        height: 1,
                         depth: 1,
                     },
                     MTLSize {
@@ -814,10 +1028,12 @@ impl MetalBackend {
         &self,
         x_tok: &[f32],
         gu_buf: &MetalBuffer,
+        gu_byte_offset: usize,
         gu_qtype: u32,
         gu_row_bytes: usize,
         gu_expert_stride: usize,
         dn_buf: &MetalBuffer,
+        dn_byte_offset: usize,
         dn_qtype: u32,
         dn_row_bytes: usize,
         dn_expert_stride: usize,
@@ -891,7 +1107,7 @@ impl MetalBackend {
                 .set_buffer(enc, self.sel_set_buf, x_buf.raw(), 0, 0);
             self.handle
                 .fns
-                .set_buffer(enc, self.sel_set_buf, gu_buf.raw(), 0, 1);
+                .set_buffer(enc, self.sel_set_buf, gu_buf.raw(), gu_byte_offset, 1);
             self.handle
                 .fns
                 .set_buffer(enc, self.sel_set_buf, ids_buf.raw(), 0, 2);
@@ -939,7 +1155,7 @@ impl MetalBackend {
                 .set_buffer(enc, self.sel_set_buf, act_buf.raw(), 0, 0);
             self.handle
                 .fns
-                .set_buffer(enc, self.sel_set_buf, dn_buf.raw(), 0, 1);
+                .set_buffer(enc, self.sel_set_buf, dn_buf.raw(), dn_byte_offset, 1);
             self.handle
                 .fns
                 .set_buffer(enc, self.sel_set_buf, ids_buf.raw(), 0, 2);
@@ -1248,6 +1464,7 @@ impl MetalBackend {
             handle: Arc::clone(&self.handle),
             buf: raw_buf,
             capacity_bytes: new_cap,
+            _backing: None,
         };
         if old_bytes > 0 {
             if let Some(old_buf) = slot.as_ref() {
@@ -1598,6 +1815,31 @@ impl MetalBackend {
             );
             Ok(out)
         }
+    }
+}
+
+fn query_os_page_size() -> usize {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        #[cfg(target_os = "macos")]
+        const SC_PAGESIZE: std::ffi::c_int = 29;
+        #[cfg(not(target_os = "macos"))]
+        const SC_PAGESIZE: std::ffi::c_int = 30;
+        let ps = unsafe { sysconf(SC_PAGESIZE) };
+        if ps > 0 && (ps as usize).is_power_of_two() {
+            return ps as usize;
+        }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        16384
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        4096
     }
 }
 

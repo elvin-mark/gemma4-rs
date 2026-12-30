@@ -738,6 +738,27 @@ impl Gemma4Model {
                 }
             }
         }
+        if let Backend::Metal(mt) = &self.backend {
+            match self.language_model.forward_metal_with_lm_head(
+                &inputs_embeds,
+                token_ple.as_deref(),
+                vis_opt.as_deref(),
+                seq_len,
+                cache,
+                &self.lm_head,
+                self.config.text_config.final_logit_softcapping,
+                all_logits,
+                mt,
+            ) {
+                Ok(pair) => return Ok(pair),
+                Err(e) => {
+                    if cache.seq_len > 0 {
+                        return Err(e);
+                    }
+                    eprintln!("[Metal fallback forward_with_hidden]: {e}");
+                }
+            }
+        }
 
         let hidden_out = self.language_model.forward(
             &inputs_embeds,
@@ -798,6 +819,26 @@ impl Gemma4Model {
                         return Err(e);
                     }
                     eprintln!("[CUDA fallback forward_greedy]: {e}");
+                }
+            }
+        }
+        if let Backend::Metal(mt) = &self.backend {
+            match self.language_model.forward_metal_greedy(
+                &inputs_embeds,
+                token_ple.as_deref(),
+                vis_opt.as_deref(),
+                seq_len,
+                cache,
+                &self.lm_head,
+                self.config.text_config.final_logit_softcapping,
+                mt,
+            ) {
+                Ok(tok) => return Ok(tok),
+                Err(e) => {
+                    if cache.seq_len > 0 {
+                        return Err(e);
+                    }
+                    eprintln!("[Metal fallback forward_greedy]: {e}");
                 }
             }
         }

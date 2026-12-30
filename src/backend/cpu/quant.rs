@@ -45,6 +45,17 @@ pub fn matmul_nt_quantized(
         None
     };
 
+    #[cfg(target_arch = "aarch64")]
+    let q_input_neon: Option<NeonQuantizedInputQ8> =
+        if std::arch::is_aarch64_feature_detected!("dotprod")
+            && k.is_multiple_of(32)
+            && matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0)
+        {
+            Some(quantize_inputs_q8_0_neon(a, m, k))
+        } else {
+            None
+        };
+
     // Split output columns `n` into cache-friendly chunks across persistent threads.
     // Crucially, for `m > 1` (prefill & MTP verification), each thread reads each quantized
     // weight row ONCE and reuses it across all `m` input rows in L1 cache!
@@ -91,6 +102,24 @@ pub fn matmul_nt_quantized(
                                 qi, b_raw, row_bytes, m, n, col_start, col_end, ptr.0,
                             );
                         }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if let Some(ref qi) = q_input_neon {
+                match ggml_type {
+                    GgmlType::Q4_0 => {
+                        matmul_q4_0_q8_0_neon_dotprod(
+                            qi, b_raw, row_bytes, m, n, col_start, col_end, ptr.0,
+                        );
+                        return;
+                    }
+                    GgmlType::Q8_0 => {
+                        matmul_q8_0_q8_0_neon_dotprod(
+                            qi, b_raw, row_bytes, m, n, col_start, col_end, ptr.0,
+                        );
                         return;
                     }
                     _ => {}

@@ -34,6 +34,36 @@ pub fn default_cpu_threads() -> usize {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *const std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+        // Prefer Apple Silicon performance cores (`hw.perflevel0.physicalcpu`) so
+        // memory-bound GEMV barriers don't stall on efficiency cores (e.g. 2P+4E on A18 Pro).
+        for key in [c"hw.perflevel0.physicalcpu", c"hw.physicalcpu"] {
+            let mut count: i32 = 0;
+            let mut size = std::mem::size_of::<i32>();
+            let rc = unsafe {
+                sysctlbyname(
+                    key.as_ptr(),
+                    &mut count as *mut i32 as *mut std::ffi::c_void,
+                    &mut size,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if rc == 0 && count > 0 {
+                return (count as usize).min(avail).max(1);
+            }
+        }
+    }
     avail
 }
 

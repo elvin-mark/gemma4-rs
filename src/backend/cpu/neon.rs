@@ -227,3 +227,122 @@ pub(super) unsafe fn axpy_f32_q8_0_neon(dst: &mut [f32], src: &[u8], scale: f32)
         }
     }
 }
+
+/// Pre-quantized Q8_0 input activations for ARM64 `sdot` (`vdotq_s32`) quantized GEMV/GEMM.
+#[cfg(target_arch = "aarch64")]
+pub(super) struct NeonQuantizedInputQ8 {
+    pub(super) qs: Vec<i8>,
+    pub(super) scales: Vec<f32>,
+    pub(super) nb: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn quantize_inputs_q8_0_neon(a: &[f32], m: usize, k: usize) -> NeonQuantizedInputQ8 {
+    let nb = k / 32;
+    let mut qs = vec![0i8; m * k];
+    let mut scales = vec![0.0f32; m * nb];
+    for r in 0..m {
+        let row = &a[r * k..(r + 1) * k];
+        for b in 0..nb {
+            let blk = &row[b * 32..(b + 1) * 32];
+            let mut amax = 0.0f32;
+            for &v in blk {
+                let av = v.abs();
+                if av > amax {
+                    amax = av;
+                }
+            }
+            let d = amax / 127.0;
+            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+            scales[r * nb + b] = d;
+            let dst = &mut qs[r * k + b * 32..r * k + (b + 1) * 32];
+            for i in 0..32 {
+                dst[i] = (blk[i] * inv_d).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    }
+    NeonQuantizedInputQ8 { qs, scales, nb }
+}
+
+/// ARM64 NEON `dotprod` (`vdotq_s32`) Q4_0 × Q8_0 GEMV/GEMM (Apple Silicon M1–M4 / A18 Pro).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn matmul_q4_0_q8_0_neon_dotprod(
+    qi: &NeonQuantizedInputQ8,
+    b_raw: &[u8],
+    row_bytes: usize,
+    m: usize,
+    n: usize,
+    col_start: usize,
+    col_end: usize,
+    out_ptr: *mut f32,
+) {
+    use std::arch::aarch64::*;
+    let nb = qi.nb;
+    let k = nb * 32;
+    let mask0f = vdupq_n_u8(0x0F);
+    let sub8 = vdupq_n_s8(8);
+
+    for col in col_start..col_end {
+        let w = b_raw.as_ptr().add(col * row_bytes);
+        for r in 0..m {
+            let xq_row = qi.qs.as_ptr().add(r * k);
+            let xs_row = qi.scales.as_ptr().add(r * nb);
+            let mut sum = 0.0f32;
+            for b in 0..nb {
+                let blk = w.add(b * 18);
+                let dw = f16_to_f32(u16::from_le_bytes([*blk, *blk.add(1)]));
+                let dx = *xs_row.add(b);
+                let qs = vld1q_u8(blk.add(2));
+                let wlo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, mask0f)), sub8);
+                let whi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(qs, 4)), sub8);
+                let xlo = vld1q_s8(xq_row.add(b * 32));
+                let xhi = vld1q_s8(xq_row.add(b * 32 + 16));
+                let acc = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wlo, xlo), whi, xhi);
+                sum += (vaddvq_s32(acc) as f32) * (dw * dx);
+            }
+            *out_ptr.add(r * n + col) = sum;
+        }
+    }
+}
+
+/// ARM64 NEON `dotprod` (`vdotq_s32`) Q8_0 × Q8_0 GEMV/GEMM (Apple Silicon M1–M4 / A18 Pro).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn matmul_q8_0_q8_0_neon_dotprod(
+    qi: &NeonQuantizedInputQ8,
+    b_raw: &[u8],
+    row_bytes: usize,
+    m: usize,
+    n: usize,
+    col_start: usize,
+    col_end: usize,
+    out_ptr: *mut f32,
+) {
+    use std::arch::aarch64::*;
+    let nb = qi.nb;
+    let k = nb * 32;
+
+    for col in col_start..col_end {
+        let w = b_raw.as_ptr().add(col * row_bytes);
+        for r in 0..m {
+            let xq_row = qi.qs.as_ptr().add(r * k);
+            let xs_row = qi.scales.as_ptr().add(r * nb);
+            let mut sum = 0.0f32;
+            for b in 0..nb {
+                let blk = w.add(b * 34);
+                let dw = f16_to_f32(u16::from_le_bytes([*blk, *blk.add(1)]));
+                let dx = *xs_row.add(b);
+                let w0 = vld1q_s8(blk.add(2) as *const i8);
+                let w1 = vld1q_s8(blk.add(18) as *const i8);
+                let x0 = vld1q_s8(xq_row.add(b * 32));
+                let x1 = vld1q_s8(xq_row.add(b * 32 + 16));
+                let acc = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0, x0), w1, x1);
+                sum += (vaddvq_s32(acc) as f32) * (dw * dx);
+            }
+            *out_ptr.add(r * n + col) = sum;
+        }
+    }
+}

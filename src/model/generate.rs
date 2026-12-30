@@ -83,6 +83,15 @@ impl Gemma4Model {
                 cache,
                 cu,
             )?;
+        } else if let Backend::Metal(mt) = &self.backend {
+            self.language_model.forward_metal_prefill_only(
+                &emb,
+                ple.as_deref(),
+                vis.as_deref(),
+                chunk.len(),
+                cache,
+                mt,
+            )?;
         } else {
             let _ = self.language_model.forward(
                 &emb,
@@ -549,6 +558,29 @@ impl Gemma4Model {
                             (toks, h_out)
                         }
                     }
+                } else if let Backend::Metal(mt) = &self.backend {
+                    let (inputs_embeds, token_ple, vis_opt) =
+                        self.prepare_embeddings(&verify_ids, &[], &[])?;
+                    match self.language_model.forward_metal_greedy_batch_with_hidden(
+                        &inputs_embeds,
+                        token_ple.as_deref(),
+                        vis_opt.as_deref(),
+                        verify_ids.len(),
+                        &mut cache,
+                        &self.lm_head,
+                        mt,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            eprintln!("[Metal fallback mtp_verify]: {e}");
+                            let (all_logits, h_out) =
+                                self.forward_with_hidden(&verify_ids, &[], &[], &mut cache, true)?;
+                            let toks: Vec<u32> = (0..verify_ids.len())
+                                .map(|j| argmax(&all_logits[j * vocab..(j + 1) * vocab]))
+                                .collect();
+                            (toks, h_out)
+                        }
+                    }
                 } else {
                     let (all_logits, h_out) =
                         self.forward_with_hidden(&verify_ids, &[], &[], &mut cache, true)?;
@@ -802,6 +834,28 @@ impl Gemma4Model {
                     cache,
                     &self.lm_head,
                     cu,
+                ) {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        let (all_logits, h_out) =
+                            self.forward_with_hidden(&verify_ids, &[], &[], cache, true)?;
+                        let toks: Vec<u32> = (0..verify_ids.len())
+                            .map(|j| argmax(&all_logits[j * vocab..(j + 1) * vocab]))
+                            .collect();
+                        (toks, h_out)
+                    }
+                }
+            } else if let Backend::Metal(mt) = &self.backend {
+                let (inputs_embeds, token_ple, vis_opt) =
+                    self.prepare_embeddings(&verify_ids, &[], &[])?;
+                match self.language_model.forward_metal_greedy_batch_with_hidden(
+                    &inputs_embeds,
+                    token_ple.as_deref(),
+                    vis_opt.as_deref(),
+                    verify_ids.len(),
+                    cache,
+                    &self.lm_head,
+                    mt,
                 ) {
                     Ok(pair) => pair,
                     Err(_) => {

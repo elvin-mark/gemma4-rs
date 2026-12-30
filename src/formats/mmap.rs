@@ -187,6 +187,41 @@ impl SharedBytes {
         matches!(self.0, SharedBytesInner::Mapped { .. })
     }
 
+    /// If backed by a read-only `mmap` file, returns `(aligned_ptr, aligned_len, offset_in_buf)`
+    /// where `aligned_ptr` is aligned down to `page_size` (must be a power of two),
+    /// `aligned_len` is a multiple of `page_size` within the kernel's page-rounded mapping,
+    /// and `aligned_ptr + offset_in_buf` points to the start of this slice.
+    pub(crate) fn mmap_page_aligned_range(
+        &self,
+        page_size: usize,
+    ) -> Option<(*const u8, usize, usize)> {
+        if page_size == 0 || !page_size.is_power_of_two() {
+            return None;
+        }
+        let SharedBytesInner::Mapped { mmap, start, end } = &self.0 else {
+            return None;
+        };
+        if start == end {
+            return None;
+        }
+        let base_addr = mmap.ptr as usize;
+        if (base_addr & (page_size - 1)) != 0 {
+            return None;
+        }
+        let mask = page_size - 1;
+        let aligned_start = *start & !mask;
+        let aligned_end = (*end + mask) & !mask;
+        let mapped_cap = (mmap.len + mask) & !mask;
+        if aligned_end > mapped_cap {
+            return None;
+        }
+        let aligned_len = aligned_end - aligned_start;
+        let offset_in_buf = *start - aligned_start;
+        // SAFETY: `aligned_start <= *start < *end <= aligned_end <= mapped_cap` within `mmap`.
+        let aligned_ptr = unsafe { mmap.ptr.add(aligned_start) };
+        Some((aligned_ptr, aligned_len, offset_in_buf))
+    }
+
     /// Return a zero-copy sub-slice of this buffer.
     pub fn slice(&self, range: Range<usize>) -> Self {
         assert!(
@@ -298,6 +333,14 @@ mod tests {
         assert_eq!(sub_view.as_slice(), &(24..40u8).collect::<Vec<_>>()[..]);
         // Confirm pointer points directly into the mmap region with zero copy
         assert_eq!(sub_view.as_slice().as_ptr(), unsafe { base_ptr.add(24) });
+        // Confirm page-aligned Metal NoCopy helper returns valid aligned range & offset
+        let (aligned_ptr, aligned_len, offset_in_buf) =
+            sub_view.mmap_page_aligned_range(4096).unwrap();
+        assert_eq!(aligned_ptr, base_ptr);
+        assert_eq!(aligned_len, 4096);
+        assert_eq!(offset_in_buf, 24);
+        assert_eq!(unsafe { aligned_ptr.add(offset_in_buf) }, sub_view.as_slice().as_ptr());
+        assert!(owned.mmap_page_aligned_range(4096).is_none());
         drop(mmap);
         // Sub-view keeps the mapping alive independently
         assert_eq!(sub_view.as_slice(), &(24..40u8).collect::<Vec<_>>()[..]);
