@@ -339,7 +339,10 @@ mod tests {
         assert_eq!(aligned_ptr, base_ptr);
         assert_eq!(aligned_len, 4096);
         assert_eq!(offset_in_buf, 24);
-        assert_eq!(unsafe { aligned_ptr.add(offset_in_buf) }, sub_view.as_slice().as_ptr());
+        assert_eq!(
+            unsafe { aligned_ptr.add(offset_in_buf) },
+            sub_view.as_slice().as_ptr()
+        );
         assert!(owned.mmap_page_aligned_range(4096).is_none());
         drop(mmap);
         // Sub-view keeps the mapping alive independently

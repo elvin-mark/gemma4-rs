@@ -72,7 +72,9 @@ impl<'a> MetalSession<'a> {
     }
 
     pub(crate) fn ensure_slot(&mut self, slot: usize, need_bytes: usize) -> Result<MetalBufRef> {
-        let b = self.mt.ensure_scratch(&mut self.sc.slots[slot], need_bytes)?;
+        let b = self
+            .mt
+            .ensure_scratch(&mut self.sc.slots[slot], need_bytes)?;
         Ok(MetalBufRef {
             raw: b.raw(),
             contents: b.contents_mut(),
@@ -87,7 +89,8 @@ impl<'a> MetalSession<'a> {
         need_bytes: usize,
         min_bytes: usize,
     ) -> Result<()> {
-        self.mt.ensure_kv_buf(slot, old_bytes, need_bytes, min_bytes)
+        self.mt
+            .ensure_kv_buf(slot, old_bytes, need_bytes, min_bytes)
     }
 
     #[inline]
@@ -157,7 +160,12 @@ impl<'a> MetalSession<'a> {
         }
     }
 
-    pub(crate) fn read_f32(&mut self, src: MetalBufRef, offset_elems: usize, len: usize) -> Vec<f32> {
+    pub(crate) fn read_f32(
+        &mut self,
+        src: MetalBufRef,
+        offset_elems: usize,
+        len: usize,
+    ) -> Vec<f32> {
         self.finish();
         let mut out = vec![0.0f32; len];
         if len > 0 {
@@ -1187,10 +1195,7 @@ impl Drop for MetalSession<'_> {
     fn drop(&mut self) {
         if !self.finished {
             unsafe {
-                self.mt
-                    .handle
-                    .fns
-                    .msg0_void(self.enc, self.mt.sel_end_enc);
+                self.mt.handle.fns.msg0_void(self.enc, self.mt.sel_end_enc);
             }
             self.finished = true;
         }

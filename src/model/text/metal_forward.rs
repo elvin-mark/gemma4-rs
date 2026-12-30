@@ -536,8 +536,9 @@ impl Gemma4TextModel {
                     eps,
                 );
                 let (gu_buf, gu_off, gu_qt, gu_rb, gu_stride) =
-                    WeightMatrix::metal_packed_moe_slices(&moe.gate_up_exps)
-                        .ok_or_else(|| Error::Backend("missing Metal packed gate_up_exps".into()))?;
+                    WeightMatrix::metal_packed_moe_slices(&moe.gate_up_exps).ok_or_else(|| {
+                        Error::Backend("missing Metal packed gate_up_exps".into())
+                    })?;
                 let (dn_buf, dn_off, dn_qt, dn_rb, dn_stride) =
                     WeightMatrix::metal_packed_moe_slices(&moe.down_exps)
                         .ok_or_else(|| Error::Backend("missing Metal packed down_exps".into()))?;
@@ -752,7 +753,11 @@ impl Gemma4TextModel {
             seq_len,
             cache,
         )?;
-        let h_elem_off = if all_logits { 0 } else { (seq_len - 1) * hidden };
+        let h_elem_off = if all_logits {
+            0
+        } else {
+            (seq_len - 1) * hidden
+        };
         sess.linear(h_buf, h_elem_off * 4, lm_desc, logits_buf, out_rows)?;
         if let Some(cap) = softcap {
             sess.softcap_inplace(logits_buf, out_rows * vocab, cap);
@@ -796,7 +801,14 @@ impl Gemma4TextModel {
         )?;
         sess.linear(h_buf, 0, lm_desc, logits_buf, seq_len)?;
         for t in 0..seq_len {
-            sess.argmax_launch(logits_buf, t * vocab * 4, vocab, argmax_tmp, argmax_out, t * 4);
+            sess.argmax_launch(
+                logits_buf,
+                t * vocab * 4,
+                vocab,
+                argmax_tmp,
+                argmax_out,
+                t * 4,
+            );
         }
         let tokens = sess.read_u32_vec(argmax_out, seq_len);
         let h_ret = sess.read_f32(h_buf, 0, seq_len * hidden);
