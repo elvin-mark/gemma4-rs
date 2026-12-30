@@ -48,6 +48,13 @@ pub const MODEL_ALIASES: &[ModelAlias] = &[
         description: "Gemma 4 26B-A4B MoE Instruct (Q4_0)",
     },
     ModelAlias {
+        name: "31b",
+        aliases: &["gemma4-31b", "gemma-4-31b"],
+        repo: "ggml-org/gemma-4-31B-it-GGUF",
+        default_quant: "Q4_0",
+        description: "Gemma 4 31B Dense Instruct (Q4_0)",
+    },
+    ModelAlias {
         name: "embeddinggemma2",
         aliases: &["embeddinggemma-2", "embedding-gemma-2", "embed"],
         repo: "ggml-org/embeddinggemma-2-GGUF",
@@ -593,7 +600,7 @@ BUILT-IN ALIASES:"
                 println!(
                     "
 SPEC FORMATS:
-  <alias>[:QUANT]          Built-in alias (e.g. e2b, e4b, 12b, 26b-a4b, embeddinggemma2)
+  <alias>[:QUANT]          Built-in alias (e.g. e2b, e4b, 12b, 26b-a4b, 31b, embeddinggemma2)
   org/repo                 Download best GGUF (prefers Q4_K_M, Q4_0, Q8_0)
   org/repo:Q4_K_M          Filter GGUF filename by quantization substring
   org/repo/file.gguf       Download a specific GGUF file
@@ -756,6 +763,20 @@ mod tests {
             Some(ModelSpec::Hf {
                 repo: "ggml-org/gemma-4-26B-A4B-it-GGUF".into(),
                 filter: Some("Q4_0".into()),
+            })
+        );
+        assert_eq!(
+            parse_model_spec("31b"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/gemma-4-31B-it-GGUF".into(),
+                filter: Some("Q4_0".into()),
+            })
+        );
+        assert_eq!(
+            parse_model_spec("gemma-4-31b:Q8_0"),
+            Some(ModelSpec::Hf {
+                repo: "ggml-org/gemma-4-31B-it-GGUF".into(),
+                filter: Some("Q8_0".into()),
             })
         );
         assert_eq!(

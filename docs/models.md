@@ -6,9 +6,10 @@
 - [`google/gemma-4-E4B-it`](https://huggingface.co/google/gemma-4-E4B-it) — Edge-optimized 4B effective-parameter dense multimodal model (Text + Vision + Audio)
 - [`google/gemma-4-12B-it`](https://huggingface.co/google/gemma-4-12B-it) — 12B dense encoder-free unified multimodal model (Text + Unified Vision + Raw-Waveform Audio)
 - [`google/gemma-4-26B-A4B-it`](https://huggingface.co/google/gemma-4-26B-A4B-it) — Sparse Mixture-of-Experts model (26B total / ~4B active parameters, Text + Vision)
+- [`google/gemma-4-31B-it`](https://huggingface.co/google/gemma-4-31B-it) — 31B flagship dense multimodal model (60 layers, Text + Standardized Vision)
 - [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) — 740M bidirectional multimodal embedding model (Text + Vision + Audio → 768-d Matryoshka vector space)
 
-`E2B`, `E4B`, and `26B-A4B` share `Gemma4ForConditionalGeneration`, `12B` uses `Gemma4UnifiedForConditionalGeneration` (same text decoder with encoder-free unified vision and raw-waveform audio embedders), and `EmbeddingGemma2Model` reuses the exact same Gemma 4 vision/audio towers and transformer block structure with bidirectional attention, projection-only PLE, and a final `embedding_projection` head.
+`E2B`, `E4B`, `26B-A4B`, and `31B` share `Gemma4ForConditionalGeneration`, `12B` uses `Gemma4UnifiedForConditionalGeneration` (same text decoder with encoder-free unified vision and raw-waveform audio embedders), and `EmbeddingGemma2Model` reuses the exact same Gemma 4 vision/audio towers and transformer block structure with bidirectional attention, projection-only PLE, and a final `embedding_projection` head.
 
 ---
 
@@ -16,31 +17,31 @@
 
 ### Text Decoder (`text_config`)
 
-| Parameter | `gemma-4-E2B-it` | `gemma-4-E4B-it` | `gemma-4-12B-it` | `gemma-4-26B-A4B-it` |
-|---|---|---|---|---|
-| `hidden_size` | `1536` | `2560` | `3840` | `2816` |
-| `intermediate_size` | `6144` | `10240` | `15360` | `2112` (dense branch) |
-| `num_hidden_layers` | `35` | `42` | `48` | `30` |
-| Attention pattern (`sliding : full`) | `4 : 1` (7 full layers) | `5 : 1` (7 full layers) | `5 : 1` (8 full layers) | `5 : 1` (5 full layers) |
-| `num_attention_heads` | `8` | `8` | `16` | `16` |
-| `num_key_value_heads` (sliding) | `1` (MQA) | `2` (GQA) | `8` (GQA) | `8` (GQA) |
-| `num_global_key_value_heads` (full) | `1` (inherited) | `2` (inherited) | `1` (MQA) | `2` |
-| `head_dim` (sliding) / `global_head_dim` (full) | `256` / `512` | `256` / `512` | `256` / `512` | `256` / `512` |
-| `sliding_window` | `512` | `512` | `1024` | `1024` |
-| `max_position_embeddings` | `131,072` | `131,072` | `262,144` | `262,144` |
-| `attention_k_eq_v` (on full layers) | `false` | `false` | `true` | `true` |
-| `num_kv_shared_layers` | `20` (layers 15–34) | `18` (layers 24–41) | `0` | `0` |
-| `use_double_wide_mlp` (on KV-shared layers) | `true` (`12288`) | `false` | `false` | `false` |
-| `hidden_size_per_layer_input` (PLE) | `256` | `256` | `0` (disabled) | `0` (disabled) |
-| `enable_moe_block` | `false` | `false` | `false` | `true` |
-| `num_experts` / `top_k_experts` / `moe_intermediate_size` | `—` | `—` | `—` | `128` / `8` / `704` |
-| `use_bidirectional_attention` | `null` (causal) | `null` (causal) | `"vision"` | `"vision"` |
-| `final_logit_softcapping` | `30.0` | `30.0` | `30.0` | `30.0` |
-| `vocab_size` / `tie_word_embeddings` | `262,144` / `true` | `262,144` / `true` | `262,144` / `true` | `262,144` / `true` |
+| Parameter | `gemma-4-E2B-it` | `gemma-4-E4B-it` | `gemma-4-12B-it` | `gemma-4-26B-A4B-it` | `gemma-4-31B-it` |
+|---|---|---|---|---|---|
+| `hidden_size` | `1536` | `2560` | `3840` | `2816` | `5376` |
+| `intermediate_size` | `6144` | `10240` | `15360` | `2112` (dense branch) | `21504` |
+| `num_hidden_layers` | `35` | `42` | `48` | `30` | `60` |
+| Attention pattern (`sliding : full`) | `4 : 1` (7 full layers) | `5 : 1` (7 full layers) | `5 : 1` (8 full layers) | `5 : 1` (5 full layers) | `5 : 1` (10 full layers) |
+| `num_attention_heads` | `8` | `8` | `16` | `16` | `32` |
+| `num_key_value_heads` (sliding) | `1` (MQA) | `2` (GQA) | `8` (GQA) | `8` (GQA) | `16` (GQA) |
+| `num_global_key_value_heads` (full) | `1` (inherited) | `2` (inherited) | `1` (MQA) | `2` | `4` |
+| `head_dim` (sliding) / `global_head_dim` (full) | `256` / `512` | `256` / `512` | `256` / `512` | `256` / `512` | `256` / `512` |
+| `sliding_window` | `512` | `512` | `1024` | `1024` | `1024` |
+| `max_position_embeddings` | `131,072` | `131,072` | `262,144` | `262,144` | `262,144` |
+| `attention_k_eq_v` (on full layers) | `false` | `false` | `true` | `true` | `true` |
+| `num_kv_shared_layers` | `20` (layers 15–34) | `18` (layers 24–41) | `0` | `0` | `0` |
+| `use_double_wide_mlp` (on KV-shared layers) | `true` (`12288`) | `false` | `false` | `false` | `false` |
+| `hidden_size_per_layer_input` (PLE) | `256` | `256` | `0` (disabled) | `0` (disabled) | `0` (disabled) |
+| `enable_moe_block` | `false` | `false` | `false` | `true` | `false` |
+| `num_experts` / `top_k_experts` / `moe_intermediate_size` | `—` | `—` | `—` | `128` / `8` / `704` | `—` |
+| `use_bidirectional_attention` | `null` (causal) | `null` (causal) | `"vision"` | `"vision"` | `"vision"` |
+| `final_logit_softcapping` | `30.0` | `30.0` | `30.0` | `30.0` | `30.0` |
+| `vocab_size` / `tie_word_embeddings` | `262,144` / `true` | `262,144` / `true` | `262,144` / `true` | `262,144` / `true` | `262,144` / `true` |
 
 ### Multimodal Towers & Special Tokens
 
-| Component | `gemma-4-E2B-it` & `gemma-4-E4B-it` | `gemma-4-12B-it` (Unified) | `gemma-4-26B-A4B-it` |
+| Component | `gemma-4-E2B-it` & `gemma-4-E4B-it` | `gemma-4-12B-it` (Unified) | `gemma-4-26B-A4B-it` & `gemma-4-31B-it` |
 |---|---|---|---|
 | Vision | Vision Tower (patch 16, pool 3×3, 280 default soft tokens) | Encoder-free `Gemma4UnifiedVisionEmbedder` (merged `48×48×3` patches, `mm_embed_dim=3840`, `mm_posemb_size=1120`, GGUF `gemma4uv`) | Vision Tower (`hidden=1152`, 27 layers, 16 heads, `head_dim=72`, `standardize=true`) |
 | Audio | Conformer Audio Tower (`hidden=1024`, 12 layers, 8 heads, Mel 128) | Encoder-free `Gemma4UnifiedMultimodalEmbedder` (raw 16 kHz waveform frames, `640` samples = 40 ms/token, GGUF `gemma4ua`) | `null` (disabled) |
@@ -144,6 +145,6 @@ Based on the Universal Speech Model (USM) Conformer:
 
 ## 6. Gemma 4 MTP Speculative Drafter (`gemma4-assistant`)
 
-Optional companion GGUF models (`--mtp <PATH>`) provide a lightweight Multi-Token Prediction (MTP) drafter that works across `E2B`, `E4B`, and `26B-A4B`:
+Optional companion GGUF models (`--mtp <PATH>`) provide a lightweight Multi-Token Prediction (MTP) drafter that works across `E2B`, `E4B`, `12B`, `26B-A4B`, and `31B`:
 - Takes the target model's post-norm hidden state $h_t$ concatenated with the next token's embedding $e_{t+1}$, projects them through `mtp_proj`, runs the lightweight drafter block(s), and projects via the shared `lm_head` to propose `K` draft tokens (`--mtp-steps`, default `4`).
 - The target model verifies all `K + 1` tokens in a single parallel forward pass (`m = K + 1` GEMM), accepting the exact greedy-matching prefix and rolling back the KV cache on the first mismatch — guaranteeing **100% lossless** output identical to standard autoregressive decoding.

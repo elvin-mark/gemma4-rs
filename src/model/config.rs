@@ -877,4 +877,79 @@ mod tests {
         assert_eq!(ac.hidden_size, 640);
         assert_eq!(ac.output_proj_dims, 640);
     }
+
+    #[test]
+    fn parses_gemma4_31b_dense_config() {
+        let json = r#"{
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "model_type": "gemma4",
+            "audio_config": null,
+            "boi_token_id": 255999,
+            "eoi_token_id": 258882,
+            "image_token_id": 258880,
+            "eos_token_id": [1, 106],
+            "tie_word_embeddings": true,
+            "text_config": {
+                "model_type": "gemma4_text",
+                "hidden_size": 5376,
+                "intermediate_size": 21504,
+                "num_hidden_layers": 60,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 16,
+                "num_global_key_value_heads": 4,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "sliding_window": 1024,
+                "max_position_embeddings": 262144,
+                "attention_k_eq_v": true,
+                "enable_moe_block": false,
+                "hidden_size_per_layer_input": 0,
+                "num_kv_shared_layers": 0,
+                "use_double_wide_mlp": false,
+                "use_bidirectional_attention": "vision",
+                "final_logit_softcapping": 30.0
+            },
+            "vision_config": {
+                "model_type": "gemma4_vision",
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "num_hidden_layers": 27,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 16,
+                "head_dim": 72,
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "position_embedding_size": 10240,
+                "default_output_length": 280,
+                "standardize": true,
+                "use_clipped_linears": false,
+                "rms_norm_eps": 1e-6
+            }
+        }"#;
+        let cfg = Gemma4Config::from_json_str(json).expect("parse gemma4 31b config");
+        let tc = &cfg.text_config;
+        assert_eq!(tc.hidden_size, 5376);
+        assert_eq!(tc.intermediate_size, 21504);
+        assert_eq!(tc.num_hidden_layers, 60);
+        assert_eq!(tc.num_attention_heads, 32);
+        assert_eq!(tc.num_key_value_heads, 16);
+        assert_eq!(tc.num_global_key_value_heads, Some(4));
+        assert!(tc.attention_k_eq_v);
+        assert!(!tc.enable_moe_block);
+        assert_eq!(tc.hidden_size_per_layer_input, 0);
+        assert_eq!(tc.num_kv_shared_layers, 0);
+        assert_eq!(tc.use_bidirectional_attention.as_deref(), Some("vision"));
+        assert_eq!(tc.layer_num_kv_heads(0), 16); // sliding
+        assert_eq!(tc.layer_num_kv_heads(5), 4); // full
+        assert_eq!(tc.layer_head_dim(0), 256);
+        assert_eq!(tc.layer_head_dim(5), 512);
+
+        let vc = cfg.vision_config.expect("vision_config");
+        assert!(!vc.is_unified);
+        assert!(vc.standardize);
+        assert!(!vc.use_clipped_linears);
+        assert_eq!(vc.hidden_size, 1152);
+        assert_eq!(vc.num_hidden_layers, 27);
+        assert!(cfg.audio_config.is_none());
+    }
 }
