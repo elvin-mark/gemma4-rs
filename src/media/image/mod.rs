@@ -217,6 +217,67 @@ pub fn preprocess_image(
     })
 }
 
+/// Preprocess an RGB image for Gemma 4 Unified (encoder-free, e.g. `gemma-4-12B-it`).
+///
+/// Resizes with the same aspect-ratio-preserving budget (`patch_size`, `pooling_kernel_size`,
+/// `max_soft_tokens`), then directly extracts merged patches of size
+/// `model_patch_size = patch_size * pooling_kernel_size` (e.g. `48x48x3 = 6912`) in HWC `[0, 1]`
+/// order with merged `(x, y)` coordinates, padded to `max_soft_tokens` with `(-1, -1)`.
+pub fn preprocess_image_unified(
+    img: &RgbImage,
+    patch_size: usize,
+    pooling_kernel_size: usize,
+    max_soft_tokens: usize,
+) -> Result<ProcessedImage> {
+    let max_teacher_patches = max_soft_tokens * pooling_kernel_size * pooling_kernel_size;
+    let (target_h, target_w) = get_aspect_ratio_preserving_size(
+        img.height,
+        img.width,
+        patch_size,
+        max_teacher_patches,
+        pooling_kernel_size,
+    )?;
+    let resized = resize_bicubic(img, target_h, target_w);
+
+    let model_patch = patch_size * pooling_kernel_size;
+    let ph = target_h / model_patch;
+    let pw = target_w / model_patch;
+    let num_soft_tokens = ph * pw;
+    let patch_dim = model_patch * model_patch * 3;
+
+    let mut pixel_values = vec![0.0f32; max_soft_tokens * patch_dim];
+    let mut image_position_ids = vec![-1i32; max_soft_tokens * 2];
+
+    for py in 0..ph {
+        for px in 0..pw {
+            let p_idx = py * pw + px;
+            image_position_ids[p_idx * 2] = px as i32;
+            image_position_ids[p_idx * 2 + 1] = py as i32;
+            let dst = &mut pixel_values[p_idx * patch_dim..(p_idx + 1) * patch_dim];
+            // Matches Gemma4UnifiedImageProcessor patches_merge: [ph, pw, model_patch, model_patch, C]
+            for dy in 0..model_patch {
+                for dx in 0..model_patch {
+                    let y = py * model_patch + dy;
+                    let x = px * model_patch + dx;
+                    let src = (y * target_w + x) * 3;
+                    let off = (dy * model_patch + dx) * 3;
+                    dst[off] = resized.data[src] as f32 / 255.0;
+                    dst[off + 1] = resized.data[src + 1] as f32 / 255.0;
+                    dst[off + 2] = resized.data[src + 2] as f32 / 255.0;
+                }
+            }
+        }
+    }
+
+    Ok(ProcessedImage {
+        pixel_values,
+        image_position_ids,
+        max_patches: max_soft_tokens,
+        patch_dim,
+        num_soft_tokens,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +362,38 @@ mod tests {
             buf[idx] ^= ((rng >> 24) as u8).max(1);
             let _ = RgbImage::decode_bytes(&buf);
         }
+    }
+
+    #[test]
+    fn preprocess_image_unified_merges_patches_and_pads() {
+        // 96x48 image with patch_size=16, pooling_kernel_size=3 -> model_patch_size=48
+        // Produces 2x1 = 2 valid soft tokens, padded to max_soft_tokens=4.
+        let mut data = vec![0u8; 48 * 96 * 3];
+        for y in 0..48 {
+            for x in 0..96 {
+                let off = (y * 96 + x) * 3;
+                data[off] = if x < 48 { 255 } else { 0 };
+                data[off + 1] = if x >= 48 { 255 } else { 0 };
+                data[off + 2] = 0;
+            }
+        }
+        let img = RgbImage {
+            width: 96,
+            height: 48,
+            data,
+        };
+        let proc = preprocess_image_unified(&img, 16, 3, 4).unwrap();
+        assert_eq!(proc.num_soft_tokens, 2);
+        assert_eq!(proc.max_patches, 4);
+        assert_eq!(proc.patch_dim, 48 * 48 * 3);
+        assert_eq!(proc.pixel_values.len(), 4 * 48 * 48 * 3);
+        assert_eq!(proc.image_position_ids, vec![0, 0, 1, 0, -1, -1, -1, -1]);
+        // Patch 0 is red ([1, 0, 0]), Patch 1 is green ([0, 1, 0]), Patch 2 is zero-padded
+        assert!((proc.pixel_values[0] - 1.0).abs() < 1e-6);
+        assert_eq!(proc.pixel_values[1], 0.0);
+        let p1 = proc.patch_dim;
+        assert_eq!(proc.pixel_values[p1], 0.0);
+        assert!((proc.pixel_values[p1 + 1] - 1.0).abs() < 1e-6);
+        assert_eq!(proc.pixel_values[2 * proc.patch_dim], 0.0);
     }
 }

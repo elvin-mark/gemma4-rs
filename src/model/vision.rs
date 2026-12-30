@@ -419,6 +419,7 @@ impl Gemma4VisionModel {
             use_clipped_linears: false,
             standardize,
             default_output_length,
+            is_unified: false,
         };
 
         Ok(Self {
@@ -699,6 +700,279 @@ fn apply_2d_rope_inplace(
     }
 }
 
+/// Encoder-free unified vision embedder (`Gemma4UnifiedVisionEmbedder`, e.g. `gemma-4-12B-it`).
+///
+/// Pipeline: `raw_patches -> LN1 -> Dense -> LN2 -> +factorized_2d_posemb -> LN3`,
+/// followed by `MultimodalEmbedder` (`RMSNorm(no_scale) -> Linear`).
+pub struct Gemma4UnifiedVisionEmbedder {
+    pub config: Gemma4VisionConfig,
+    patch_ln1_w: Vec<f32>,
+    patch_ln1_b: Vec<f32>,
+    patch_dense: WeightMatrix,
+    patch_dense_bias: Vec<f32>,
+    patch_ln2_w: Vec<f32>,
+    patch_ln2_b: Vec<f32>,
+    pos_embedding: Vec<f32>,
+    pos_embedding_size: usize,
+    /// `false` for SafeTensors `[pos_size, 2, mm_embed_dim]`, `true` for GGUF `[2, pos_size, mm_embed_dim]`.
+    pos_axis_first: bool,
+    pos_norm_w: Vec<f32>,
+    pos_norm_b: Vec<f32>,
+    /// `false` for SafeTensors (HWC patch layout), `true` for llama.cpp GGUF mmproj (CHW patch layout).
+    chw_input: bool,
+}
+
+impl Gemma4UnifiedVisionEmbedder {
+    pub fn load(
+        st: &SafeTensors,
+        prefix: &str,
+        config: Gemma4VisionConfig,
+        backend: &Backend,
+    ) -> Result<Self> {
+        let patch_ln1_w = st.load_f32(&format!("{prefix}.patch_ln1.weight"))?.1;
+        let patch_ln1_b = st.load_f32(&format!("{prefix}.patch_ln1.bias"))?.1;
+        let (pd_shape, pd_w) = st.load_f32(&format!("{prefix}.patch_dense.weight"))?;
+        let patch_dense = WeightMatrix::new(pd_shape[0], pd_shape[1], pd_w, backend)?;
+        let patch_dense_bias = st.load_f32(&format!("{prefix}.patch_dense.bias"))?.1;
+        let patch_ln2_w = st.load_f32(&format!("{prefix}.patch_ln2.weight"))?.1;
+        let patch_ln2_b = st.load_f32(&format!("{prefix}.patch_ln2.bias"))?.1;
+        let (pos_shape, pos_embedding) = st.load_f32(&format!("{prefix}.pos_embedding"))?;
+        let pos_embedding_size = pos_shape[0];
+        let pos_norm_w = st.load_f32(&format!("{prefix}.pos_norm.weight"))?.1;
+        let pos_norm_b = st.load_f32(&format!("{prefix}.pos_norm.bias"))?.1;
+
+        Ok(Self {
+            config,
+            patch_ln1_w,
+            patch_ln1_b,
+            patch_dense,
+            patch_dense_bias,
+            patch_ln2_w,
+            patch_ln2_b,
+            pos_embedding,
+            pos_embedding_size,
+            pos_axis_first: false,
+            pos_norm_w,
+            pos_norm_b,
+            chw_input: false,
+        })
+    }
+
+    pub fn load_gguf(gguf: &GgufFile, backend: &Backend) -> Result<Self> {
+        let patch_ln1_w = gguf.load_f32("v.patch_norm.1.weight")?.1;
+        let patch_ln1_b = gguf.load_f32("v.patch_norm.1.bias")?.1;
+        let (pd_info, pd_raw) = gguf.tensor_shared("v.patch_embd.weight")?;
+        let patch_dim = pd_info.dims[0];
+        let mm_embed_dim = pd_info.dims[1];
+        let patch_dense = WeightMatrix::from_shared_quantized(
+            mm_embed_dim,
+            patch_dim,
+            pd_info.ggml_type,
+            pd_raw,
+            backend,
+        )?;
+        let patch_dense_bias = gguf.load_f32("v.patch_embd.bias")?.1;
+        let patch_ln2_w = gguf.load_f32("v.patch_norm.2.weight")?.1;
+        let patch_ln2_b = gguf.load_f32("v.patch_norm.2.bias")?.1;
+        let (pos_dims, pos_embedding) = gguf.load_f32("v.position_embd.weight")?;
+        // GGUF dims: [mm_embed_dim, mm_posemb_size, 2] -> row-major [2, mm_posemb_size, mm_embed_dim]
+        let pos_embedding_size = pos_dims.get(1).copied().unwrap_or(1120);
+        let pos_norm_w = gguf.load_f32("v.patch_norm.3.weight")?.1;
+        let pos_norm_b = gguf.load_f32("v.patch_norm.3.bias")?.1;
+
+        let model_patch_size = ((patch_dim / 3) as f64).sqrt().round() as usize;
+        let pooling_kernel_size = gguf
+            .get_meta("clip.vision.spatial_merge_size")
+            .and_then(|v| v.as_usize())
+            .filter(|&k| k > 0 && model_patch_size.is_multiple_of(k))
+            .unwrap_or_else(|| {
+                if model_patch_size.is_multiple_of(3) {
+                    3
+                } else {
+                    1
+                }
+            });
+        let patch_size = model_patch_size / pooling_kernel_size;
+        let rms_norm_eps = gguf
+            .get_meta("clip.vision.attention.layer_norm_epsilon")
+            .and_then(|v| v.as_f32())
+            .unwrap_or(1e-6);
+
+        let config = Gemma4VisionConfig {
+            hidden_size: mm_embed_dim,
+            intermediate_size: 0,
+            num_hidden_layers: 0,
+            num_attention_heads: 0,
+            num_key_value_heads: 0,
+            head_dim: 0,
+            hidden_activation: "gelu_pytorch_tanh".to_string(),
+            rms_norm_eps,
+            rope_theta: 100.0,
+            pooling_kernel_size,
+            patch_size,
+            position_embedding_size: pos_embedding_size,
+            use_clipped_linears: false,
+            standardize: false,
+            default_output_length: 280,
+            is_unified: true,
+        };
+
+        Ok(Self {
+            config,
+            patch_ln1_w,
+            patch_ln1_b,
+            patch_dense,
+            patch_dense_bias,
+            patch_ln2_w,
+            patch_ln2_b,
+            pos_embedding,
+            pos_embedding_size,
+            pos_axis_first: true,
+            pos_norm_w,
+            pos_norm_b,
+            chw_input: true,
+        })
+    }
+
+    /// Encode merged image patches `[max_patches, model_patch_size^2 * 3]` (HWC in `[0, 1]`)
+    /// with 2D `(x, y)` coordinates (`(-1, -1)` for padding).
+    /// Returns `(hidden_states [num_valid, mm_embed_dim], num_valid)`.
+    pub fn forward(
+        &self,
+        pixel_values: &[f32],
+        image_position_ids: &[i32],
+        max_patches: usize,
+        backend: &Backend,
+    ) -> (Vec<f32>, usize) {
+        let patch_dim = self.patch_dense.in_features;
+        let d = self.patch_dense.out_features;
+        let p = ((patch_dim / 3) as f64).sqrt().round() as usize;
+
+        let mut valid_indices = Vec::with_capacity(max_patches);
+        for i in 0..max_patches {
+            let px = image_position_ids[i * 2];
+            let py = image_position_ids[i * 2 + 1];
+            if px != -1 && py != -1 {
+                valid_indices.push((i, px.max(0) as usize, py.max(0) as usize));
+            }
+        }
+        let num_valid = valid_indices.len();
+        if num_valid == 0 {
+            return (Vec::new(), 0);
+        }
+
+        // Gather valid patches, permuting HWC -> CHW when loaded from llama.cpp GGUF mmproj.
+        let mut patches = vec![0.0f32; num_valid * patch_dim];
+        for (out_idx, &(src_idx, _, _)) in valid_indices.iter().enumerate() {
+            let src = &pixel_values[src_idx * patch_dim..(src_idx + 1) * patch_dim];
+            let dst = &mut patches[out_idx * patch_dim..(out_idx + 1) * patch_dim];
+            if self.chw_input {
+                let plane = p * p;
+                for row in 0..p {
+                    for col in 0..p {
+                        let hwc = (row * p + col) * 3;
+                        let pos = row * p + col;
+                        dst[pos] = src[hwc];
+                        dst[plane + pos] = src[hwc + 1];
+                        dst[2 * plane + pos] = src[hwc + 2];
+                    }
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+
+        // PyTorch nn.LayerNorm default eps = 1e-5
+        const LN_EPS: f32 = 1e-5;
+
+        // Step 1: LN1 -> Dense -> LN2
+        let ln1 = layernorm_with_bias(
+            &patches,
+            &self.patch_ln1_w,
+            &self.patch_ln1_b,
+            num_valid,
+            patch_dim,
+            LN_EPS,
+        );
+        let dense = backend.linear(
+            &ln1,
+            &self.patch_dense,
+            Some(&self.patch_dense_bias),
+            num_valid,
+        );
+        let mut h = layernorm_with_bias(
+            &dense,
+            &self.patch_ln2_w,
+            &self.patch_ln2_b,
+            num_valid,
+            d,
+            LN_EPS,
+        );
+
+        // Step 2: Add factorized 2D positional embeddings + pos_norm (LN3)
+        let pos_size = self.pos_embedding_size;
+        for (out_idx, &(_, px, py)) in valid_indices.iter().enumerate() {
+            let cx = px.min(pos_size.saturating_sub(1));
+            let cy = py.min(pos_size.saturating_sub(1));
+            let (emb_x, emb_y) = if self.pos_axis_first {
+                // [2, pos_size, d]
+                let ox = cx * d;
+                let oy = (pos_size + cy) * d;
+                (
+                    &self.pos_embedding[ox..ox + d],
+                    &self.pos_embedding[oy..oy + d],
+                )
+            } else {
+                // [pos_size, 2, d]
+                let ox = (cx * 2) * d;
+                let oy = (cy * 2 + 1) * d;
+                (
+                    &self.pos_embedding[ox..ox + d],
+                    &self.pos_embedding[oy..oy + d],
+                )
+            };
+            let dst = &mut h[out_idx * d..(out_idx + 1) * d];
+            for j in 0..d {
+                dst[j] += emb_x[j] + emb_y[j];
+            }
+        }
+
+        let out = layernorm_with_bias(&h, &self.pos_norm_w, &self.pos_norm_b, num_valid, d, LN_EPS);
+        (out, num_valid)
+    }
+}
+
+/// Standard PyTorch `nn.LayerNorm` with affine weight and bias.
+fn layernorm_with_bias(
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * dim];
+    let inv_dim = 1.0f64 / dim as f64;
+    for r in 0..rows {
+        let src = &x[r * dim..(r + 1) * dim];
+        let dst = &mut out[r * dim..(r + 1) * dim];
+        let mean: f64 = src.iter().map(|&v| v as f64).sum::<f64>() * inv_dim;
+        let var: f64 = src
+            .iter()
+            .map(|&v| {
+                let diff = v as f64 - mean;
+                diff * diff
+            })
+            .sum::<f64>()
+            * inv_dim;
+        let inv_std = 1.0f64 / (var + eps as f64).sqrt();
+        for i in 0..dim {
+            dst[i] = ((src[i] as f64 - mean) * inv_std) as f32 * weight[i] + bias[i];
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +1012,122 @@ mod tests {
         let norm_y_after: f32 = x[4..8].iter().map(|v| v * v).sum();
         assert!((norm_x_before - norm_x_after).abs() < 1e-5);
         assert!((norm_y_before - norm_y_after).abs() < 1e-5);
+    }
+
+    #[test]
+    fn unified_vision_embedder_hwc_and_chw_match() {
+        let backend = Backend::Cpu { num_threads: 1 };
+        let p = 2usize; // 2x2x3 = 12 patch_dim
+        let patch_dim = p * p * 3;
+        let d = 4usize;
+        let pos_size = 4usize;
+
+        let patch_ln1_w: Vec<f32> = (0..patch_dim).map(|i| 0.8 + 0.05 * i as f32).collect();
+        let patch_ln1_b: Vec<f32> = (0..patch_dim).map(|i| -0.1 + 0.02 * i as f32).collect();
+        let patch_dense_w: Vec<f32> = (0..d * patch_dim)
+            .map(|i| ((i as f32 * 0.37).sin()) * 0.5)
+            .collect();
+        let patch_dense_b = vec![0.1, -0.2, 0.05, 0.3];
+        let patch_ln2_w = vec![1.0, 0.9, 1.1, 0.95];
+        let patch_ln2_b = vec![0.0, 0.05, -0.05, 0.02];
+        let pos_norm_w = vec![1.05, 0.95, 1.0, 0.9];
+        let pos_norm_b = vec![0.01, -0.01, 0.02, -0.02];
+
+        // [pos_size, 2, d] (SafeTensors layout)
+        let pos_st: Vec<f32> = (0..pos_size * 2 * d)
+            .map(|i| ((i as f32 * 0.23).cos()) * 0.2)
+            .collect();
+        // [2, pos_size, d] (GGUF layout)
+        let mut pos_gguf = vec![0.0f32; 2 * pos_size * d];
+        for coord in 0..pos_size {
+            for axis in 0..2 {
+                for j in 0..d {
+                    pos_gguf[(axis * pos_size + coord) * d + j] =
+                        pos_st[(coord * 2 + axis) * d + j];
+                }
+            }
+        }
+
+        // Permute patch_ln1 and patch_dense columns HWC -> CHW (matching llama.cpp converter)
+        let mut perm = vec![0usize; patch_dim];
+        for (i, slot) in perm.iter_mut().enumerate() {
+            let ch = i / (p * p);
+            let row = (i % (p * p)) / p;
+            let col = i % p;
+            *slot = row * p * 3 + col * 3 + ch;
+        }
+        let ln1_w_chw: Vec<f32> = perm.iter().map(|&k| patch_ln1_w[k]).collect();
+        let ln1_b_chw: Vec<f32> = perm.iter().map(|&k| patch_ln1_b[k]).collect();
+        let mut dense_w_chw = vec![0.0f32; d * patch_dim];
+        for r in 0..d {
+            for (c, &k) in perm.iter().enumerate() {
+                dense_w_chw[r * patch_dim + c] = patch_dense_w[r * patch_dim + k];
+            }
+        }
+
+        let cfg = Gemma4VisionConfig {
+            hidden_size: d,
+            intermediate_size: 0,
+            num_hidden_layers: 0,
+            num_attention_heads: 0,
+            num_key_value_heads: 0,
+            head_dim: 0,
+            hidden_activation: "gelu_pytorch_tanh".to_string(),
+            rms_norm_eps: 1e-6,
+            rope_theta: 100.0,
+            pooling_kernel_size: 1,
+            patch_size: p,
+            position_embedding_size: pos_size,
+            use_clipped_linears: false,
+            standardize: false,
+            default_output_length: 4,
+            is_unified: true,
+        };
+
+        let uv_st = Gemma4UnifiedVisionEmbedder {
+            config: cfg.clone(),
+            patch_ln1_w,
+            patch_ln1_b,
+            patch_dense: WeightMatrix::new(d, patch_dim, patch_dense_w, &backend).unwrap(),
+            patch_dense_bias: patch_dense_b.clone(),
+            patch_ln2_w: patch_ln2_w.clone(),
+            patch_ln2_b: patch_ln2_b.clone(),
+            pos_embedding: pos_st,
+            pos_embedding_size: pos_size,
+            pos_axis_first: false,
+            pos_norm_w: pos_norm_w.clone(),
+            pos_norm_b: pos_norm_b.clone(),
+            chw_input: false,
+        };
+        let uv_gguf = Gemma4UnifiedVisionEmbedder {
+            config: cfg,
+            patch_ln1_w: ln1_w_chw,
+            patch_ln1_b: ln1_b_chw,
+            patch_dense: WeightMatrix::new(d, patch_dim, dense_w_chw, &backend).unwrap(),
+            patch_dense_bias: patch_dense_b,
+            patch_ln2_w,
+            patch_ln2_b,
+            pos_embedding: pos_gguf,
+            pos_embedding_size: pos_size,
+            pos_axis_first: true,
+            pos_norm_w,
+            pos_norm_b,
+            chw_input: true,
+        };
+
+        // 2 valid patches + 1 padding patch (-1, -1)
+        let mut pixels = vec![0.0f32; 3 * patch_dim];
+        for (i, v) in pixels[..2 * patch_dim].iter_mut().enumerate() {
+            *v = (i as f32 + 1.0) / (2 * patch_dim) as f32;
+        }
+        let pos_ids = vec![0, 0, 1, 2, -1, -1];
+
+        let (out_st, n_st) = uv_st.forward(&pixels, &pos_ids, 3, &backend);
+        let (out_gguf, n_gguf) = uv_gguf.forward(&pixels, &pos_ids, 3, &backend);
+        assert_eq!(n_st, 2);
+        assert_eq!(n_gguf, 2);
+        for (a, b) in out_st.iter().zip(out_gguf.iter()) {
+            assert!((a - b).abs() < 1e-5, "HWC vs CHW mismatch: {a} vs {b}");
+        }
     }
 }

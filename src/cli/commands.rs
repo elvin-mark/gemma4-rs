@@ -7,12 +7,12 @@ use std::time::Instant;
 use crate::backend::{Backend, DevicePreference};
 use crate::error::{Error, Result};
 use crate::formats::json::JsonValue;
-use crate::media::{
-    extract_audio_features, load_wav_16khz, preprocess_image, ProcessedAudio, ProcessedImage,
-    RgbImage,
-};
+use crate::media::{load_wav_16khz, ProcessedAudio, ProcessedImage, RgbImage};
 use crate::model::constrained::{CompiledSchema, ConstrainedDecoder, ResponseFormat, VocabIndex};
-use crate::model::{expand_multimodal_tokens, Gemma4Model, SamplingParams};
+use crate::model::{
+    expand_multimodal_tokens, extract_audio_for_config, preprocess_image_for_config, Gemma4Model,
+    SamplingParams,
+};
 use crate::server;
 use crate::tokenizer::format_chat_prompt;
 
@@ -211,10 +211,9 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
             .as_ref()
             .ok_or_else(|| Error::Model("model has no vision tower".into()))?;
         let rgb = RgbImage::load_file(p)?;
-        images.push(preprocess_image(
+        images.push(preprocess_image_for_config(
             &rgb,
-            vc.patch_size,
-            vc.pooling_kernel_size,
+            vc,
             image_tokens.unwrap_or(vc.default_output_length),
         )?);
     }
@@ -227,10 +226,7 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
             .as_ref()
             .ok_or_else(|| Error::Model("model has no audio tower".into()))?;
         let wav = load_wav_16khz(p)?;
-        audios.push(extract_audio_features(
-            &wav,
-            ac.subsampling_conv_channels[0],
-        ));
+        audios.push(extract_audio_for_config(&wav, ac));
     }
 
     let formatted_prompt = if raw_prompt {
@@ -464,10 +460,9 @@ pub(super) fn cmd_embed(args: &[String]) -> Result<()> {
             .as_ref()
             .ok_or_else(|| Error::Model("model has no vision tower".into()))?;
         let rgb = RgbImage::load_file(p)?;
-        images.push(preprocess_image(
+        images.push(preprocess_image_for_config(
             &rgb,
-            vc.patch_size,
-            vc.pooling_kernel_size,
+            vc,
             image_tokens.unwrap_or(vc.default_output_length),
         )?);
     }
@@ -480,10 +475,7 @@ pub(super) fn cmd_embed(args: &[String]) -> Result<()> {
             .as_ref()
             .ok_or_else(|| Error::Model("model has no audio tower".into()))?;
         let wav = load_wav_16khz(p)?;
-        audios.push(extract_audio_features(
-            &wav,
-            ac.subsampling_conv_channels[0],
-        ));
+        audios.push(extract_audio_for_config(&wav, ac));
     }
 
     let mut content = String::new();

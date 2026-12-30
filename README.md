@@ -7,6 +7,7 @@
 A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 4** models and **EmbeddingGemma 2**:
 - `google/gemma-4-E2B-it` (Dense + PLE + KV Sharing + Double-Wide MLP + Vision + Audio)
 - `google/gemma-4-E4B-it` (Dense + PLE + KV Sharing + Vision + Audio)
+- `google/gemma-4-12B-it` (Dense + `attention_k_eq_v` + Vision Bidirectional Attention + Encoder-Free Unified Vision & Raw-Waveform Audio)
 - `google/gemma-4-26B-A4B-it` (Sparse MoE + Parallel Dense MLP + `attention_k_eq_v` + Vision Bidirectional Attention + Vision Standardization)
 - `google/embeddinggemma-2` (Bidirectional Multimodal Encoder + Symmetric SWA + Projection-Only PLE + 768-d Matryoshka Embeddings for Text, Image, and Audio)
 
@@ -24,7 +25,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
     - **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` (and macOS MoltenVK `libvulkan.1.dylib`/`libMoltenVK.dylib`) FFI with custom GLSL → SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`, `geglu`, `gqa_attn`, `gqa_attn_reduce`), persistent `F16`/`Q8_0` GPU KV cache + **FlashDecoding Split-KV GQA attention**, and `DEVICE_LOCAL` VRAM staging for discrete GPUs
 - **Full Gemma 4 & EmbeddingGemma 2 fidelity**:
   - Per-Layer Embeddings (both token+projection PLE for E2B/E4B and projection-only PLE for EmbeddingGemma 2), cross-layer KV sharing, interleaved sliding-window (causal & symmetric bidirectional) & full attention, proportional & default RoPE, Q/K/V RMSNorm, `attention_k_eq_v`, double-wide MLP, Top-K MoE router & experts, `layer_scalar`, final logit softcapping, and **lossless MTP speculative decoding** (`--mtp`)
-  - Full **Vision Tower** (2D axial RoPE, clippable linears, 4D CHW `mmproj` support, padding-patch compaction, spatial average pooling, optional standardization, `embed_vision`) and **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`)
+  - Full **Vision Tower** (2D axial RoPE, clippable linears, 4D CHW `mmproj` support, padding-patch compaction, spatial average pooling, optional standardization, `embed_vision`), **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`), and **Encoder-Free Unified Multimodal Embedders** (`gemma4uv` merged `48×48×3` pixel patches + `LN → Dense → LN → +2D PosEmb → LN → RMSNorm → Linear`, `gemma4ua` raw 16 kHz waveform frames → `RMSNorm → Linear` for `gemma-4-12B-it`)
 - **CLI (`generate`, `embed`, `chat`, `serve`, `bench`, `pull`, `update`, `verify`), Interactive REPL Chat, and OpenAI / `llama-server`-Compatible HTTP Server** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/props`) with full multimodal support (text, images, and audio), **sampling controls** (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`/`repeat_penalty`, `presence_penalty`, `frequency_penalty`), **structured outputs / JSON Schema constrained decoding** (`response_format`, `--json`, `--json-schema`), **coding-agent compatibility** (`pi`, `OpenCode`, Cline): native Gemma 4 tool calling, `<|think|>` / `reasoning_content` streaming, `stream_options.include_usage`, `stop` sequences, chunked HTTP request decoding, SSE keep-alive heartbeats, and **multi-turn text & multimodal prefix KV-cache reuse**.
 
 ## Project Layout
@@ -56,7 +57,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 
 - [Documentation Index](docs/README.md)
 - [Architecture Deep Dive (with Diagrams)](docs/architecture.md) (multi-model & multi-hardware Mermaid diagrams, unified `DecoderLayer`, `WeightMatrix`, CUDA Graphs)
-- [Gemma 4 & EmbeddingGemma 2 Architectures](docs/models.md) (`E2B`, `E4B`, `26B-A4B`, `EmbeddingGemma 2`, & MTP details)
+- [Gemma 4 & EmbeddingGemma 2 Architectures](docs/models.md) (`E2B`, `E4B`, `12B`, `26B-A4B`, `EmbeddingGemma 2`, & MTP details)
 - [Inference Engine Internals](docs/engine-internals.md) (end-to-end pipeline & module walkthrough)
 - [Performance Engineering](docs/performance.md) (AVX2+FMA+F16C & ARM NEON CPU, CUDA Graphs & coalesced SMEM, Apple Metal, Vulkan shaders, benchmarks)
 
@@ -88,7 +89,7 @@ gemma4 --version
 gemma4 update --check
 
 # Pull a curated ggml-org GGUF model (+ companion mmproj if present) using a short alias
-# Built-in aliases: e2b, e4b, 26b-a4b (Q4_0), embeddinggemma2 (Q8_0)
+# Built-in aliases: e2b, e4b, 12b, 26b-a4b (Q4_0), embeddinggemma2 (Q8_0)
 gemma4 pull e4b
 # Or pull any HuggingFace GGUF repo directly
 gemma4 pull <org>/<repo>:Q4_K_M
@@ -348,6 +349,9 @@ python3 scripts/cross_validate_gguf.py
 
 # Cross-validate quantized multimodal GGUF + mmproj (F32, F16, BF16, Q8_0, Q4_0, Q4_1) on CPU & GPU
 python3 scripts/cross_validate_mmproj.py
+
+# Cross-validate Gemma 4 12B Unified (SafeTensors + GGUF + gemma4uv/gemma4ua mmproj) on CPU & GPU
+python3 scripts/cross_validate_12b.py
 
 # Cross-validate Gemma 4 MTP speculative drafter GGUFs (F32, F16, BF16, Q8_0, Q4_0) & lossless greedy parity
 python3 scripts/cross_validate_mtp.py

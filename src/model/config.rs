@@ -98,6 +98,15 @@ pub struct Gemma4VisionConfig {
     pub use_clipped_linears: bool,
     pub standardize: bool,
     pub default_output_length: usize,
+    /// True for encoder-free unified vision embedders (e.g. `google/gemma-4-12B-it`).
+    pub is_unified: bool,
+}
+
+impl Gemma4VisionConfig {
+    /// Merged patch edge size in pixels (`patch_size * pooling_kernel_size`, e.g. 48 for 12B).
+    pub fn model_patch_size(&self) -> usize {
+        self.patch_size * self.pooling_kernel_size
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +127,10 @@ pub struct Gemma4AudioConfig {
     pub rms_norm_eps: f32,
     pub gradient_clipping: f32,
     pub output_proj_dims: usize,
+    /// True for encoder-free unified raw-waveform audio embedders (e.g. `google/gemma-4-12B-it`).
+    pub is_unified: bool,
+    /// Raw 16 kHz waveform samples per soft token for unified audio (640 = 40 ms).
+    pub audio_samples_per_token: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -340,7 +353,7 @@ impl Gemma4Config {
             final_logit_softcapping,
             use_bidirectional_attention: if is_embedding2 {
                 Some("all".to_string())
-            } else if enable_moe_block {
+            } else if enable_moe_block || attention_k_eq_v {
                 Some("vision".to_string())
             } else {
                 None
@@ -542,22 +555,68 @@ impl Gemma4Config {
             embedding_dim,
         };
 
+        let is_unified_root =
+            root.get("model_type").and_then(|v| v.as_str()) == Some("gemma4_unified");
+
         let vision_config = match root.get("vision_config") {
             Some(vc) if !vc.is_null() => {
-                let hidden_size = get_usize(vc, "hidden_size", 768);
-                let num_attention_heads = get_usize(vc, "num_attention_heads", 12);
-                let head_dim = get_usize(vc, "head_dim", hidden_size / num_attention_heads);
+                let is_unified = is_unified_root
+                    || vc.get("model_type").and_then(|v| v.as_str())
+                        == Some("gemma4_unified_vision");
+                let hidden_size = if is_unified {
+                    vc.get("mm_embed_dim")
+                        .and_then(|v| v.as_usize())
+                        .or_else(|| vc.get("hidden_size").and_then(|v| v.as_usize()))
+                        .unwrap_or(text_config.hidden_size)
+                } else {
+                    get_usize(vc, "hidden_size", 768)
+                };
+                let num_attention_heads = if is_unified {
+                    0
+                } else {
+                    get_usize(vc, "num_attention_heads", 12)
+                };
+                let head_dim = if is_unified {
+                    0
+                } else {
+                    get_usize(vc, "head_dim", hidden_size / num_attention_heads.max(1))
+                };
                 let rope_theta = vc
                     .get("rope_parameters")
                     .and_then(|r| r.get("rope_theta"))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(100.0);
+                let position_embedding_size = if is_unified {
+                    vc.get("mm_posemb_size")
+                        .and_then(|v| v.as_usize())
+                        .or_else(|| vc.get("position_embedding_size").and_then(|v| v.as_usize()))
+                        .unwrap_or(1120)
+                } else {
+                    get_usize(vc, "position_embedding_size", 10_240)
+                };
+                let default_output_length = vc
+                    .get("num_soft_tokens")
+                    .and_then(|v| v.as_usize())
+                    .or_else(|| vc.get("default_output_length").and_then(|v| v.as_usize()))
+                    .unwrap_or(280);
                 Some(Gemma4VisionConfig {
                     hidden_size,
-                    intermediate_size: get_usize(vc, "intermediate_size", 3072),
-                    num_hidden_layers: get_usize(vc, "num_hidden_layers", 16),
+                    intermediate_size: if is_unified {
+                        0
+                    } else {
+                        get_usize(vc, "intermediate_size", 3072)
+                    },
+                    num_hidden_layers: if is_unified {
+                        0
+                    } else {
+                        get_usize(vc, "num_hidden_layers", 16)
+                    },
                     num_attention_heads,
-                    num_key_value_heads: get_usize(vc, "num_key_value_heads", num_attention_heads),
+                    num_key_value_heads: if is_unified {
+                        0
+                    } else {
+                        get_usize(vc, "num_key_value_heads", num_attention_heads)
+                    },
                     head_dim,
                     hidden_activation: vc
                         .get("hidden_activation")
@@ -568,10 +627,11 @@ impl Gemma4Config {
                     rope_theta,
                     pooling_kernel_size: get_usize(vc, "pooling_kernel_size", 3),
                     patch_size: get_usize(vc, "patch_size", 16),
-                    position_embedding_size: get_usize(vc, "position_embedding_size", 10_240),
+                    position_embedding_size,
                     use_clipped_linears: get_bool(vc, "use_clipped_linears", false),
                     standardize: get_bool(vc, "standardize", false),
-                    default_output_length: get_usize(vc, "default_output_length", 280),
+                    default_output_length,
+                    is_unified,
                 })
             }
             _ => None,
@@ -579,6 +639,14 @@ impl Gemma4Config {
 
         let audio_config = match root.get("audio_config") {
             Some(ac) if !ac.is_null() => {
+                let is_unified = is_unified_root
+                    || ac.get("model_type").and_then(|v| v.as_str())
+                        == Some("gemma4_unified_audio");
+                let audio_samples_per_token = ac
+                    .get("audio_samples_per_token")
+                    .or_else(|| ac.get("audio_embed_dim"))
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(640);
                 let channels = ac
                     .get("subsampling_conv_channels")
                     .and_then(|v| v.as_array())
@@ -591,9 +659,24 @@ impl Gemma4Config {
                     })
                     .unwrap_or([128, 32]);
                 Some(Gemma4AudioConfig {
-                    hidden_size: get_usize(ac, "hidden_size", 1024),
-                    num_hidden_layers: get_usize(ac, "num_hidden_layers", 12),
-                    num_attention_heads: get_usize(ac, "num_attention_heads", 8),
+                    hidden_size: if is_unified {
+                        ac.get("hidden_size")
+                            .or_else(|| ac.get("audio_embed_dim"))
+                            .and_then(|v| v.as_usize())
+                            .unwrap_or(audio_samples_per_token)
+                    } else {
+                        get_usize(ac, "hidden_size", 1024)
+                    },
+                    num_hidden_layers: if is_unified {
+                        0
+                    } else {
+                        get_usize(ac, "num_hidden_layers", 12)
+                    },
+                    num_attention_heads: if is_unified {
+                        0
+                    } else {
+                        get_usize(ac, "num_attention_heads", 8)
+                    },
                     hidden_act: ac
                         .get("hidden_act")
                         .and_then(|v| v.as_str())
@@ -614,7 +697,17 @@ impl Gemma4Config {
                     use_clipped_linears: get_bool(ac, "use_clipped_linears", true),
                     rms_norm_eps: get_f32(ac, "rms_norm_eps", 1e-6),
                     gradient_clipping: get_f32(ac, "gradient_clipping", 1.0e10),
-                    output_proj_dims: get_usize(ac, "output_proj_dims", text_config.hidden_size),
+                    output_proj_dims: get_usize(
+                        ac,
+                        "output_proj_dims",
+                        if is_unified {
+                            audio_samples_per_token
+                        } else {
+                            text_config.hidden_size
+                        },
+                    ),
+                    is_unified,
+                    audio_samples_per_token,
                 })
             }
             _ => None,
@@ -705,4 +798,83 @@ fn get_f32(v: &JsonValue, key: &str, default: f32) -> f32 {
 
 fn get_bool(v: &JsonValue, key: &str, default: bool) -> bool {
     v.get(key).and_then(|x| x.as_bool()).unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gemma4_unified_12b_config() {
+        let json = r#"{
+            "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+            "model_type": "gemma4_unified",
+            "boi_token_id": 255999,
+            "eoi_token_id": 258882,
+            "image_token_id": 258880,
+            "boa_token_id": 256000,
+            "eoa_token_index": 258883,
+            "audio_token_id": 258881,
+            "eos_token_id": [1, 106],
+            "tie_word_embeddings": true,
+            "text_config": {
+                "model_type": "gemma4_unified_text",
+                "hidden_size": 3840,
+                "intermediate_size": 15360,
+                "num_hidden_layers": 6,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "num_global_key_value_heads": 1,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "sliding_window": 1024,
+                "attention_k_eq_v": true,
+                "use_bidirectional_attention": "vision",
+                "final_logit_softcapping": 30.0
+            },
+            "vision_config": {
+                "model_type": "gemma4_unified_vision",
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "model_patch_size": 48,
+                "mm_embed_dim": 3840,
+                "mm_posemb_size": 1120,
+                "num_soft_tokens": 280,
+                "output_proj_dims": 3840,
+                "rms_norm_eps": 1e-6
+            },
+            "audio_config": {
+                "model_type": "gemma4_unified_audio",
+                "audio_embed_dim": 640,
+                "audio_samples_per_token": 640,
+                "hidden_size": 640,
+                "output_proj_dims": 640,
+                "rms_norm_eps": 1e-6
+            }
+        }"#;
+        let cfg = Gemma4Config::from_json_str(json).expect("parse gemma4_unified config");
+        assert_eq!(cfg.text_config.hidden_size, 3840);
+        assert!(cfg.text_config.attention_k_eq_v);
+        assert_eq!(cfg.text_config.num_global_key_value_heads, Some(1));
+        assert_eq!(
+            cfg.text_config.use_bidirectional_attention.as_deref(),
+            Some("vision")
+        );
+        assert_eq!(cfg.eoa_token_id, 258883);
+
+        let vc = cfg.vision_config.expect("vision_config");
+        assert!(vc.is_unified);
+        assert_eq!(vc.patch_size, 16);
+        assert_eq!(vc.pooling_kernel_size, 3);
+        assert_eq!(vc.model_patch_size(), 48);
+        assert_eq!(vc.hidden_size, 3840);
+        assert_eq!(vc.position_embedding_size, 1120);
+        assert_eq!(vc.default_output_length, 280);
+
+        let ac = cfg.audio_config.expect("audio_config");
+        assert!(ac.is_unified);
+        assert_eq!(ac.audio_samples_per_token, 640);
+        assert_eq!(ac.hidden_size, 640);
+        assert_eq!(ac.output_proj_dims, 640);
+    }
 }
