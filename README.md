@@ -9,6 +9,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 - `google/gemma-4-E4B-it` (Dense + PLE + KV Sharing + Vision + Audio)
 - `google/gemma-4-12B-it` (Dense + `attention_k_eq_v` + Vision Bidirectional Attention + Encoder-Free Unified Vision & Raw-Waveform Audio)
 - `google/gemma-4-26B-A4B-it` (Sparse MoE + Parallel Dense MLP + `attention_k_eq_v` + Vision Bidirectional Attention + Vision Standardization)
+- `google/gemma-4-31B-it` (Dense 60-layer Flagship + `attention_k_eq_v` + Vision Bidirectional Attention + Vision Standardization)
 - `google/embeddinggemma-2` (Bidirectional Multimodal Encoder + Symmetric SWA + Projection-Only PLE + 768-d Matryoshka Embeddings for Text, Image, and Audio)
 
 ## Architecture & Features
@@ -57,7 +58,7 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
 
 - [Documentation Index](docs/README.md)
 - [Architecture Deep Dive (with Diagrams)](docs/architecture.md) (multi-model & multi-hardware Mermaid diagrams, unified `DecoderLayer`, `WeightMatrix`, CUDA Graphs)
-- [Gemma 4 & EmbeddingGemma 2 Architectures](docs/models.md) (`E2B`, `E4B`, `12B`, `26B-A4B`, `EmbeddingGemma 2`, & MTP details)
+- [Gemma 4 & EmbeddingGemma 2 Architectures](docs/models.md) (`E2B`, `E4B`, `12B`, `26B-A4B`, `31B`, `EmbeddingGemma 2`, & MTP details)
 - [Inference Engine Internals](docs/engine-internals.md) (end-to-end pipeline & module walkthrough)
 - [Performance Engineering](docs/performance.md) (AVX2+FMA+F16C & ARM NEON CPU, CUDA Graphs & coalesced SMEM, Apple Metal, Vulkan shaders, benchmarks)
 
@@ -89,7 +90,7 @@ gemma4 --version
 gemma4 update --check
 
 # Pull a curated ggml-org GGUF model (+ companion mmproj if present) using a short alias
-# Built-in aliases: e2b, e4b, 12b, 26b-a4b (Q4_0), embeddinggemma2 (Q8_0)
+# Built-in aliases: e2b, e4b, 12b, 26b-a4b, 31b (Q4_0), embeddinggemma2 (Q8_0)
 gemma4 pull e4b
 # Or pull any HuggingFace GGUF repo directly
 gemma4 pull <org>/<repo>:Q4_K_M
@@ -217,7 +218,7 @@ Open the repository in VS Code / Cursor and select **Reopen in Container**. The 
   --image-tokens 280 \
   --device auto
 
-# Lossless MTP speculative decoding (works with E2B, E4B, and 26B-A4B)
+# Lossless MTP speculative decoding (works with E2B, E4B, 12B, 26B-A4B, and 31B)
 ./target/release/gemma4 generate \
   --model /path/to/gemma-4-E4B-it-Q4_0.gguf \
   --mtp /path/to/gemma-4-E4B-it-mtp-Q8_0.gguf \
@@ -352,6 +353,9 @@ python3 scripts/cross_validate_mmproj.py
 
 # Cross-validate Gemma 4 12B Unified (SafeTensors + GGUF + gemma4uv/gemma4ua mmproj) on CPU & GPU
 python3 scripts/cross_validate_12b.py
+
+# Cross-validate Gemma 4 31B Dense (SafeTensors + GGUF + gemma4v mmproj) on CPU & GPU
+python3 scripts/cross_validate_31b.py
 
 # Cross-validate Gemma 4 MTP speculative drafter GGUFs (F32, F16, BF16, Q8_0, Q4_0) & lossless greedy parity
 python3 scripts/cross_validate_mtp.py

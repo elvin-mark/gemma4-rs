@@ -62,7 +62,7 @@ USAGE:
   gemma4 verify   --model <DIR> --input-ids <IDS> --out-logits <BIN> [OPTIONS]
 
 COMMON OPTIONS:
-  --model <SPEC>         Local model path, alias (e2b, e4b, 12b, 26b-a4b, embeddinggemma2), or HF repo spec
+  --model <SPEC>         Local model path, alias (e2b, e4b, 12b, 26b-a4b, 31b, embeddinggemma2), or HF repo spec
   --mmproj <SPEC>        Optional multimodal projector GGUF path, alias, or HF repo spec
   --no-mmproj            Skip auto-attaching/downloading companion mmproj for aliases or HF specs
   --mtp <PATH>           Optional Gemma 4 MTP drafter GGUF (gemma4-assistant) for speculative decode
