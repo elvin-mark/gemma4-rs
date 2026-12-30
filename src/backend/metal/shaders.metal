@@ -30,8 +30,10 @@ inline void get_scale_min_k4(int j, device const uchar* q, thread uchar& sc, thr
 inline float apply_act(float g, uint mode) {
     if (mode == 0u) {
         const float c = 0.7978845608028654f;
-        return 0.5f * g * (1.0f + tanh(c * (g + 0.044715f * g * g * g)));
+        float t = clamp(c * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
+        return 0.5f * g * (1.0f + tanh(t));
     }
+    if (g < -80.0f) return 0.0f;
     return g / (1.0f + exp(-g));
 }
 
@@ -515,7 +517,7 @@ kernel void moe_gate_up_geglu_quant(
     device float* Out_act      [[buffer(3)]],
     constant MoeParams& p      [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint2 tid  [[thread_position_in_threadgroup]]
+    uint3 tid  [[thread_position_in_threadgroup]]
 ) {
     uint r = tgid.x * 4u + tid.y;
     uint k_idx = tgid.y;
@@ -610,8 +612,9 @@ kernel void vision_attn_f32(
     device float* O            [[buffer(4)]],
     constant uint4& p          [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid   [[thread_position_in_threadgroup]]
+    uint2 tid2 [[thread_position_in_threadgroup]]
 ) {
+    uint tid = tid2.x;
     uint num_patches = p.x, num_heads = p.y, num_kv_heads = p.z, head_dim = p.w;
     uint qi = tgid.x;
     uint h = tgid.y;
@@ -1763,7 +1766,7 @@ kernel void softcap_inplace_f32(
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid < p.len) {
-        logits[gid] = tanh(logits[gid] / p.scale) * p.scale;
+        logits[gid] = tanh(clamp(logits[gid] / p.scale, -15.0f, 15.0f)) * p.scale;
     }
 }
 
