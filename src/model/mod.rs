@@ -9,8 +9,9 @@ pub mod vision;
 
 pub use generate::{MtpBenchStats, SamplingParams};
 pub use multimodal::{
-    align_prefix_to_media_boundary, expand_multimodal_tokens, hash_processed_audio,
-    hash_processed_image, multimodal_cache_keys, multimodal_common_prefix,
+    align_prefix_to_media_boundary, expand_multimodal_tokens, extract_audio_for_config,
+    hash_processed_audio, hash_processed_image, multimodal_cache_keys, multimodal_common_prefix,
+    preprocess_image_for_config,
 };
 
 use std::path::Path;
@@ -21,16 +22,17 @@ use crate::formats::gguf::GgufFile;
 use crate::formats::safetensors::SafeTensors;
 use crate::media::{ProcessedAudio, ProcessedImage};
 use crate::model::audio::Gemma4AudioModel;
-use crate::model::config::Gemma4Config;
+use crate::model::config::{Gemma4AudioConfig, Gemma4Config};
 use crate::model::mtp::Gemma4MtpDrafter;
 use crate::model::text::{Gemma4TextModel, KvCache, KvCacheType, KvSnapshot};
-use crate::model::vision::{Gemma4VisionModel, MultimodalEmbedder};
+use crate::model::vision::{Gemma4UnifiedVisionEmbedder, Gemma4VisionModel, MultimodalEmbedder};
 
 /// Top-level Gemma 4 Conditional Generation model (Text + Vision + Audio + LM Head + optional MTP).
 pub struct Gemma4Model {
     pub config: Gemma4Config,
     pub language_model: Gemma4TextModel,
     pub vision_tower: Option<Gemma4VisionModel>,
+    pub unified_vision: Option<Gemma4UnifiedVisionEmbedder>,
     pub embed_vision: Option<MultimodalEmbedder>,
     pub audio_tower: Option<Gemma4AudioModel>,
     pub embed_audio: Option<MultimodalEmbedder>,
@@ -80,24 +82,69 @@ impl Gemma4Model {
         let language_model =
             Gemma4TextModel::load(&st, text_prefix, config.text_config.clone(), &backend)?;
 
-        let (vision_tower, embed_vision) = if let Some(vc) = &config.vision_config {
-            let (vt_prefix, ev_prefix) =
-                if st.contains("model.vision_tower.patch_embedder.input_proj.weight") {
-                    (Some("model.vision_tower"), Some("model.embed_vision"))
-                } else if st.contains("vision_tower.patch_embedder.input_proj.weight") {
-                    (Some("vision_tower"), Some("embed_vision"))
-                } else {
-                    (None, None)
-                };
-            if let (Some(vtp), Some(evp)) = (vt_prefix, ev_prefix) {
-                let vt = Gemma4VisionModel::load(&st, vtp, vc.clone(), &backend)?;
-                let ev = MultimodalEmbedder::load(&st, evp, vc.rms_norm_eps, &backend)?;
-                (Some(vt), Some(ev))
+        let (vision_tower, unified_vision, embed_vision) = if let Some(vc) = &config.vision_config {
+            if st.contains("model.vision_embedder.patch_dense.weight") {
+                let uv = Gemma4UnifiedVisionEmbedder::load(
+                    &st,
+                    "model.vision_embedder",
+                    vc.clone(),
+                    &backend,
+                )?;
+                let ev =
+                    MultimodalEmbedder::load(&st, "model.embed_vision", vc.rms_norm_eps, &backend)?;
+                (None, Some(uv), Some(ev))
+            } else if st.contains("vision_embedder.patch_dense.weight") {
+                let uv = Gemma4UnifiedVisionEmbedder::load(
+                    &st,
+                    "vision_embedder",
+                    vc.clone(),
+                    &backend,
+                )?;
+                let ev = MultimodalEmbedder::load(&st, "embed_vision", vc.rms_norm_eps, &backend)?;
+                (None, Some(uv), Some(ev))
+            } else if st.contains("model.embed_vision.patch_dense.weight") {
+                let uv = Gemma4UnifiedVisionEmbedder::load(
+                    &st,
+                    "model.embed_vision",
+                    vc.clone(),
+                    &backend,
+                )?;
+                let ev = MultimodalEmbedder::load(
+                    &st,
+                    "model.embed_vision.multimodal_embedder",
+                    vc.rms_norm_eps,
+                    &backend,
+                )?;
+                (None, Some(uv), Some(ev))
+            } else if st.contains("embed_vision.patch_dense.weight") {
+                let uv =
+                    Gemma4UnifiedVisionEmbedder::load(&st, "embed_vision", vc.clone(), &backend)?;
+                let ev = MultimodalEmbedder::load(
+                    &st,
+                    "embed_vision.multimodal_embedder",
+                    vc.rms_norm_eps,
+                    &backend,
+                )?;
+                (None, Some(uv), Some(ev))
             } else {
-                (None, None)
+                let (vt_prefix, ev_prefix) =
+                    if st.contains("model.vision_tower.patch_embedder.input_proj.weight") {
+                        (Some("model.vision_tower"), Some("model.embed_vision"))
+                    } else if st.contains("vision_tower.patch_embedder.input_proj.weight") {
+                        (Some("vision_tower"), Some("embed_vision"))
+                    } else {
+                        (None, None)
+                    };
+                if let (Some(vtp), Some(evp)) = (vt_prefix, ev_prefix) {
+                    let vt = Gemma4VisionModel::load(&st, vtp, vc.clone(), &backend)?;
+                    let ev = MultimodalEmbedder::load(&st, evp, vc.rms_norm_eps, &backend)?;
+                    (Some(vt), None, Some(ev))
+                } else {
+                    (None, None, None)
+                }
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let (audio_tower, embed_audio) = if let Some(ac) = &config.audio_config {
@@ -105,15 +152,25 @@ impl Gemma4Model {
                 (Some("model.audio_tower"), Some("model.embed_audio"))
             } else if st.contains("audio_tower.output_proj.weight") {
                 (Some("audio_tower"), Some("embed_audio"))
+            } else if ac.is_unified && st.contains("model.embed_audio.embedding_projection.weight")
+            {
+                (None, Some("model.embed_audio"))
+            } else if ac.is_unified && st.contains("embed_audio.embedding_projection.weight") {
+                (None, Some("embed_audio"))
             } else {
                 (None, None)
             };
-            if let (Some(atp), Some(eap)) = (at_prefix, ea_prefix) {
-                let at = Gemma4AudioModel::load(&st, atp, ac.clone(), &backend)?;
-                let ea = MultimodalEmbedder::load(&st, eap, ac.rms_norm_eps, &backend)?;
-                (Some(at), Some(ea))
-            } else {
-                (None, None)
+            match (at_prefix, ea_prefix) {
+                (Some(atp), Some(eap)) => {
+                    let at = Gemma4AudioModel::load(&st, atp, ac.clone(), &backend)?;
+                    let ea = MultimodalEmbedder::load(&st, eap, ac.rms_norm_eps, &backend)?;
+                    (Some(at), Some(ea))
+                }
+                (None, Some(eap)) => {
+                    let ea = MultimodalEmbedder::load(&st, eap, ac.rms_norm_eps, &backend)?;
+                    (None, Some(ea))
+                }
+                _ => (None, None),
             }
         } else {
             (None, None)
@@ -144,6 +201,7 @@ impl Gemma4Model {
             backend,
             language_model,
             vision_tower,
+            unified_vision,
             embed_vision,
             audio_tower,
             embed_audio,
@@ -211,10 +269,26 @@ impl Gemma4Model {
         let language_model =
             Gemma4TextModel::load_gguf(&gguf, config.text_config.clone(), &backend)?;
 
-        let (vision_tower, embed_vision, audio_tower, embed_audio) =
+        let (vision_tower, unified_vision, embed_vision, audio_tower, embed_audio) =
             if let Some(mp_path) = mmproj_path {
                 let mp = GgufFile::open(mp_path)?;
-                let (vt, ev) = if mp.contains("v.patch_embd.weight") {
+                let is_unified_vision = mp
+                    .get_meta("clip.vision.projector_type")
+                    .and_then(|v| v.as_str())
+                    == Some("gemma4uv")
+                    || mp.contains("v.patch_norm.1.weight");
+                let (vt, uv, ev) = if is_unified_vision && mp.contains("v.patch_embd.weight") {
+                    let uv = Gemma4UnifiedVisionEmbedder::load_gguf(&mp, &backend)?;
+                    let eps = uv.config.rms_norm_eps;
+                    config.vision_config = Some(uv.config.clone());
+                    let ev = MultimodalEmbedder::load_gguf(
+                        &mp,
+                        "mm.input_projection.weight",
+                        eps,
+                        &backend,
+                    )?;
+                    (None, Some(uv), Some(ev))
+                } else if mp.contains("v.patch_embd.weight") {
                     let vt = Gemma4VisionModel::load_gguf(&mp, &backend)?;
                     let eps = vt.config.rms_norm_eps;
                     config.vision_config = Some(vt.config.clone());
@@ -224,12 +298,51 @@ impl Gemma4Model {
                         eps,
                         &backend,
                     )?;
-                    (Some(vt), Some(ev))
+                    (Some(vt), None, Some(ev))
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
 
-                let (at, ea) = if mp.contains("a.input_projection.weight") {
+                let is_unified_audio = mp
+                    .get_meta("clip.audio.projector_type")
+                    .and_then(|v| v.as_str())
+                    == Some("gemma4ua")
+                    || (mp.contains("mm.a.input_projection.weight")
+                        && !mp.contains("a.input_projection.weight"));
+                let (at, ea) = if is_unified_audio && mp.contains("mm.a.input_projection.weight") {
+                    let eps = mp
+                        .get_meta("clip.audio.attention.layer_norm_epsilon")
+                        .and_then(|v| v.as_f32())
+                        .unwrap_or(1e-6);
+                    let ea = MultimodalEmbedder::load_gguf(
+                        &mp,
+                        "mm.a.input_projection.weight",
+                        eps,
+                        &backend,
+                    )?;
+                    let audio_dim = ea.proj.in_features;
+                    config.audio_config = Some(Gemma4AudioConfig {
+                        hidden_size: audio_dim,
+                        num_hidden_layers: 0,
+                        num_attention_heads: 0,
+                        hidden_act: "silu".to_string(),
+                        subsampling_conv_channels: [audio_dim, 0],
+                        conv_kernel_size: 0,
+                        residual_weight: 0.5,
+                        attention_chunk_size: 0,
+                        attention_context_left: 0,
+                        attention_context_right: 0,
+                        attention_logit_cap: 0.0,
+                        attention_invalid_logits_value: -1.0e9,
+                        use_clipped_linears: false,
+                        rms_norm_eps: eps,
+                        gradient_clipping: 1.0e10,
+                        output_proj_dims: audio_dim,
+                        is_unified: true,
+                        audio_samples_per_token: audio_dim,
+                    });
+                    (None, Some(ea))
+                } else if mp.contains("a.input_projection.weight") {
                     let at = Gemma4AudioModel::load_gguf(&mp, &backend)?;
                     let eps = at.config.rms_norm_eps;
                     config.audio_config = Some(at.config.clone());
@@ -243,9 +356,9 @@ impl Gemma4Model {
                 } else {
                     (None, None)
                 };
-                (vt, ev, at, ea)
+                (vt, uv, ev, at, ea)
             } else {
-                (None, None, None, None)
+                (None, None, None, None, None)
             };
 
         let lm_head = if gguf.contains("output.weight") {
@@ -271,6 +384,7 @@ impl Gemma4Model {
             config,
             language_model,
             vision_tower,
+            unified_vision,
             embed_vision,
             audio_tower,
             embed_audio,
@@ -397,21 +511,28 @@ impl Gemma4Model {
 
     /// Encode an image into language-model embedding space `[num_soft_tokens, text_hidden_size]`.
     pub fn encode_image(&self, image: &ProcessedImage) -> Result<(Vec<f32>, usize)> {
-        let vt = self
-            .vision_tower
-            .as_ref()
-            .ok_or_else(|| Error::Model("model has no vision tower".into()))?;
         let ev = self
             .embed_vision
             .as_ref()
             .ok_or_else(|| Error::Model("model has no embed_vision".into()))?;
 
-        let (vis_feats, num_tokens) = vt.forward(
-            &image.pixel_values,
-            &image.image_position_ids,
-            image.max_patches,
-            &self.backend,
-        );
+        let (vis_feats, num_tokens) = if let Some(uv) = &self.unified_vision {
+            uv.forward(
+                &image.pixel_values,
+                &image.image_position_ids,
+                image.max_patches,
+                &self.backend,
+            )
+        } else if let Some(vt) = &self.vision_tower {
+            vt.forward(
+                &image.pixel_values,
+                &image.image_position_ids,
+                image.max_patches,
+                &self.backend,
+            )
+        } else {
+            return Err(Error::Model("model has no vision tower".into()));
+        };
         let projected = ev.forward(&vis_feats, num_tokens, &self.backend);
         // Release oversized vision-only GPU scratch (> 32 MB) immediately after encoding.
         self.backend.trim_scratch(32 * 1024 * 1024);
@@ -420,22 +541,39 @@ impl Gemma4Model {
 
     /// Encode audio features into language-model embedding space `[num_soft_tokens, text_hidden_size]`.
     pub fn encode_audio(&self, audio: &ProcessedAudio) -> Result<(Vec<f32>, usize)> {
-        let at = self
-            .audio_tower
-            .as_ref()
-            .ok_or_else(|| Error::Model("model has no audio tower".into()))?;
         let ea = self
             .embed_audio
             .as_ref()
             .ok_or_else(|| Error::Model("model has no embed_audio".into()))?;
 
-        let (aud_feats, num_tokens) = at.forward(
-            &audio.input_features,
-            &audio.input_features_mask,
-            audio.num_frames,
-            audio.num_mel_bins,
-            &self.backend,
-        );
+        let (aud_feats, num_tokens) = if let Some(at) = &self.audio_tower {
+            at.forward(
+                &audio.input_features,
+                &audio.input_features_mask,
+                audio.num_frames,
+                audio.num_mel_bins,
+                &self.backend,
+            )
+        } else if self
+            .config
+            .audio_config
+            .as_ref()
+            .is_some_and(|ac| ac.is_unified)
+        {
+            // Encoder-free unified audio: strip padding frames and project raw waveform frames directly.
+            let dim = audio.num_mel_bins;
+            let mut valid_feats = Vec::with_capacity(audio.input_features.len());
+            let mut num_valid = 0usize;
+            for (t, &is_valid) in audio.input_features_mask.iter().enumerate() {
+                if is_valid {
+                    valid_feats.extend_from_slice(&audio.input_features[t * dim..(t + 1) * dim]);
+                    num_valid += 1;
+                }
+            }
+            (valid_feats, num_valid)
+        } else {
+            return Err(Error::Model("model has no audio tower".into()));
+        };
         let projected = ea.forward(&aud_feats, num_tokens, &self.backend);
         // Release oversized audio-only GPU scratch (> 32 MB) immediately after encoding.
         self.backend.trim_scratch(32 * 1024 * 1024);

@@ -1,7 +1,33 @@
 //! Multimodal token expansion, content-addressed media hashing, and prefix-cache alignment.
 
-use crate::media::{ProcessedAudio, ProcessedImage};
-use crate::model::config::Gemma4Config;
+use crate::error::Result;
+use crate::media::{
+    extract_audio_features, extract_unified_audio_features, preprocess_image,
+    preprocess_image_unified, ProcessedAudio, ProcessedImage, RgbImage,
+};
+use crate::model::config::{Gemma4AudioConfig, Gemma4Config, Gemma4VisionConfig};
+
+/// Preprocess an RGB image using either the standard vision tower or unified encoder-free pipeline.
+pub fn preprocess_image_for_config(
+    img: &RgbImage,
+    vc: &Gemma4VisionConfig,
+    max_soft_tokens: usize,
+) -> Result<ProcessedImage> {
+    if vc.is_unified {
+        preprocess_image_unified(img, vc.patch_size, vc.pooling_kernel_size, max_soft_tokens)
+    } else {
+        preprocess_image(img, vc.patch_size, vc.pooling_kernel_size, max_soft_tokens)
+    }
+}
+
+/// Extract audio features using either the standard Mel+Conformer or unified raw-waveform pipeline.
+pub fn extract_audio_for_config(waveform: &[f32], ac: &Gemma4AudioConfig) -> ProcessedAudio {
+    if ac.is_unified {
+        extract_unified_audio_features(waveform, ac.audio_samples_per_token)
+    } else {
+        extract_audio_features(waveform, ac.subsampling_conv_channels[0])
+    }
+}
 
 /// Insert multimodal placeholder token sequences (`boi + image_token*N + eoi`, `boa + audio_token*M + eoa`)
 /// into a token sequence. If no placeholder tokens are already in `ids`, prepends them right after BOS.

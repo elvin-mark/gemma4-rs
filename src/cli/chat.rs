@@ -14,11 +14,10 @@ use crate::cli::term::{
     should_use_color, unquote_path, LineEditor, ReadResult, Style,
 };
 use crate::error::{Error, Result};
-use crate::media::{
-    extract_audio_features, load_wav_16khz, preprocess_image, ProcessedAudio, ProcessedImage,
-    RgbImage,
+use crate::media::{load_wav_16khz, ProcessedAudio, ProcessedImage, RgbImage};
+use crate::model::{
+    expand_multimodal_tokens, extract_audio_for_config, preprocess_image_for_config, SamplingParams,
 };
-use crate::model::{expand_multimodal_tokens, SamplingParams};
 use crate::server::gemma4_tools::{
     format_gemma4_chat_prompt, ChatMessage, Gemma4StreamParser, StreamEvent,
 };
@@ -730,10 +729,9 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                 };
                 let p = unquote_path(raw_path);
                 match RgbImage::load_file(Path::new(&p)).and_then(|rgb| {
-                    preprocess_image(
+                    preprocess_image_for_config(
                         &rgb,
-                        vc.patch_size,
-                        vc.pooling_kernel_size,
+                        vc,
                         cfg.image_tokens.unwrap_or(vc.default_output_length),
                     )
                 }) {
@@ -764,7 +762,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
                 let p = unquote_path(raw_path);
                 match load_wav_16khz(Path::new(&p)) {
                     Ok(wav) => {
-                        let aud = extract_audio_features(&wav, ac.subsampling_conv_channels[0]);
+                        let aud = extract_audio_for_config(&wav, ac);
                         println!(
                             "{}",
                             style.green(&format!(

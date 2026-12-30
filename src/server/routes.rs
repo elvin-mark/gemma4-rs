@@ -8,13 +8,13 @@ use std::sync::atomic::Ordering;
 use crate::error::{Error, Result};
 use crate::formats::base64;
 use crate::formats::json::JsonValue;
-use crate::media::{
-    decode_wav_16khz, extract_audio_features, preprocess_image, ProcessedAudio, ProcessedImage,
-    RgbImage,
-};
+use crate::media::{decode_wav_16khz, ProcessedAudio, ProcessedImage, RgbImage};
 use crate::model::config::Gemma4Config;
 use crate::model::constrained::{CompiledSchema, ConstrainedDecoder, ResponseFormat};
-use crate::model::{expand_multimodal_tokens, multimodal_cache_keys, SamplingParams};
+use crate::model::{
+    expand_multimodal_tokens, extract_audio_for_config, multimodal_cache_keys,
+    preprocess_image_for_config, SamplingParams,
+};
 use crate::server::gemma4_tools::{
     format_gemma4_chat_prompt, ChatMessage, ChatToolCall, Gemma4StreamParser, StreamEvent,
 };
@@ -928,13 +928,8 @@ fn parse_multimodal_parts(
                     .vision_config
                     .as_ref()
                     .ok_or_else(|| "loaded model does not support image input".to_string())?;
-                let processed = preprocess_image(
-                    &rgb,
-                    vc.patch_size,
-                    vc.pooling_kernel_size,
-                    vc.default_output_length,
-                )
-                .map_err(|e| format!("image preprocessing failed: {e}"))?;
+                let processed = preprocess_image_for_config(&rgb, vc, vc.default_output_length)
+                    .map_err(|e| format!("image preprocessing failed: {e}"))?;
                 images.push(processed);
                 text_out.push_str("<|image|>");
             }
@@ -952,10 +947,7 @@ fn parse_multimodal_parts(
                     base64::decode(b64).map_err(|e| format!("invalid base64 audio: {e}"))?;
                 let samples =
                     decode_wav_16khz(&wav_bytes).map_err(|e| format!("invalid WAV audio: {e}"))?;
-                audios.push(extract_audio_features(
-                    &samples,
-                    ac.subsampling_conv_channels[0],
-                ));
+                audios.push(extract_audio_for_config(&samples, ac));
                 text_out.push_str("<|audio|>");
             }
             _ => {}

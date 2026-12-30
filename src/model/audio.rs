@@ -402,6 +402,8 @@ impl Gemma4AudioModel {
             rms_norm_eps: 1e-6,
             gradient_clipping: 1.0e10,
             output_proj_dims,
+            is_unified: false,
+            audio_samples_per_token: 640,
         };
 
         Ok(Self {

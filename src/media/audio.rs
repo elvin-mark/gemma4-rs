@@ -139,6 +139,38 @@ pub fn decode_wav_16khz(bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(resampled)
 }
 
+/// Chunk a raw 16 kHz mono waveform into fixed-length frames for Gemma 4 Unified
+/// (encoder-free, e.g. `gemma-4-12B-it`).
+///
+/// Matches `Gemma4UnifiedAudioFeatureExtractor`: zero-pads the waveform to a multiple of
+/// `samples_per_token` (640 samples = 40 ms @ 16 kHz) so each frame becomes one audio soft token.
+pub fn extract_unified_audio_features(
+    waveform: &[f32],
+    samples_per_token: usize,
+) -> ProcessedAudio {
+    let frame_size = samples_per_token.max(1);
+    if waveform.is_empty() {
+        return ProcessedAudio {
+            input_features: Vec::new(),
+            input_features_mask: Vec::new(),
+            num_frames: 0,
+            num_mel_bins: frame_size,
+            num_soft_tokens: 0,
+        };
+    }
+    let num_tokens = waveform.len().div_ceil(frame_size);
+    let mut input_features = vec![0.0f32; num_tokens * frame_size];
+    input_features[..waveform.len()].copy_from_slice(waveform);
+    let input_features_mask = vec![true; num_tokens];
+    ProcessedAudio {
+        input_features,
+        input_features_mask,
+        num_frames: num_tokens,
+        num_mel_bins: frame_size,
+        num_soft_tokens: num_tokens,
+    }
+}
+
 /// Extract log-mel spectrogram matching `Gemma4AudioFeatureExtractor`.
 pub fn extract_audio_features(waveform: &[f32], num_mel_bins: usize) -> ProcessedAudio {
     let sampling_rate = 16_000usize;
@@ -415,5 +447,22 @@ mod tests {
         assert_eq!(samples.len(), 2);
         assert!((samples[0] - 0.5).abs() < 1e-3);
         assert!((samples[1] - (-0.5)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn extract_unified_audio_chunks_and_zero_pads() {
+        let wav = vec![0.25f32; 700];
+        let aud = extract_unified_audio_features(&wav, 640);
+        assert_eq!(aud.num_frames, 2);
+        assert_eq!(aud.num_mel_bins, 640);
+        assert_eq!(aud.num_soft_tokens, 2);
+        assert_eq!(aud.input_features.len(), 1280);
+        assert_eq!(aud.input_features_mask, vec![true, true]);
+        assert!((aud.input_features[699] - 0.25).abs() < 1e-6);
+        assert_eq!(aud.input_features[700], 0.0);
+
+        let empty = extract_unified_audio_features(&[], 640);
+        assert_eq!(empty.num_frames, 0);
+        assert_eq!(empty.num_soft_tokens, 0);
     }
 }
