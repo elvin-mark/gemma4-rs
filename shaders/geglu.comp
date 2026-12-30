@@ -3,9 +3,9 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // mode 0: gelu_pytorch_tanh(gate) * up
 // mode 1: silu(gate) * up
-layout(set = 0, binding = 0) readonly buffer BufGate { float G[]; };
+layout(set = 0, binding = 0) buffer BufGate { float G[]; };
 layout(set = 0, binding = 1) readonly buffer BufUp { float U[]; };
-layout(set = 0, binding = 2) writeonly buffer BufOut { float O[]; };
+layout(set = 0, binding = 2) buffer BufOut { float O[]; };
 
 layout(push_constant) uniform PushConstants {
     uint len;

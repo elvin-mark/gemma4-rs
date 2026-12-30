@@ -49,7 +49,12 @@ pub(super) const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
 pub(super) const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub(super) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub(super) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+pub(super) const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 pub(super) const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
+
+pub(super) const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
+pub(super) const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
+pub(super) const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 
 pub(super) const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x2;
 pub(super) const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x1;
@@ -355,6 +360,14 @@ pub(super) struct VkBufferCopy {
 }
 
 #[repr(C)]
+pub(super) struct VkMemoryBarrier {
+    pub(super) sType: u32,
+    pub(super) pNext: *const c_void,
+    pub(super) srcAccessMask: VkFlags,
+    pub(super) dstAccessMask: VkFlags,
+}
+
+#[repr(C)]
 pub(super) struct VkFenceCreateInfo {
     pub(super) sType: u32,
     pub(super) pNext: *const c_void,
@@ -497,6 +510,18 @@ pub(super) struct VkFns {
     pub(super) vkCmdDispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32),
     pub(super) vkCmdCopyBuffer:
         unsafe extern "C" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy),
+    pub(super) vkCmdPipelineBarrier: unsafe extern "C" fn(
+        VkCommandBuffer,
+        VkFlags,
+        VkFlags,
+        VkFlags,
+        u32,
+        *const VkMemoryBarrier,
+        u32,
+        *const c_void,
+        u32,
+        *const c_void,
+    ),
     pub(super) vkCreateFence: unsafe extern "C" fn(
         VkDevice,
         *const VkFenceCreateInfo,
@@ -588,6 +613,7 @@ impl VkFns {
             vkCmdPushConstants: load_sym(lib, "vkCmdPushConstants")?,
             vkCmdDispatch: load_sym(lib, "vkCmdDispatch")?,
             vkCmdCopyBuffer: load_sym(lib, "vkCmdCopyBuffer")?,
+            vkCmdPipelineBarrier: load_sym(lib, "vkCmdPipelineBarrier")?,
             vkCreateFence: load_sym(lib, "vkCreateFence")?,
             vkDestroyFence: load_sym(lib, "vkDestroyFence")?,
             vkWaitForFences: load_sym(lib, "vkWaitForFences")?,
@@ -631,6 +657,13 @@ pub struct GpuBuffer {
     pub(super) memory: VkDeviceMemory,
     pub(super) mapped: *mut f32,
     pub(super) capacity_floats: usize,
+}
+
+impl GpuBuffer {
+    #[inline]
+    pub(crate) fn raw(&self) -> VkBuffer {
+        self.buffer
+    }
 }
 
 // SAFETY: Access to Vulkan buffers is synchronized by VulkanBackend's dispatch mutex.

@@ -1,0 +1,66 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// MoE router softmax + top-K expert selection + renormalization + per_expert_scale.
+// Writes top_k expert IDs into Meta[t * top_k + k] and floatBitsToUint(weights) into
+// Meta[wts_u32_off + t * top_k + k]. Supports num_experts <= 256.
+layout(set = 0, binding = 0) readonly buffer BufScores { float Scores[]; };
+layout(set = 0, binding = 1) readonly buffer BufScale { float PerExpertScale[]; };
+layout(set = 0, binding = 2) buffer BufMeta { uint Meta[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq_len;
+    uint num_experts;
+    uint top_k;
+    uint wts_u32_off;
+} pc;
+
+shared float s_probs[256];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.seq_len) return;
+    if (gl_LocalInvocationID.x != 0u) return;
+
+    uint n = pc.num_experts;
+    uint base = t * n;
+
+    float max_v = -1e30;
+    for (uint i = 0u; i < n; ++i) {
+        max_v = max(max_v, Scores[base + i]);
+    }
+    float sum_e = 0.0;
+    for (uint i = 0u; i < n; ++i) {
+        float e = exp(Scores[base + i] - max_v);
+        s_probs[i] = e;
+        sum_e += e;
+    }
+    float inv_sum = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+    for (uint i = 0u; i < n; ++i) {
+        s_probs[i] *= inv_sum;
+    }
+
+    uint out_id_base = t * pc.top_k;
+    uint out_wt_base = pc.wts_u32_off + t * pc.top_k;
+    float top_sum = 0.0;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        uint best_idx = 0u;
+        float best_val = -1.0;
+        for (uint i = 0u; i < n; ++i) {
+            if (s_probs[i] > best_val) {
+                best_val = s_probs[i];
+                best_idx = i;
+            }
+        }
+        s_probs[best_idx] = -1.0;
+        Meta[out_id_base + k] = best_idx;
+        Meta[out_wt_base + k] = floatBitsToUint(best_val);
+        top_sum += best_val;
+    }
+    float renorm = (top_sum > 0.0) ? (1.0 / top_sum) : 0.0;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        uint eid = Meta[out_id_base + k];
+        float w = uintBitsToFloat(Meta[out_wt_base + k]) * renorm * PerExpertScale[eid];
+        Meta[out_wt_base + k] = floatBitsToUint(w);
+    }
+}

@@ -1,0 +1,150 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Fused per-head RMSNorm + optional RoPE + optional direct write into interleaved F16/Q8_0 KV cache.
+//   dst_mode == 0: F32 output (in-place or separate buffer), stored as floatBitsToUint
+//   dst_mode == 1: Interleaved F16 KV cache (K at offset 0, V at offset head_dim/2 per (slot, kvh))
+//   dst_mode == 2: Interleaved Q8_0 KV cache (K at offset 0, V at offset nb*9 per (slot, kvh))
+// Requires head_dim <= 512.
+layout(set = 0, binding = 0) buffer BufX { float X[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { float W[]; };
+layout(set = 0, binding = 2) readonly buffer BufInvFreq { float InvFreq[]; };
+layout(set = 0, binding = 3) buffer BufOut { uint Out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq_len;
+    uint past_len;
+    uint num_heads;
+    uint head_dim;
+    float eps;
+    uint with_scale;
+    uint apply_rope;
+    uint dst_mode;
+    uint is_v;
+    uint kv_ring_cap;
+} pc;
+
+shared float sdata[64];
+shared float sh[512];
+
+uint f32_to_f16_rte(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 16u) & 0x8000u;
+    uint exp = (bits >> 23u) & 0xFFu;
+    uint mant = bits & 0x7FFFFFu;
+    if (exp == 255u) {
+        return sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u);
+    }
+    int e = int(exp) - 127 + 15;
+    if (e >= 31) return sign | 0x7C00u;
+    if (e <= 0) {
+        if (e < -10) return sign;
+        uint m = (mant | 0x800000u) >> uint(1 - e);
+        uint round_bit = (m >> 12u) & 1u;
+        uint sticky = (m & 0xFFFu) != 0u ? 1u : 0u;
+        uint res = m >> 13u;
+        if (round_bit != 0u && (sticky != 0u || (res & 1u) != 0u)) res += 1u;
+        return sign | res;
+    }
+    uint round_bit = (mant >> 12u) & 1u;
+    uint sticky = (mant & 0xFFFu) != 0u ? 1u : 0u;
+    uint res = (uint(e) << 10u) | (mant >> 13u);
+    if (round_bit != 0u && (sticky != 0u || (res & 1u) != 0u)) res += 1u;
+    return sign | res;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    if (t >= pc.seq_len || h >= pc.num_heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint base = (t * pc.num_heads + h) * hd;
+
+    float sum_sq = 0.0;
+    for (uint d = tid; d < hd; d += 64u) {
+        float v = X[base + d];
+        sh[d] = v;
+        sum_sq = fma(v, v, sum_sq);
+    }
+
+    sdata[tid] = sum_sq;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+
+    float inv_rms = inversesqrt(sdata[0] / float(hd) + pc.eps);
+    for (uint d = tid; d < hd; d += 64u) {
+        float v = sh[d] * inv_rms;
+        if (pc.with_scale != 0u) {
+            v *= W[d];
+        }
+        sh[d] = v;
+    }
+    barrier();
+
+    uint half_hd = hd >> 1u;
+    if (pc.apply_rope != 0u) {
+        float pos = float(pc.past_len + t);
+        for (uint i = tid; i < half_hd; i += 64u) {
+            float angle = pos * InvFreq[i];
+            float c = cos(angle);
+            float s = sin(angle);
+            float x0 = sh[i];
+            float x1 = sh[i + half_hd];
+            sh[i]           = x0 * c - x1 * s;
+            sh[i + half_hd] = x0 * s + x1 * c;
+        }
+        barrier();
+    }
+
+    if (pc.dst_mode == 0u) {
+        for (uint d = tid; d < hd; d += 64u) {
+            Out[base + d] = floatBitsToUint(sh[d]);
+        }
+    } else if (pc.dst_mode == 1u) {
+        uint pos = pc.past_len + t;
+        uint slot = (pc.kv_ring_cap > 0u) ? (pos % pc.kv_ring_cap) : pos;
+        uint dst_base = (slot * pc.num_heads + h) * hd + (pc.is_v != 0u ? half_hd : 0u);
+        for (uint p = tid; p < half_hd; p += 64u) {
+            uint h0 = f32_to_f16_rte(sh[p * 2u]);
+            uint h1 = f32_to_f16_rte(sh[p * 2u + 1u]);
+            Out[dst_base + p] = h0 | (h1 << 16u);
+        }
+    } else {
+        // dst_mode == 2: Q8_0 (32 elements per block -> 9 uints: [f16 scale, 8 x packed i8x4])
+        uint nb = hd >> 5u;
+        uint q8_head_u32 = nb * 9u;
+        uint pos = pc.past_len + t;
+        uint slot = (pc.kv_ring_cap > 0u) ? (pos % pc.kv_ring_cap) : pos;
+        uint dst_base = (slot * pc.num_heads + h) * (q8_head_u32 << 1u)
+                      + (pc.is_v != 0u ? q8_head_u32 : 0u);
+        if (tid < nb) {
+            uint src_off = tid * 32u;
+            float amax = 0.0;
+            for (uint i = 0u; i < 32u; ++i) {
+                amax = max(amax, abs(sh[src_off + i]));
+            }
+            float d = amax / 127.0;
+            float inv_d = (d > 0.0) ? (1.0 / d) : 0.0;
+            uint blk_off = dst_base + tid * 9u;
+            Out[blk_off] = f32_to_f16_rte(d);
+            for (uint w = 0u; w < 8u; ++w) {
+                uint base4 = src_off + w * 4u;
+                int q0 = clamp(int(round(sh[base4 + 0u] * inv_d)), -127, 127);
+                int q1 = clamp(int(round(sh[base4 + 1u] * inv_d)), -127, 127);
+                int q2 = clamp(int(round(sh[base4 + 2u] * inv_d)), -127, 127);
+                int q3 = clamp(int(round(sh[base4 + 3u] * inv_d)), -127, 127);
+                Out[blk_off + 1u + w] = (uint(q0) & 0xFFu)
+                                      | ((uint(q1) & 0xFFu) << 8u)
+                                      | ((uint(q2) & 0xFFu) << 16u)
+                                      | ((uint(q3) & 0xFFu) << 24u);
+            }
+        }
+    }
+}

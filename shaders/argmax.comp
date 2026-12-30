@@ -1,0 +1,74 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Two-stage on-GPU greedy argmax over Logits[logits_off .. logits_off + vocab].
+//   stage == 0: each workgroup reduces a strided slice into Tmp[b*2 + 0] (val) & Tmp[b*2 + 1] (idx)
+//   stage == 1: single workgroup reduces num_blocks pairs into Out[out_idx]
+layout(set = 0, binding = 0) readonly buffer BufLogits { float Logits[]; };
+layout(set = 0, binding = 1) buffer BufTmp { uint Tmp[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { uint Out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint stage;
+    uint logits_off;
+    uint vocab;
+    uint num_blocks;
+    uint out_idx;
+} pc;
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0u;
+
+    if (pc.stage == 0u) {
+        uint b = gl_WorkGroupID.x;
+        uint stride = pc.num_blocks * 256u;
+        for (uint i = b * 256u + tid; i < pc.vocab; i += stride) {
+            float v = Logits[pc.logits_off + i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    } else {
+        for (uint b = tid; b < pc.num_blocks; b += 256u) {
+            float v = uintBitsToFloat(Tmp[b * 2u]);
+            uint idx = Tmp[b * 2u + 1u];
+            if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint oi = s_idx[tid + s];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        if (pc.stage == 0u) {
+            uint b = gl_WorkGroupID.x;
+            Tmp[b * 2u] = floatBitsToUint(s_val[0]);
+            Tmp[b * 2u + 1u] = s_idx[0];
+        } else {
+            Out[pc.out_idx] = s_idx[0];
+        }
+    }
+}

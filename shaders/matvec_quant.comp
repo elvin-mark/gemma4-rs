@@ -16,6 +16,8 @@ layout(push_constant) uniform PushConstants {
     uint K;
     uint qtype;
     uint row_bytes;
+    uint x_off;
+    uint w_byte_off;
 } pc;
 
 shared float sdata[64];
@@ -66,8 +68,8 @@ void main() {
     if (row >= pc.N || m_idx >= pc.M) return;
 
     uint tid = gl_LocalInvocationID.x;
-    uint x_base = m_idx * pc.K;
-    uint w_base = row * pc.row_bytes;
+    uint x_base = pc.x_off + m_idx * pc.K;
+    uint w_base = pc.w_byte_off + row * pc.row_bytes;
     float sum = 0.0;
 
     if (pc.qtype == 1u) {

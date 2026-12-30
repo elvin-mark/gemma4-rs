@@ -1,0 +1,59 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Multi-mode 1D elementwise ops for GPU-resident Gemma 4 decoding:
+//   op 0: scale_inplace     -> Out[i] = Out[i] * f0
+//   op 1: ple_combine       -> Out[i] = (A[i] + B[i]) * f0
+//   op 2: ple_gate_act_mul  -> Out[t*ple_dim + d] = act(A[t*ple_dim + d]) * B[(t*num_layers + layer_idx)*ple_dim + d]
+//   op 3: moe_router_scale  -> Out[t*hidden + d] = A[t*hidden + d] * B[d] * f0
+//   op 4: softcap_inplace   -> Out[i] = f0 * tanh(clamp(Out[i] / f0, -20.0, 20.0))
+layout(set = 0, binding = 0) buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };
+layout(set = 0, binding = 2) buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint op;
+    uint n;
+    uint p0;
+    uint p1;
+    uint p2;
+    uint p3;
+    float f0;
+    float f1;
+} pc;
+
+float apply_act(float g, uint is_silu) {
+    if (is_silu == 0u) {
+        const float k = 0.7978845608028654;
+        float inner = clamp(k * (g + 0.044715 * g * g * g), -20.0, 20.0);
+        return 0.5 * g * (1.0 + tanh(inner));
+    } else {
+        return g / (1.0 + exp(-g));
+    }
+}
+
+void main() {
+    uint idx = (gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (idx >= pc.n) return;
+
+    if (pc.op == 0u) {
+        Out[idx] = Out[idx] * pc.f0;
+    } else if (pc.op == 1u) {
+        Out[idx] = (A[idx] + B[idx]) * pc.f0;
+    } else if (pc.op == 2u) {
+        uint ple_dim = pc.p0;
+        uint num_layers = pc.p1;
+        uint layer_idx = pc.p2;
+        uint t = idx / ple_dim;
+        uint d = idx - t * ple_dim;
+        float act = apply_act(A[idx], pc.p3);
+        Out[idx] = act * B[(t * num_layers + layer_idx) * ple_dim + d];
+    } else if (pc.op == 3u) {
+        uint hidden = pc.p0;
+        uint d = idx % hidden;
+        Out[idx] = A[idx] * B[d] * pc.f0;
+    } else if (pc.op == 4u) {
+        float x = clamp(Out[idx] / pc.f0, -20.0, 20.0);
+        Out[idx] = pc.f0 * tanh(x);
+    }
+}

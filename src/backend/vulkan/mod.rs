@@ -15,43 +15,72 @@ const MATMUL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmul.spv")
 const MATVEC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec.spv"));
 const MATVEC_QUANT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_quant.spv"));
 const RMSNORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
+const RMSNORM_RESIDUAL_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_residual.spv"));
+const RMSNORM_ROPE_KV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_rope_kv.spv"));
 const GEGLU_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/geglu.spv"));
+const ELEMENTWISE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elementwise.spv"));
 const GQA_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gqa_attn.spv"));
 const GQA_ATTN_REDUCE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gqa_attn_reduce.spv"));
+const MOE_TOPK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk.spv"));
+const MOE_GATE_UP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_gate_up.spv"));
+const MOE_DOWN_REDUCE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_down_reduce.spv"));
+const ARGMAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/argmax.spv"));
 
 mod ffi;
+pub(crate) mod session;
 
 pub use ffi::GpuBuffer;
 use ffi::*;
+pub(crate) use session::{
+    VulkanSession, VulkanWeightDesc, VK_SCRATCH_ARGMAX_OUT, VK_SCRATCH_ARGMAX_TMP,
+    VK_SCRATCH_ATTN_OUT, VK_SCRATCH_ATTN_SPLIT, VK_SCRATCH_FF_OUT, VK_SCRATCH_H, VK_SCRATCH_K,
+    VK_SCRATCH_LOGITS, VK_SCRATCH_MLP_ACT, VK_SCRATCH_MLP_UP, VK_SCRATCH_MOE_H1,
+    VK_SCRATCH_MOE_META, VK_SCRATCH_MOE_SCORES, VK_SCRATCH_MOE_X2, VK_SCRATCH_NORMED,
+    VK_SCRATCH_PLE_ALL, VK_SCRATCH_PLE_TOK, VK_SCRATCH_Q, VK_SCRATCH_TMP, VK_SCRATCH_V,
+    VK_SCRATCH_VIS_BIDS,
+};
 
-struct ScratchBuffers {
+const VK_NUM_SCRATCH_SLOTS: usize = 21;
+
+pub(super) struct ScratchBuffers {
     a: Option<GpuBuffer>,
     b: Option<GpuBuffer>,
     c: Option<GpuBuffer>,
+    pub(super) slots: [Option<GpuBuffer>; VK_NUM_SCRATCH_SLOTS],
+    pub(super) session_desc_sets: Vec<VkDescriptorSet>,
 }
 
 pub struct VulkanBackend {
-    fns: VkFns,
+    pub(in crate::backend::vulkan) fns: VkFns,
     handle: Arc<VulkanDeviceHandle>,
-    device: VkDevice,
-    queue: VkQueue,
+    pub(super) device: VkDevice,
+    pub(super) queue: VkQueue,
     device_name: String,
     mem_props: VkPhysicalDeviceMemoryProperties,
     device_mem_is_host_visible: bool,
-    desc_layout: VkDescriptorSetLayout,
-    desc_pool: VkDescriptorPool,
+    pub(super) desc_layout: VkDescriptorSetLayout,
+    pub(super) desc_pool: VkDescriptorPool,
     desc_set: VkDescriptorSet,
     cmd_pool: VkCommandPool,
-    cmd_buf: VkCommandBuffer,
-    fence: VkFence,
-    pl_matmul: (VkPipelineLayout, VkPipeline),
-    pl_matvec: (VkPipelineLayout, VkPipeline),
-    pl_matvec_quant: (VkPipelineLayout, VkPipeline),
-    pl_rmsnorm: (VkPipelineLayout, VkPipeline),
-    pl_geglu: (VkPipelineLayout, VkPipeline),
-    pl_gqa_attn: (VkPipelineLayout, VkPipeline),
-    pl_gqa_attn_reduce: (VkPipelineLayout, VkPipeline),
-    dispatch_lock: Mutex<ScratchBuffers>,
+    pub(super) cmd_buf: VkCommandBuffer,
+    pub(super) fence: VkFence,
+    pub(super) dummy_buf: Option<GpuBuffer>,
+    pub(super) pl_matmul: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_matvec: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_matvec_quant: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_rmsnorm: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_rmsnorm_residual: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_rmsnorm_rope_kv: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_geglu: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_elementwise: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_gqa_attn: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_gqa_attn_reduce: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_moe_topk: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_moe_gate_up: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_moe_down_reduce: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_argmax: (VkPipelineLayout, VkPipeline),
+    pub(super) dispatch_lock: Mutex<ScratchBuffers>,
 }
 
 // SAFETY: All command buffer recording/submission and scratch buffer access are guarded by `dispatch_lock`.
@@ -203,8 +232,8 @@ impl VulkanBackend {
             let mut queue: VkQueue = ptr::null_mut();
             (fns.vkGetDeviceQueue)(device, chosen_qfam, 0, &mut queue);
 
-            // 3 storage buffer bindings (binding 0, 1, 2) shared across all compute shaders
-            let bindings = [0u32, 1, 2].map(|b| VkDescriptorSetLayoutBinding {
+            // 4 storage buffer bindings (binding 0, 1, 2, 3) shared across all compute shaders
+            let bindings = [0u32, 1, 2, 3].map(|b| VkDescriptorSetLayoutBinding {
                 binding: b,
                 descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 descriptorCount: 1,
@@ -215,7 +244,7 @@ impl VulkanBackend {
                 sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                 pNext: ptr::null(),
                 flags: 0,
-                bindingCount: 3,
+                bindingCount: 4,
                 pBindings: bindings.as_ptr(),
             };
             let mut desc_layout: VkDescriptorSetLayout = 0;
@@ -228,13 +257,13 @@ impl VulkanBackend {
 
             let pool_size = VkDescriptorPoolSize {
                 descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptorCount: 16,
+                descriptorCount: 4096 * 4,
             };
             let dp_ci = VkDescriptorPoolCreateInfo {
                 sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 pNext: ptr::null(),
                 flags: 0,
-                maxSets: 4,
+                maxSets: 4096,
                 poolSizeCount: 1,
                 pPoolSizes: &pool_size,
             };
@@ -297,14 +326,24 @@ impl VulkanBackend {
                 &mut fence,
             ))?;
 
-            let pl_matmul = create_pipeline(&fns, device, desc_layout, MATMUL_SPV, 12)?;
-            let pl_matvec = create_pipeline(&fns, device, desc_layout, MATVEC_SPV, 8)?;
-            let pl_matvec_quant = create_pipeline(&fns, device, desc_layout, MATVEC_QUANT_SPV, 20)?;
+            let pl_matmul = create_pipeline(&fns, device, desc_layout, MATMUL_SPV, 20)?;
+            let pl_matvec = create_pipeline(&fns, device, desc_layout, MATVEC_SPV, 16)?;
+            let pl_matvec_quant = create_pipeline(&fns, device, desc_layout, MATVEC_QUANT_SPV, 28)?;
             let pl_rmsnorm = create_pipeline(&fns, device, desc_layout, RMSNORM_SPV, 16)?;
+            let pl_rmsnorm_residual =
+                create_pipeline(&fns, device, desc_layout, RMSNORM_RESIDUAL_SPV, 20)?;
+            let pl_rmsnorm_rope_kv =
+                create_pipeline(&fns, device, desc_layout, RMSNORM_ROPE_KV_SPV, 40)?;
             let pl_geglu = create_pipeline(&fns, device, desc_layout, GEGLU_SPV, 8)?;
-            let pl_gqa_attn = create_pipeline(&fns, device, desc_layout, GQA_ATTN_SPV, 40)?;
+            let pl_elementwise = create_pipeline(&fns, device, desc_layout, ELEMENTWISE_SPV, 32)?;
+            let pl_gqa_attn = create_pipeline(&fns, device, desc_layout, GQA_ATTN_SPV, 44)?;
             let pl_gqa_attn_reduce =
                 create_pipeline(&fns, device, desc_layout, GQA_ATTN_REDUCE_SPV, 12)?;
+            let pl_moe_topk = create_pipeline(&fns, device, desc_layout, MOE_TOPK_SPV, 16)?;
+            let pl_moe_gate_up = create_pipeline(&fns, device, desc_layout, MOE_GATE_UP_SPV, 40)?;
+            let pl_moe_down_reduce =
+                create_pipeline(&fns, device, desc_layout, MOE_DOWN_REDUCE_SPV, 40)?;
+            let pl_argmax = create_pipeline(&fns, device, desc_layout, ARGMAX_SPV, 20)?;
 
             let handle = Arc::new(VulkanDeviceHandle {
                 instance,
@@ -316,7 +355,7 @@ impl VulkanBackend {
                 destroy_instance: fns.vkDestroyInstance,
             });
 
-            Ok(Self {
+            let mut vk = Self {
                 fns,
                 handle,
                 device,
@@ -330,19 +369,31 @@ impl VulkanBackend {
                 cmd_pool,
                 cmd_buf,
                 fence,
+                dummy_buf: None,
                 pl_matmul,
                 pl_matvec,
                 pl_matvec_quant,
                 pl_rmsnorm,
+                pl_rmsnorm_residual,
+                pl_rmsnorm_rope_kv,
                 pl_geglu,
+                pl_elementwise,
                 pl_gqa_attn,
                 pl_gqa_attn_reduce,
+                pl_moe_topk,
+                pl_moe_gate_up,
+                pl_moe_down_reduce,
+                pl_argmax,
                 dispatch_lock: Mutex::new(ScratchBuffers {
                     a: None,
                     b: None,
                     c: None,
+                    slots: std::array::from_fn(|_| None),
+                    session_desc_sets: Vec::new(),
                 }),
-            })
+            };
+            vk.dummy_buf = Some(vk.create_buffer(64)?);
+            Ok(vk)
         }
     }
 
@@ -625,6 +676,7 @@ impl VulkanBackend {
         &self,
         x: &[f32],
         w_gpu: &GpuBuffer,
+        byte_offset: usize,
         qtype_id: u32,
         row_bytes: usize,
         m: usize,
@@ -653,8 +705,16 @@ impl VulkanBackend {
 
         unsafe {
             ptr::copy_nonoverlapping(x.as_ptr(), a_ptr, x.len());
-            let pc = [m as u32, n as u32, k as u32, qtype_id, row_bytes as u32];
-            let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 20);
+            let pc = [
+                m as u32,
+                n as u32,
+                k as u32,
+                qtype_id,
+                row_bytes as u32,
+                0u32,
+                byte_offset as u32,
+            ];
+            let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 28);
             let gx = (n as u32).min(65535);
             let gz = (n as u32).div_ceil(65535);
             self.dispatch_3buf(
@@ -710,6 +770,14 @@ impl VulkanBackend {
                     *slot = None;
                 }
             }
+            for slot in &mut sc.slots {
+                if slot
+                    .as_ref()
+                    .is_some_and(|b| b.capacity_floats > max_floats)
+                {
+                    *slot = None;
+                }
+            }
         }
     }
 
@@ -725,12 +793,13 @@ impl VulkanBackend {
         gy: u32,
         gz: u32,
     ) -> Result<()> {
-        let infos = [buf0, buf1, buf2].map(|b| VkDescriptorBufferInfo {
+        let dummy = self.dummy_buf.as_ref().map(|b| b.buffer).unwrap_or(buf0);
+        let infos = [buf0, buf1, buf2, dummy].map(|b| VkDescriptorBufferInfo {
             buffer: b,
             offset: 0,
             range: VK_WHOLE_SIZE,
         });
-        let writes: [VkWriteDescriptorSet; 3] = std::array::from_fn(|i| VkWriteDescriptorSet {
+        let writes: [VkWriteDescriptorSet; 4] = std::array::from_fn(|i| VkWriteDescriptorSet {
             sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             pNext: ptr::null(),
             dstSet: self.desc_set,
@@ -742,7 +811,7 @@ impl VulkanBackend {
             pBufferInfo: &infos[i],
             pTexelBufferView: ptr::null(),
         });
-        (self.fns.vkUpdateDescriptorSets)(self.device, 3, writes.as_ptr(), 0, ptr::null());
+        (self.fns.vkUpdateDescriptorSets)(self.device, 4, writes.as_ptr(), 0, ptr::null());
 
         check_vk((self.fns.vkResetCommandBuffer)(self.cmd_buf, 0))?;
         let begin = VkCommandBufferBeginInfo {
@@ -801,6 +870,7 @@ impl VulkanBackend {
         &self,
         x: &[f32],
         w_gpu: &GpuBuffer,
+        byte_offset: usize,
         m: usize,
         n: usize,
         k: usize,
@@ -822,15 +892,16 @@ impl VulkanBackend {
 
         unsafe {
             ptr::copy_nonoverlapping(x.as_ptr(), a_ptr, x.len());
+            let w_elem_off = (byte_offset / 4) as u32;
             if m == 1 {
-                let pc = [n as u32, k as u32];
-                let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
+                let pc = [n as u32, k as u32, 0u32, w_elem_off];
+                let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 16);
                 let gx = (n as u32).min(65535);
                 let gy = (n as u32).div_ceil(65535);
                 self.dispatch_3buf(self.pl_matvec, buf_a, w_gpu.buffer, buf_c, bytes, gx, gy, 1)?;
             } else {
-                let pc = [m as u32, n as u32, k as u32];
-                let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 12);
+                let pc = [m as u32, n as u32, k as u32, 0u32, w_elem_off];
+                let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 20);
                 self.dispatch_3buf(
                     self.pl_matmul,
                     buf_a,
@@ -881,14 +952,14 @@ impl VulkanBackend {
             ptr::copy_nonoverlapping(x.as_ptr(), a_ptr, x.len());
             ptr::copy_nonoverlapping(w.as_ptr(), b_ptr, w.len());
             if m == 1 {
-                let pc = [n as u32, k as u32];
-                let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
+                let pc = [n as u32, k as u32, 0u32, 0u32];
+                let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 16);
                 let gx = (n as u32).min(65535);
                 let gy = (n as u32).div_ceil(65535);
                 self.dispatch_3buf(self.pl_matvec, buf_a, buf_b, buf_c, bytes, gx, gy, 1)?;
             } else {
-                let pc = [m as u32, n as u32, k as u32];
-                let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 12);
+                let pc = [m as u32, n as u32, k as u32, 0u32, 0u32];
+                let bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 20);
                 self.dispatch_3buf(
                     self.pl_matmul,
                     buf_a,
@@ -1351,6 +1422,7 @@ impl VulkanBackend {
             kv_ring_cap: u32,
             num_splits: u32,
             kv_is_q8: u32,
+            use_vis_bidir: u32,
         }
         let pc = GqaPc {
             seq_len: seq_len as u32,
@@ -1363,6 +1435,7 @@ impl VulkanBackend {
             kv_ring_cap: kv_ring_cap as u32,
             num_splits: num_splits as u32,
             kv_is_q8: u32::from(kv_is_q8),
+            use_vis_bidir: 0,
         };
 
         unsafe {
@@ -1445,15 +1518,26 @@ impl Drop for VulkanBackend {
                 s.a = None;
                 s.b = None;
                 s.c = None;
+                for slot in &mut s.slots {
+                    *slot = None;
+                }
             }
+            self.dummy_buf = None;
             for (layout, pl) in [
                 self.pl_matmul,
                 self.pl_matvec,
                 self.pl_matvec_quant,
                 self.pl_rmsnorm,
+                self.pl_rmsnorm_residual,
+                self.pl_rmsnorm_rope_kv,
                 self.pl_geglu,
+                self.pl_elementwise,
                 self.pl_gqa_attn,
                 self.pl_gqa_attn_reduce,
+                self.pl_moe_topk,
+                self.pl_moe_gate_up,
+                self.pl_moe_down_reduce,
+                self.pl_argmax,
             ] {
                 (self.fns.vkDestroyPipeline)(self.device, pl, ptr::null());
                 (self.fns.vkDestroyPipelineLayout)(self.device, layout, ptr::null());
@@ -1807,5 +1891,246 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_q8 < 1e-4, "vulkan q8_0 split-kv gqa max_diff={max_q8}");
+    }
+
+    #[test]
+    fn vulkan_session_ops_match_cpu() {
+        let Ok(vk) = VulkanBackend::new() else {
+            return;
+        };
+        // 1. rmsnorm_residual_add
+        let rows = 17usize;
+        let d = 64usize;
+        let eps = 1e-6f32;
+        let out_scale = 0.95f32;
+        let x: Vec<f32> = (0..rows * d).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let w: Vec<f32> = (0..d)
+            .map(|i| 1.0 + ((i as f32) * 0.07).cos() * 0.1)
+            .collect();
+        let h_init: Vec<f32> = (0..rows * d).map(|i| ((i as f32) * 0.19).cos()).collect();
+        let w_gpu = vk.create_buffer_with_data(&w).unwrap();
+        let got_h = {
+            let mut sess = vk.begin_session().unwrap();
+            let bx = sess.ensure_slot(VK_SCRATCH_TMP, rows * d * 4).unwrap();
+            let bh = sess.ensure_slot(VK_SCRATCH_H, rows * d * 4).unwrap();
+            sess.write_f32(bx, &x);
+            sess.write_f32(bh, &h_init);
+            sess.rmsnorm_residual_add(bx, Some(&w_gpu), bh, rows, d, eps, out_scale)
+                .unwrap();
+            sess.read_f32(bh, 0, rows * d).unwrap()
+        };
+        let mut exp_h = h_init.clone();
+        for r in 0..rows {
+            let xr = &x[r * d..(r + 1) * d];
+            let ms: f32 = xr.iter().map(|v| v * v).sum::<f32>() / (d as f32);
+            let inv = (ms + eps).sqrt().recip();
+            for i in 0..d {
+                exp_h[r * d + i] = (exp_h[r * d + i] + xr[i] * inv * w[i]) * out_scale;
+            }
+        }
+        let max_rr = got_h
+            .iter()
+            .zip(exp_h.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_rr < 1e-5, "rmsnorm_residual max_diff={max_rr}");
+
+        // 2. rmsnorm_rope_kv (Q mode=0 and KV F16 mode=1)
+        let seq_len = 65usize;
+        let nh = 4usize;
+        let hd = 32usize;
+        let inv_freq: Vec<f32> = (0..hd / 2)
+            .map(|i| 1.0f32 / 10000.0f32.powf((2 * i) as f32 / (hd as f32)))
+            .collect();
+        let q_in: Vec<f32> = (0..seq_len * nh * hd)
+            .map(|i| ((i as f32) * 0.09).sin())
+            .collect();
+        let qn: Vec<f32> = (0..hd)
+            .map(|i| 1.0 + ((i as f32) * 0.05).sin() * 0.1)
+            .collect();
+        let qn_gpu = vk.create_buffer_with_data(&qn).unwrap();
+        let freq_gpu = vk.create_buffer_with_data(&inv_freq).unwrap();
+        let got_q = {
+            let mut sess = vk.begin_session().unwrap();
+            let bq = sess.ensure_slot(VK_SCRATCH_Q, q_in.len() * 4).unwrap();
+            sess.write_f32(bq, &q_in);
+            sess.rmsnorm_rope_kv(
+                bq,
+                Some(&qn_gpu),
+                Some(&freq_gpu),
+                bq.raw,
+                seq_len,
+                0,
+                nh,
+                hd,
+                eps,
+                0,
+                false,
+                0,
+            )
+            .unwrap();
+            sess.read_f32(bq, 0, q_in.len()).unwrap()
+        };
+        let mut exp_q = vec![0.0f32; q_in.len()];
+        for t in 0..seq_len {
+            for h in 0..nh {
+                let base = (t * nh + h) * hd;
+                let ms: f32 =
+                    q_in[base..base + hd].iter().map(|v| v * v).sum::<f32>() / (hd as f32);
+                let inv = (ms + eps).sqrt().recip();
+                for i in 0..hd / 2 {
+                    let x0 = q_in[base + i] * inv * qn[i];
+                    let x1 = q_in[base + hd / 2 + i] * inv * qn[hd / 2 + i];
+                    let (s, c) = ((t as f32) * inv_freq[i]).sin_cos();
+                    exp_q[base + i] = x0 * c - x1 * s;
+                    exp_q[base + hd / 2 + i] = x0 * s + x1 * c;
+                }
+            }
+        }
+        let max_q = got_q
+            .iter()
+            .zip(exp_q.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_q < 1e-4, "rmsnorm_rope_kv Q max_diff={max_q}");
+
+        // 3. rmsnorm_rope_kv (KV F16 mode=1) + gqa_attention in a single session
+        let nkvh = 2usize;
+        let k_in: Vec<f32> = (0..seq_len * nkvh * hd)
+            .map(|i| ((i as f32) * 0.11).cos())
+            .collect();
+        let v_in: Vec<f32> = (0..seq_len * nkvh * hd)
+            .map(|i| ((i as f32) * 0.17).sin())
+            .collect();
+        let mut kv_sess = None;
+        let got_o = {
+            let mut sess = vk.begin_session().unwrap();
+            let bq = sess.ensure_slot(VK_SCRATCH_Q, q_in.len() * 4).unwrap();
+            let bk = sess.ensure_slot(VK_SCRATCH_K, k_in.len() * 4).unwrap();
+            let bv = sess.ensure_slot(VK_SCRATCH_V, v_in.len() * 4).unwrap();
+            let bo = sess
+                .ensure_slot(VK_SCRATCH_ATTN_OUT, q_in.len() * 4)
+                .unwrap();
+            let bsp = sess
+                .ensure_slot(VK_SCRATCH_ATTN_SPLIT, nh * 32 * (2 + hd) * 4)
+                .unwrap();
+            sess.ensure_kv_buf(&mut kv_sess, 0, seq_len * nkvh * hd, 512 * nkvh * hd)
+                .unwrap();
+            sess.write_f32(bq, &q_in);
+            sess.write_f32(bk, &k_in);
+            sess.write_f32(bv, &v_in);
+            sess.rmsnorm_rope_kv(
+                bq,
+                Some(&qn_gpu),
+                Some(&freq_gpu),
+                bq.raw,
+                seq_len,
+                0,
+                nh,
+                hd,
+                eps,
+                0,
+                false,
+                0,
+            )
+            .unwrap();
+            let kv_raw = kv_sess.as_ref().unwrap().raw();
+            sess.rmsnorm_rope_kv(
+                bv, None, None, kv_raw, seq_len, 0, nkvh, hd, eps, 1, true, 0,
+            )
+            .unwrap();
+            sess.rmsnorm_rope_kv(
+                bk,
+                Some(&qn_gpu),
+                Some(&freq_gpu),
+                kv_raw,
+                seq_len,
+                0,
+                nkvh,
+                hd,
+                eps,
+                1,
+                false,
+                0,
+            )
+            .unwrap();
+            sess.gqa_attention(
+                bq,
+                kv_sess.as_ref().unwrap(),
+                None,
+                bo,
+                bsp,
+                seq_len,
+                0,
+                seq_len,
+                nh,
+                nkvh,
+                hd,
+                Some(4),
+                false,
+                0,
+            )
+            .unwrap();
+            sess.read_f32(bo, 0, q_in.len()).unwrap()
+        };
+        let mut exp_k = vec![0.0f32; k_in.len()];
+        let mut exp_v = vec![0.0f32; v_in.len()];
+        for t in 0..seq_len {
+            for h in 0..nkvh {
+                let base = (t * nkvh + h) * hd;
+                let msk: f32 =
+                    k_in[base..base + hd].iter().map(|v| v * v).sum::<f32>() / (hd as f32);
+                let invk = (msk + eps).sqrt().recip();
+                for i in 0..hd / 2 {
+                    let x0 = k_in[base + i] * invk * qn[i];
+                    let x1 = k_in[base + hd / 2 + i] * invk * qn[hd / 2 + i];
+                    let (s, c) = ((t as f32) * inv_freq[i]).sin_cos();
+                    exp_k[base + i] = x0 * c - x1 * s;
+                    exp_k[base + hd / 2 + i] = x0 * s + x1 * c;
+                }
+                let msv: f32 =
+                    v_in[base..base + hd].iter().map(|v| v * v).sum::<f32>() / (hd as f32);
+                let invv = (msv + eps).sqrt().recip();
+                for i in 0..hd {
+                    exp_v[base + i] = v_in[base + i] * invv;
+                }
+            }
+        }
+        let exp_o = crate::backend::cpu::causal_gqa_attention(
+            &exp_q,
+            &exp_k,
+            &exp_v,
+            seq_len,
+            0,
+            seq_len,
+            nh,
+            nkvh,
+            hd,
+            Some(4),
+            None,
+            0,
+            4,
+        );
+        let max_o = got_o
+            .iter()
+            .zip(exp_o.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_o < 5e-3, "session rope+kv+gqa max_diff={max_o}");
+
+        // 4. Two-stage on-GPU argmax
+        let vocab = 4099usize;
+        let mut logits = vec![-1.0f32; vocab];
+        logits[3141] = 7.25;
+        let got_idx = {
+            let mut sess = vk.begin_session().unwrap();
+            let bl = sess.ensure_slot(VK_SCRATCH_LOGITS, vocab * 4).unwrap();
+            let bt = sess.ensure_slot(VK_SCRATCH_ARGMAX_TMP, 128 * 8).unwrap();
+            let bo = sess.ensure_slot(VK_SCRATCH_ARGMAX_OUT, 16).unwrap();
+            sess.write_f32(bl, &logits);
+            sess.argmax_launch(bl, 0, vocab, bt, bo, 0).unwrap();
+            sess.read_u32_scalar(bo).unwrap()
+        };
+        assert_eq!(got_idx, 3141, "session argmax mismatch");
     }
 }

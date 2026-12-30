@@ -9,6 +9,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
 layout(set = 0, binding = 1) readonly buffer BufKV { uint KV[]; };
 layout(set = 0, binding = 2) writeonly buffer BufOut { float Out[]; };
+layout(set = 0, binding = 3) readonly buffer BufVisBids { int VisBids[]; };
 
 layout(push_constant) uniform PushConstants {
     uint seq_len;
@@ -21,6 +22,7 @@ layout(push_constant) uniform PushConstants {
     uint kv_ring_cap;
     uint num_splits;
     uint kv_is_q8;
+    uint use_vis_bidir;
 } pc;
 
 vec2 decode_q8_pair(uint base_u32, uint pair_idx) {
@@ -56,8 +58,9 @@ void main() {
     }
 
     uint q_pos = pc.past_len + qi;
-    uint ki_end = min(q_pos + 1u, pc.total_kv);
-    uint ki_start = (pc.sliding_window > 0u && q_pos + 1u > pc.sliding_window)
+    int qb = (pc.use_vis_bidir != 0u) ? VisBids[qi] : -1;
+    uint ki_end = (pc.use_vis_bidir != 0u) ? pc.total_kv : min(q_pos + 1u, pc.total_kv);
+    uint ki_start = (pc.use_vis_bidir == 0u && pc.sliding_window > 0u && q_pos + 1u > pc.sliding_window)
                   ? (q_pos + 1u - pc.sliding_window) : 0u;
 
     uint s_start = ki_start;
@@ -97,6 +100,13 @@ void main() {
 
     uint q8_head_u32 = (hd >> 5u) * 9u;
     for (uint ki = s_start; ki < s_end; ++ki) {
+        if (pc.use_vis_bidir != 0u) {
+            bool causal = (ki <= q_pos);
+            bool same_block = (qb >= 0 && ki >= pc.past_len && qb == VisBids[ki - pc.past_len]);
+            uint dist = (q_pos >= ki) ? (q_pos - ki) : (ki - q_pos);
+            bool in_win = (pc.sliding_window == 0u) || (dist < pc.sliding_window);
+            if (!((causal || same_block) && in_win)) continue;
+        }
         uint slot = (pc.kv_ring_cap > 0u) ? (ki % pc.kv_ring_cap) : ki;
         uint kv_base = (pc.kv_is_q8 != 0u)
             ? ((slot * pc.num_kv_heads + kvh) * (q8_head_u32 << 1u))

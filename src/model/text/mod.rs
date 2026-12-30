@@ -5,6 +5,7 @@ pub mod embedding;
 pub mod kv_cache;
 mod loader;
 mod metal_forward;
+mod vulkan_forward;
 
 pub use embedding::EmbeddingTable;
 pub use kv_cache::{
@@ -14,6 +15,7 @@ pub use kv_cache::{
 use crate::backend::cpu::{gelu_pytorch_tanh, silu, softmax_inplace};
 use crate::backend::cuda::{CUdeviceptr, CudaBuffer};
 use crate::backend::metal::MetalBuffer;
+use crate::backend::vulkan::GpuBuffer;
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
 use crate::model::config::{Gemma4TextConfig, RopeParams};
@@ -24,6 +26,7 @@ pub(crate) struct GpuNorm {
     host: Vec<f32>,
     cuda: Option<CudaBuffer>,
     metal: Option<MetalBuffer>,
+    vulkan: Option<GpuBuffer>,
 }
 
 impl GpuNorm {
@@ -36,7 +39,16 @@ impl GpuNorm {
             Backend::Metal(mt) => Some(mt.create_buffer_f32(&host)?),
             _ => None,
         };
-        Ok(Self { host, cuda, metal })
+        let vulkan = match backend {
+            Backend::Vulkan(vk) => Some(vk.create_buffer_with_data(&host)?),
+            _ => None,
+        };
+        Ok(Self {
+            host,
+            cuda,
+            metal,
+            vulkan,
+        })
     }
 
     #[inline]
@@ -52,6 +64,11 @@ impl GpuNorm {
     #[inline]
     pub(crate) fn metal_buf(&self) -> Option<&MetalBuffer> {
         self.metal.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn vk_buf(&self) -> Option<&GpuBuffer> {
+        self.vulkan.as_ref()
     }
 }
 
@@ -214,6 +231,27 @@ impl Gemma4TextModel {
                         )));
                     }
                     eprintln!("[Metal fallback text_decoder]: {e}");
+                }
+            }
+        }
+        if let Backend::Vulkan(vk) = backend {
+            match self.forward_vulkan_hidden(
+                inputs_embeds,
+                token_ple,
+                vision_block_ids,
+                seq_len,
+                cache,
+                vk,
+            ) {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    if cache.seq_len > 0 {
+                        return Err(Error::Backend(format!(
+                            "Vulkan text_decoder failed with active GPU KV cache (seq_len={}): {e}",
+                            cache.seq_len
+                        )));
+                    }
+                    eprintln!("[Vulkan fallback text_decoder]: {e}");
                 }
             }
         }
