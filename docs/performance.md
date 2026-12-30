@@ -62,6 +62,7 @@ On `x86_64`, `cpu/` uses runtime CPUID detection (`avx2`, `fma`, `f16c`) without
 - Dynamically loads macOS `Metal.framework` and `libobjc.A.dylib` via pure-Rust `extern "C"` Objective-C runtime FFI (`objc_msgSend`)—zero Xcode build dependency and zero external crates.
 - JIT-compiles embedded Metal Shading Language (MSL) compute kernels via `newLibraryWithSource:options:error:` at startup.
 - **Unified Memory (`MTLResourceStorageModeShared`)**: Maps quantized GGML weights (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`) directly in Apple Silicon shared CPU/GPU memory with zero staging copies, using simdgroup-reduced GEMV (`simd_sum`), lane-parallel `Q4_K`/`Q5_K`/`Q6_K` super-blocks, 8-token tiled `Q4_0`/`Q8_0` batch prefill, fused `mlp_gate_up_geglu`, batched MoE, RMSNorm, GeGLU, and GPU vision attention.
+- **Full GPU-Resident Decoder (`MetalSession`)**: Encodes all decoder layers, RMSNorms, RoPE + KV writes, FlashDecoding Split-KV attention, MLP/MoE, PLE, `lm_head`, and two-stage greedy `argmax` into a single `MTLCommandBuffer` and `MTLComputeCommandEncoder` with zero intermediate CPU–GPU syncs or copies.
 - **Resident GPU `F16`/`Q8_0` KV Cache & FlashDecoding Split-KV Attention (`gqa_attn_f16`, `gqa_attn_split_f16`, `gqa_attn_reduce_f32`)**: Stores per-layer KV caches in `F16` *(default)* or `Q8_0` (`--kv-type q8_0`, linear 512-token growth + sliding-window ring buffers) and executes `half4`-vectorized Split-KV decode attention in a single command buffer.
 
 ### Vulkan 1.1+ Compute (`src/backend/vulkan/`, `shaders/`)
@@ -79,8 +80,7 @@ On `x86_64`, `cpu/` uses runtime CPUID detection (`avx2`, `fma`, `f16c`) without
 - **Zero-Copy Cross-Layer KV Sharing**: On `E2B` (20/35 layers) and `E4B` (18/42 layers), shared layers skip `k_proj`, `v_proj`, `k_norm`, `v_norm`, and KV-cache writes entirely, reading directly from the source layer's `LayerKvCache`. This cuts KV-cache memory by **~57% on E2B** and **~43% on E4B**.
 - **Sparse MoE Execution (`26B-A4B`)**: Only the `top_k_experts` (8 out of 128) selected by `Gemma4TextRouter` are evaluated per token, keeping active FLOPs at ~6.25% of total expert parameters.
 - **Last-Token-Only `lm_head`**: During prefill and decode (when `all_logits = false`), only the final token's hidden state is projected against the `262,144`-row vocabulary matrix, avoiding $O(\text{seq\textunderscore{}len} \times V \times d)$ wasted compute on prompt tokens.
-- **`attention_k_eq_v` (`26B-A4B`)**: Eliminates `v_proj` compute and weights on full-attention layers.
-
+- **`attention_k_eq_v` (`12B`, `26B-A4B`, `31B`)**: Eliminates `v_proj` compute and weights on full-attention layers.
 - **Vision Padding-Patch Compaction**: Strips `(-1, -1)` padding patches before running the ViT encoder, cutting vision attention work by up to 2–3.5× on non-square images with bit-identical output.
 - **Lossless MTP Speculative Decoding**: Verifies `K + 1` tokens in a single batched pass when `--mtp` is attached.
 - **Server Prefix KV-Cache Reuse**: `gemma4 serve` retains the KV cache across consecutive chat/coding-agent turns and only prefills newly appended tokens when the prompt prefix matches.
@@ -90,5 +90,4 @@ On `x86_64`, `cpu/` uses runtime CPUID detection (`avx2`, `fma`, `f16c`) without
 ## 4. Roadmap for Further Speedups
 
 1. **Expert-Grouped MoE Batching**: Group tokens by selected expert ID during multi-token prefill and MTP verification on `26B-A4B` so shared experts are read from VRAM once per batch.
-2. **Full GPU-Resident Apple Metal Decoder Loop**: Move RoPE, norms, residual adds, and greedy `argmax` into a single Metal command buffer per decode step (mirroring the CUDA GPU-resident path).
-3. **AVX-512 VNNI**: Add `vpdpbusd` integer quantized GEMV/GEMM kernels on AVX-512 VNNI CPUs.
+2. **AVX-512 VNNI**: Add `vpdpbusd` integer quantized GEMV/GEMM kernels on AVX-512 VNNI CPUs.
