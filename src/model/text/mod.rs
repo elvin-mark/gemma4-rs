@@ -4,6 +4,7 @@ mod cuda_forward;
 pub mod embedding;
 pub mod kv_cache;
 mod loader;
+mod metal_forward;
 
 pub use embedding::EmbeddingTable;
 pub use kv_cache::{
@@ -12,15 +13,17 @@ pub use kv_cache::{
 
 use crate::backend::cpu::{gelu_pytorch_tanh, silu, softmax_inplace};
 use crate::backend::cuda::{CUdeviceptr, CudaBuffer};
+use crate::backend::metal::MetalBuffer;
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
 use crate::model::config::{Gemma4TextConfig, RopeParams};
 
 /// 1D f32 parameter vector (RMSNorm weights, router scales, RoPE inv_freq) kept on host
-/// and optionally uploaded once to CUDA VRAM for zero-PCIe-bounce GPU-resident decoding.
+/// and optionally uploaded once to CUDA VRAM / Metal unified memory for GPU-resident decoding.
 pub(crate) struct GpuNorm {
     host: Vec<f32>,
     cuda: Option<CudaBuffer>,
+    metal: Option<MetalBuffer>,
 }
 
 impl GpuNorm {
@@ -29,7 +32,11 @@ impl GpuNorm {
             Backend::Cuda(cu) => Some(cu.create_buffer_f32(&host)?),
             _ => None,
         };
-        Ok(Self { host, cuda })
+        let metal = match backend {
+            Backend::Metal(mt) => Some(mt.create_buffer_f32(&host)?),
+            _ => None,
+        };
+        Ok(Self { host, cuda, metal })
     }
 
     #[inline]
@@ -40,6 +47,11 @@ impl GpuNorm {
     #[inline]
     pub(crate) fn cuda_ptr(&self) -> Option<CUdeviceptr> {
         self.cuda.as_ref().map(|b| b.ptr())
+    }
+
+    #[inline]
+    pub(crate) fn metal_buf(&self) -> Option<&MetalBuffer> {
+        self.metal.as_ref()
     }
 }
 
@@ -181,6 +193,27 @@ impl Gemma4TextModel {
                         )));
                     }
                     eprintln!("[CUDA fallback text_decoder]: {e}");
+                }
+            }
+        }
+        if let Backend::Metal(mt) = backend {
+            match self.forward_metal_hidden(
+                inputs_embeds,
+                token_ple,
+                vision_block_ids,
+                seq_len,
+                cache,
+                mt,
+            ) {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    if cache.seq_len > 0 {
+                        return Err(Error::Backend(format!(
+                            "Metal text_decoder failed with active GPU KV cache (seq_len={}): {e}",
+                            cache.seq_len
+                        )));
+                    }
+                    eprintln!("[Metal fallback text_decoder]: {e}");
                 }
             }
         }

@@ -16,6 +16,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+use crate::formats::SharedBytes;
 
 pub(super) type Id = *mut c_void;
 pub(super) type Sel = *mut c_void;
@@ -141,6 +142,18 @@ impl ObjcFns {
     }
 
     #[inline]
+    pub(super) unsafe fn msg0_u64(&self, obj: Id, sel: Sel) -> u64 {
+        let f: unsafe extern "C" fn(Id, Sel) -> u64 = std::mem::transmute(self.objc_msgSend);
+        f(obj, sel)
+    }
+
+    #[inline]
+    pub(super) unsafe fn msg0_bool(&self, obj: Id, sel: Sel) -> bool {
+        let f: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(self.objc_msgSend);
+        f(obj, sel) != 0
+    }
+
+    #[inline]
     pub(super) unsafe fn msg0_void(&self, obj: Id, sel: Sel) {
         let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(self.objc_msgSend);
         f(obj, sel);
@@ -192,6 +205,21 @@ impl ObjcFns {
         let f: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) -> Id =
             std::mem::transmute(self.objc_msgSend);
         f(dev, sel, bytes, len, opts)
+    }
+
+    #[inline]
+    pub(super) unsafe fn new_buf_bytes_no_copy(
+        &self,
+        dev: Id,
+        sel: Sel,
+        bytes: *mut c_void,
+        len: usize,
+        opts: usize,
+        deallocator: *const c_void,
+    ) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel, *mut c_void, usize, usize, *const c_void) -> Id =
+            std::mem::transmute(self.objc_msgSend);
+        f(dev, sel, bytes, len, opts, deallocator)
     }
 
     #[inline]
@@ -293,6 +321,9 @@ pub struct MetalBuffer {
     pub(super) handle: Arc<MetalContextHandle>,
     pub(super) buf: Id,
     pub(super) capacity_bytes: usize,
+    /// Optional mmap-backed `SharedBytes` kept alive for the lifetime of a `NoCopy` `MTLBuffer`.
+    /// Released only after `Drop::drop` releases `self.buf`.
+    pub(super) _backing: Option<SharedBytes>,
 }
 
 // SAFETY: `MetalBuffer` retains its `MTLBuffer` and owning `MetalContextHandle`; mutable scratch

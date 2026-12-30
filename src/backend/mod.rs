@@ -6,7 +6,7 @@ pub mod vulkan;
 use std::sync::Arc;
 
 use crate::backend::cuda::{CudaBackend, CudaBuffer, CudaWeightDesc};
-use crate::backend::metal::{MetalBackend, MetalBuffer};
+use crate::backend::metal::{MetalBackend, MetalBuffer, MetalWeightDesc};
 use crate::backend::vulkan::{GpuBuffer, VulkanBackend};
 use crate::error::Result;
 use crate::formats::gguf::GgmlType;
@@ -121,9 +121,28 @@ impl WeightMatrix {
         Some((buf0, qtype_id, row_bytes, stride))
     }
 
+    pub(crate) fn metal_desc(&self) -> Option<MetalWeightDesc<'_>> {
+        let GpuWeightBuf::Metal { buf, byte_offset } = self.gpu_buf.as_ref()? else {
+            return None;
+        };
+        let quant = match &self.storage {
+            WeightStorage::F32(_) => None,
+            WeightStorage::Quantized { ggml_type, .. } => {
+                Some((*ggml_type as u32, ggml_type.row_bytes(self.in_features)))
+            }
+        };
+        Some(MetalWeightDesc {
+            buf,
+            byte_offset: *byte_offset,
+            quant,
+            out_features: self.out_features,
+            in_features: self.in_features,
+        })
+    }
+
     pub(crate) fn metal_packed_moe_slices(
         exps: &[WeightMatrix],
-    ) -> Option<(&MetalBuffer, u32, usize, usize)> {
+    ) -> Option<(&MetalBuffer, usize, u32, usize, usize)> {
         let first = exps.first()?;
         let GpuWeightBuf::Metal {
             buf: buf0,
@@ -132,9 +151,6 @@ impl WeightMatrix {
         else {
             return None;
         };
-        if *off0 != 0 {
-            return None;
-        }
         let (qtype_id, row_bytes) = match &first.storage {
             WeightStorage::F32(_) => (0u32, first.in_features * 4),
             WeightStorage::Quantized { ggml_type, .. } => {
@@ -149,14 +165,14 @@ impl WeightMatrix {
             else {
                 return None;
             };
-            if !Arc::ptr_eq(buf0, buf1) || *off1 == 0 {
+            if !Arc::ptr_eq(buf0, buf1) || *off1 <= *off0 {
                 return None;
             }
-            *off1
+            *off1 - *off0
         } else {
             first.out_features * row_bytes
         };
-        Some((buf0, qtype_id, row_bytes, stride))
+        Some((buf0, *off0, qtype_id, row_bytes, stride))
     }
 
     pub fn new(
@@ -239,10 +255,13 @@ impl WeightMatrix {
                 buf: Arc::new(cu.create_buffer_bytes(&raw)?),
                 byte_offset: 0,
             }),
-            Backend::Metal(mt) => Some(GpuWeightBuf::Metal {
-                buf: Arc::new(mt.create_buffer_bytes(&raw)?),
-                byte_offset: 0,
-            }),
+            Backend::Metal(mt) => {
+                let (buf, byte_offset) = mt.create_buffer_from_shared(&raw)?;
+                Some(GpuWeightBuf::Metal {
+                    buf: Arc::new(buf),
+                    byte_offset,
+                })
+            }
             Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan(Arc::new(
                 vk.create_device_buffer_bytes(&raw)?,
             ))),
@@ -333,7 +352,14 @@ impl WeightMatrix {
             _ => None,
         };
         let shared_metal = match backend {
-            Backend::Metal(mt) => Some(Arc::new(mt.create_buffer_bytes(raw)?)),
+            Backend::Metal(mt) => {
+                let (buf, base_off) = if let Some(shared) = shared_raw {
+                    mt.create_buffer_from_shared(shared)?
+                } else {
+                    (mt.create_buffer_bytes(raw)?, 0)
+                };
+                Some((Arc::new(buf), base_off))
+            }
             _ => None,
         };
 
@@ -365,7 +391,7 @@ impl WeightMatrix {
                         byte_offset: offset,
                     }),
                 });
-            } else if let Some(mt_buf) = &shared_metal {
+            } else if let Some((mt_buf, base_off)) = &shared_metal {
                 let storage = if ggml_type == GgmlType::F32 {
                     let data: Vec<f32> = slice_raw
                         .as_chunks::<4>()
@@ -386,7 +412,7 @@ impl WeightMatrix {
                     storage,
                     gpu_buf: Some(GpuWeightBuf::Metal {
                         buf: Arc::clone(mt_buf),
-                        byte_offset: offset,
+                        byte_offset: base_off + offset,
                     }),
                 });
             } else if let Some(shared) = shared_raw {
@@ -867,8 +893,8 @@ impl Backend {
 
         if let Backend::Metal(mt) = self {
             if let (
-                Some((gu_buf, gu_qt, gu_rb, gu_stride)),
-                Some((dn_buf, dn_qt, dn_rb, dn_stride)),
+                Some((gu_buf, gu_off, gu_qt, gu_rb, gu_stride)),
+                Some((dn_buf, dn_off, dn_qt, dn_rb, dn_stride)),
             ) = (
                 WeightMatrix::metal_packed_moe_slices(gate_up_exps),
                 WeightMatrix::metal_packed_moe_slices(down_exps),
@@ -876,10 +902,12 @@ impl Backend {
                 match mt.moe_top_k_quantized_resident(
                     x_tok,
                     gu_buf,
+                    gu_off,
                     gu_qt,
                     gu_rb,
                     gu_stride,
                     dn_buf,
+                    dn_off,
                     dn_qt,
                     dn_rb,
                     dn_stride,
