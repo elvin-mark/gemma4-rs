@@ -1,6 +1,6 @@
 # Architecture Deep Dive: Multi-Model & Multi-Hardware Design
 
-`gemma4-rs` is a **zero-dependency** pure-Rust inference engine built to run four distinct Google Gemma 4–family architectures (`E2B`, `E4B`, `26B-A4B`, and `EmbeddingGemma 2`) plus optional **MTP speculative drafters** across four compute backends (**NVIDIA CUDA**, **Apple Metal**, **Vulkan 1.1+**, and **multi-threaded x86_64 AVX2 / ARM64 NEON CPU**)—all without a single external crate in `Cargo.toml`.
+`gemma4-rs` is a **zero-dependency** pure-Rust inference engine built to run six distinct Google Gemma 4–family architectures (`E2B`, `E4B`, `12B`, `26B-A4B`, `31B`, and `EmbeddingGemma 2`) plus optional **MTP speculative drafters** across four compute backends (**NVIDIA CUDA**, **Apple Metal**, **Vulkan 1.1+**, and **multi-threaded x86_64 AVX2 / ARM64 NEON CPU**)—all without a single external crate in `Cargo.toml`.
 
 This document explains *how* the codebase stays unified and minimal while supporting that diversity of **model architectures**, **weight formats**, **modalities**, and **hardware backends**.
 
@@ -38,20 +38,22 @@ flowchart TB
         GEN["generate.rs &amp; constrained/<br/>Sampling · Penalties · JSON Schema"]
         VIS["vision.rs → Gemma4VisionModel"]
         AU["audio.rs → Gemma4AudioModel"]
+        MM["multimodal.rs → Unified Vision/Audio (12B)"]
         MTP["mtp.rs → Gemma4MtpDrafter"]
         CFG --> TOP
         TOP --> TXT
         TOP --> GEN
         TOP --> VIS
         TOP --> AU
+        TOP --> MM
         TOP --> MTP
     end
 
     subgraph HW["Hardware Abstraction Layer (src/backend/)"]
         BM["mod.rs → Backend &amp; WeightMatrix"]
-        CU["cuda/<br/>NVRTC + CUDA Graphs"]
-        MT["metal/<br/>Metal.framework + MSL"]
-        VK["vulkan/<br/>GLSL → SPIR-V"]
+        CU["cuda/<br/>NVRTC + CudaSession + CUDA Graphs"]
+        MT["metal/<br/>Metal.framework + MSL + MetalSession"]
+        VK["vulkan/<br/>GLSL → SPIR-V + VulkanSession"]
         CPU["cpu/<br/>AVX2+FMA / NEON pool"]
         BM --> CU
         BM --> MT
@@ -69,8 +71,8 @@ flowchart TB
 ### Design Principle: Normalize Early, Specialize Late
 Instead of maintaining separate inference pipelines for each model variant or file format:
 1. **Format differences** (Hugging Face `SafeTensors` vs. `llama.cpp` `GGUF` + companion `mmproj`) are normalized once during loading into a single `Gemma4Config` and a single `Gemma4Model`.
-2. **Model architecture differences** (`E2B`, `E4B`, `26B-A4B`, `EmbeddingGemma 2`) are expressed as clean config flags and optional sub-blocks inside a single `DecoderLayer` struct in `src/model/text/mod.rs`.
-3. **Hardware differences** (`CUDA`, `Metal`, `Vulkan`, `CPU`) are isolated behind `Backend` and `WeightMatrix` in `src/backend/mod.rs`, with a dedicated GPU-resident fast path on CUDA for maximum decode throughput.
+2. **Model architecture differences** (`E2B`, `E4B`, `12B`, `26B-A4B`, `31B`, `EmbeddingGemma 2`) are expressed as clean config flags and optional sub-blocks inside a single `DecoderLayer` struct in `src/model/text/mod.rs`.
+3. **Hardware differences** (`CUDA`, `Metal`, `Vulkan`, `CPU`) are isolated behind `Backend` and `WeightMatrix` in `src/backend/mod.rs`, with dedicated GPU-resident single-stream / single-command-buffer fast paths across **CUDA (`CudaSession` + CUDA Graphs)**, **Apple Metal (`MetalSession`)**, and **Vulkan (`VulkanSession`)** for maximum decode throughput.
 
 ---
 
@@ -90,7 +92,7 @@ flowchart LR
     CHK -- "Yes (GGUF file)" --> GG_OPEN["GgufFile::open<br/>(mmap v2/v3)"]
     GG_OPEN --> GG_CFG["Gemma4Config::from_gguf<br/>arch: gemma4 | gemma-embedding2"]
     GG_CFG --> GG_MMPROJ{"--mmproj<br/>provided?"}
-    GG_MMPROJ -- "Yes" --> MM_LOAD["Load gemma4v / gemma4a<br/>(4D CHW → HWC patch transpose,<br/>pre-softplus per_dim_scale)"]
+    GG_MMPROJ -- "Yes" --> MM_LOAD["Load gemma4v / gemma4a<br/>or unified gemma4uv / gemma4ua (12B)<br/>(4D CHW → HWC patch transpose,<br/>pre-softplus per_dim_scale)"]
     GG_MMPROJ -- "No" --> BUILD
     MM_LOAD --> BUILD
 
@@ -107,32 +109,33 @@ flowchart LR
 | **`attention_k_eq_v` detection** (GGUF) | Detected automatically by checking whether the first `full_attention` layer omits `blk.{idx}.attn_v.weight`. |
 | **Vision `mmproj` patch weights** | `llama.cpp` stores `v.patch_embd.weight` in 4D `CHW` order; `vision.rs` transposes it to `HWC` at load time to match Hugging Face. |
 | **Audio `per_dim_scale`** (`mmproj`) | Pre-softplus weights from GGUF are handled cleanly inside `audio.rs` so logits match PyTorch and `llama.cpp`. |
+| **Encoder-free unified multimodal** (`12B`) | `multimodal.rs` loads `gemma4uv` (merged `48×48×3` pixel patches with 2D `mm_posemb`) and `gemma4ua` (raw 16 kHz waveform frames) from SafeTensors or `mmproj` GGUF without a separate ViT/Conformer tower. |
 | **Compact embeddings & MoE experts** | `EmbeddingTable` keeps GGUF token/PLE tables quantized directly over zero-copy `mmap`-backed `SharedBytes` and dequantizes only requested rows. Packed 3D MoE expert tensors are uploaded into a **single contiguous GPU buffer** (`from_quantized_packed_slices`) with per-expert byte offsets. |
 
 ---
 
 ## 3. Supporting Diverse Model Architectures
 
-All four supported models compile down to the same `Gemma4Model` + `DecoderLayer` abstractions.
+All six supported models compile down to the same `Gemma4Model` + `DecoderLayer` abstractions.
 
 ### Structural Comparison Matrix
 
-| Feature | `gemma-4-E2B-it` | `gemma-4-E4B-it` | `gemma-4-26B-A4B-it` | `embeddinggemma-2` |
-|---|---|---|---|---|
-| **Task / Head** | Causal LM (`lm_head`, softcap `30.0`) | Causal LM (`lm_head`, softcap `30.0`) | Causal LM (`lm_head`, softcap `30.0`) | Encoder (`embedding_projection` → 768-d) |
-| **Attention Mask** | Causal | Causal | Causal (`"vision"` bidir on SWA) | Full Bidirectional (symmetric SWA) |
-| **Layers (`SWA : Full`)** | `35` (`4 : 1`) | `42` (`5 : 1`) | `30` (`5 : 1`) | `24` (`5 : 1`) |
-| **RoPE (Full layers)** | Proportional (`0.25`) | Proportional (`0.25`) | Proportional (`0.25`) | Standard (`1.0`) |
-| **KV Sharing** | Layers `15–34` (`20` shared) | Layers `24–41` (`18` shared) | Disabled (`0`) | Disabled (`0`) |
-| **Double-Wide MLP** | Yes (on shared layers) | No | No | No |
-| **`attention_k_eq_v`** | No | No | Yes (full layers reuse `K` as `V`) | No |
-| **PLE (`d_ple`)** | Token + Projection (`256`) | Token + Projection (`256`) | Disabled (`0`) | Projection-only (`512`) |
-| **MoE Block** | None | None | Parallel Dense + `128` experts (Top-`8`) | None |
-| **Modalities** | Text + Vision + Audio | Text + Vision + Audio | Text + Vision (standardized) | Text + Vision + Audio |
+| Feature | `gemma-4-E2B-it` | `gemma-4-E4B-it` | `gemma-4-12B-it` | `gemma-4-26B-A4B-it` | `gemma-4-31B-it` | `embeddinggemma-2` |
+|---|---|---|---|---|---|---|
+| **Task / Head** | Causal LM (`lm_head`, softcap `30.0`) | Causal LM (`lm_head`, softcap `30.0`) | Causal LM (`lm_head`, softcap `30.0`) | Causal LM (`lm_head`, softcap `30.0`) | Causal LM (`lm_head`, softcap `30.0`) | Encoder (`embedding_projection` → 768-d) |
+| **Attention Mask** | Causal | Causal | Causal (`"vision"` bidir on SWA) | Causal (`"vision"` bidir on SWA) | Causal (`"vision"` bidir on SWA) | Full Bidirectional (symmetric SWA) |
+| **Layers (`SWA : Full`)** | `35` (`4 : 1`) | `42` (`5 : 1`) | `48` (`5 : 1`) | `30` (`5 : 1`) | `60` (`5 : 1`) | `24` (`5 : 1`) |
+| **RoPE (Full layers)** | Proportional (`0.25`) | Proportional (`0.25`) | Proportional (`0.25`) | Proportional (`0.25`) | Proportional (`0.25`) | Standard (`1.0`) |
+| **KV Sharing** | Layers `15–34` (`20` shared) | Layers `24–41` (`18` shared) | Disabled (`0`) | Disabled (`0`) | Disabled (`0`) | Disabled (`0`) |
+| **Double-Wide MLP** | Yes (on shared layers) | No | No | No | No | No |
+| **`attention_k_eq_v`** | No | No | Yes (full layers reuse `K` as `V`) | Yes (full layers reuse `K` as `V`) | Yes (full layers reuse `K` as `V`) | No |
+| **PLE (`d_ple`)** | Token + Projection (`256`) | Token + Projection (`256`) | Disabled (`0`) | Disabled (`0`) | Disabled (`0`) | Projection-only (`512`) |
+| **MoE Block** | None | None | None | Parallel Dense + `128` experts (Top-`8`) | None | None |
+| **Modalities** | Text + Vision + Audio | Text + Vision + Audio | Text + Unified Vision (`gemma4uv`) + Raw Audio (`gemma4ua`) | Text + Vision (standardized) | Text + Vision (standardized) | Text + Vision + Audio |
 
 ### Inside a Single Unified `DecoderLayer` (`src/model/text/mod.rs`)
 
-Rather than duplicating decoder loops for E2B, E4B, 26B-A4B, and EmbeddingGemma 2, every layer executes one configurable block graph:
+Rather than duplicating decoder loops for E2B, E4B, 12B, 26B-A4B, 31B, and EmbeddingGemma 2, every layer executes one configurable block graph:
 
 ```mermaid
 flowchart TB
@@ -145,7 +148,7 @@ flowchart TB
     NEWKV --> MASK{"Attention Mask Mode"}
     SHARED --> MASK
     MASK -- "Causal" --> M1["SWA window or full causal"]
-    MASK -- "Vision Bidir (26B)" --> M2["Bidirectional inside same<br/>vision_block_id on SWA layers"]
+    MASK -- "Vision Bidir (12B / 26B / 31B)" --> M2["Bidirectional inside same<br/>vision_block_id on SWA layers"]
     MASK -- "Full Bidir (Embed2)" --> M3["Symmetric |q - k| ≤ sliding_window<br/>or full bidirectional"]
 
     M1 --> OPROJ["o_proj → post_attention_layernorm"]
@@ -169,7 +172,7 @@ flowchart TB
     PLECHK -- "Yes (E2B / E4B / Embed2)" --> PLE["Gated PLE Residual:<br/>proj(GeLU(gate(h)) ⊙ PLE[l]) → norm"]
     PLE --> ADD3(("+"))
     ADD2 --> ADD3
-    PLECHK -- "No (26B-A4B)" --> SCALAR["h ← h × layer_scalar"]
+    PLECHK -- "No (12B / 26B-A4B / 31B)" --> SCALAR["h ← h × layer_scalar"]
     ADD3 --> SCALAR
 ```
 
@@ -237,31 +240,34 @@ pub struct WeightMatrix {
 | **Memory Model** | Dedicated GPU VRAM (`cuMemAlloc_v2`) | Unified Memory (`MTLResourceStorageModeShared`) | `DEVICE_LOCAL` VRAM staging | Zero-copy `mmap` (`SharedBytes`) |
 | **Quantization Support** | Native compressed VRAM kernels (`Q4_0`/`Q8_0`/`BF16`/`F16`/`Q4_K`/`Q5_K`/`Q6_K`/etc.) | Native compressed kernels for all 11 GGML quant types | Quantized `matvec_quant` + `matmul` shaders | `Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` (AVX2) & NEON |
 | **KV Cache Precision** | `F16` *(default)* or `Q8_0` | `F16` *(default)* or `Q8_0` | `F16` *(default)* or `Q8_0` | `F16` *(default)*, `Q8_0`, or `F32` |
-| **Batch Prefill / MTP** | 8-token tiled weight-reusing GEMM + 512-token chunked text & multimodal prefill | 8-token tiled `Q4_0`/`Q8_0` batch prefill + batched MoE | Compute shader dispatch | Persistent worker thread pool (`--threads` / physical cores) |
-| **Key Fusions / Fast Paths** | **CUDA Graphs** (`m == 1`), **FlashDecoding Split-KV** (`uint4` F16 / `Q8_0` KV), `rmsnorm_rope_kv`, `rmsnorm_residual_add`, 128-bit `uint4`/`float4` SMEM dots, bounded/trimmed scratch VRAM, 4-byte GPU `argmax` | Fused MLP, lane-parallel K-quants, **GPU F16/Q8_0 KV + Split-KV GQA** (`half4`), RMSNorm, GeGLU, vision attention | Fused `rmsnorm`, `geglu`, **GPU F16/Q8_0 KV + Split-KV GQA**, lane-parallel K-quants, 2D dispatch | Physical-core lock-free `CpuPool`, fused `gate+up+GeGLU`, L1-tiled `argmax`, **tiled Split-KV + GQA-grouped** attention |
+| **Batch Prefill / MTP** | 8-token tiled weight-reusing GEMM + 512-token chunked text & multimodal prefill | 8-token tiled `Q4_0`/`Q8_0` batch prefill + batched MoE + 512-token chunked prefill | Single-command-buffer `VulkanSession` + 512-token chunked prefill + packed-3D batched MoE | Persistent worker thread pool (`--threads` / physical cores) |
+| **Key Fusions / Fast Paths** | **CUDA Graphs** (`m == 1`), **FlashDecoding Split-KV** (`uint4` F16 / `Q8_0` KV), `rmsnorm_rope_kv`, `rmsnorm_residual_add`, 128-bit `uint4`/`float4` SMEM dots, bounded/trimmed scratch VRAM, 4-byte GPU `argmax` | **Full GPU-resident `MetalSession`** (single `MTLCommandBuffer`), fused MLP, lane-parallel K-quants, **GPU F16/Q8_0 KV + Split-KV GQA** (`half4`), `rmsnorm_rope_kv`, two-stage GPU `argmax`, vision attention | **Full GPU-resident `VulkanSession`** (single `VkCommandBuffer`), `rmsnorm_residual`, `rmsnorm_rope_kv`, `geglu`, **GPU F16/Q8_0 KV + Split-KV GQA**, `moe_topk`/`moe_gate_up`/`moe_down_reduce`, two-stage GPU `argmax`, lane-parallel K-quants, 2D dispatch | Physical-core lock-free `CpuPool`, fused `gate+up+GeGLU`, L1-tiled `argmax`, **tiled Split-KV + GQA-grouped** attention |
 
-### Two Execution Paths: Generic `Backend::linear` vs. GPU-Resident CUDA Graph Path
+### Two Execution Paths: Generic `Backend::linear` vs. GPU-Resident Decoder Sessions
 
-All backends implement the clean op-level interface (`Backend::linear`, attention, norms, activations) used by vision/audio towers, Vulkan, Metal, and CPU. On CUDA, the text decoder additionally bypasses per-op host↔device synchronization with a **fully GPU-resident session** (`forward_cuda_core`):
+All four backends implement the op-level interface (`Backend::linear`, attention, norms, activations) used by CPU inference and the vision/audio towers. For the text decoder, **all three GPU backends** bypass per-op host↔device synchronization with dedicated **fully GPU-resident decoder sessions**:
+
+- **CUDA (`cuda_forward.rs` / `CudaSession`)**: Executes all layers on a dedicated `CUstream`, with **CUDA Graph capture & replay** for `m == 1` greedy decode.
+- **Apple Metal (`metal_forward.rs` / `MetalSession`)**: Encodes all decoder layers, RMSNorm, RoPE + direct `F16`/`Q8_0` KV writes, FlashDecoding Split-KV attention, MLP/MoE, PLE, `lm_head`, and two-stage `argmax` into a **single `MTLCommandBuffer`** with one `waitUntilCompleted` at the end.
+- **Vulkan (`vulkan_forward.rs` / `VulkanSession`)**: Mirrors the same single-submission design into **one `VkCommandBuffer`** submitted via a single `vkQueueSubmit` + `vkWaitForFences`.
 
 ```mermaid
 sequenceDiagram
     participant Host as Rust Host (CPU)
-    participant Sess as CudaSession (23 Scratch Slots)
-    participant Graph as CUDA Graph Exec
-    participant GPU as NVIDIA GPU (VRAM)
+    participant Sess as GPU Session (CudaSession / MetalSession / VulkanSession)
+    participant Graph as CUDA Graph (CUDA m == 1)
+    participant GPU as GPU (VRAM / Unified Memory)
 
     alt Prefill / MTP Verify (m >= 2)
-        Host->>Sess: Upload embeddings (or chunk ≤ 512 tokens)
-        Host->>GPU: Launch fused layer kernels on CUstream<br/>(8-token tiled GEMM, rmsnorm_rope_kv, attn, MLP/MoE, PLE)
+        Host->>Sess: Upload embeddings (chunked ≤ 512 tokens)
+        Host->>GPU: Record & submit all layers in one stream / command buffer<br/>(tiled GEMM, rmsnorm_rope_kv, Split-KV attn, MLP/MoE, PLE)
         GPU-->>Host: Return hidden / logits (or 4-byte argmax)
     else Single-Token Greedy Decode (m == 1)
-        Host->>Sess: Write token_id & step_pos (tiny DtoH/HtoD)
-        alt First step (or after KV buffer growth)
-            Host->>Graph: Begin stream capture → launch all layers + lm_head + argmax
-            Graph-->>Host: Instantiate executable CUDA Graph
-        else Steady-state decode
+        Host->>Sess: Write token_id & step_pos
+        alt CUDA (steady state)
             Host->>Graph: cuGraphLaunch (SINGLE driver call for entire model!)
+        else Metal / Vulkan (single command buffer)
+            Host->>GPU: Encode all layers + lm_head + argmax → 1 commit / vkQueueSubmit
         end
         GPU-->>Host: Read back 4-byte winning token ID
     end
@@ -305,12 +311,13 @@ sequenceDiagram
 | `src/media/` | Pure-Rust JPEG (`jpeg.rs`), PNG (DEFLATE), BMP, PPM image decoding/bicubic resize (`image/`) + WAV/FFT/Mel audio (`audio.rs`) |
 | `src/tokenizer.rs` | HF `tokenizer.json` (BPE/Unigram/SentencePiece) & embedded GGUF tokenizer + chat template |
 | `src/model/config.rs` | Normalizes SafeTensors `config.json` and GGUF metadata into `Gemma4Config` |
-| `src/model/text/` | Unified `Gemma4TextModel` & `DecoderLayer` (`mod.rs`), GPU-resident CUDA path (`cuda_forward.rs`), `KvCache`/`KvCacheType`/`KvSnapshot`/`PrefixCacheLru` (`kv_cache.rs`), `EmbeddingTable` (`embedding.rs`), weight loaders (`loader.rs`) |
+| `src/model/text/` | Unified `Gemma4TextModel` & `DecoderLayer` (`mod.rs`), GPU-resident decoder sessions (`cuda_forward.rs`, `metal_forward.rs`, `vulkan_forward.rs`), `KvCache`/`KvCacheType`/`KvSnapshot`/`PrefixCacheLru` (`kv_cache.rs`), `EmbeddingTable` (`embedding.rs`), weight loaders (`loader.rs`) |
 | `src/model/generate.rs` & `constrained/` | Autoregressive generation, multimodal chunked prefill, sampling (`temperature`, `top_p`, `top_k`, `min_p`, repetition/presence/frequency penalties), and JSON Schema constrained decoding |
 | `src/model/vision.rs` | `Gemma4VisionModel` (2D axial RoPE, spatial pooling, `mmproj` CHW→HWC) & `MultimodalEmbedder` |
 | `src/model/audio.rs` | `Gemma4AudioModel` (USM Conformer: Conv2d subsampling, chunked local attn, LightConv1d) |
+| `src/model/multimodal.rs` | Encoder-free unified embedders for `gemma-4-12B-it` (`gemma4uv` merged pixel patches & `gemma4ua` raw-waveform audio) |
 | `src/model/mtp.rs` | `Gemma4MtpDrafter` for lossless speculative decoding (`--mtp`) |
-| `src/backend/` | `Backend` & `WeightMatrix` abstraction over `cuda/` (`mod.rs`, `ffi.rs`, `kernels.cu`, `session.rs`), `metal/` (`mod.rs`, `ffi.rs`, `shaders.metal`), `vulkan/` (`mod.rs`, `ffi.rs`), `cpu/` (`mod.rs`, `avx2.rs`, `neon.rs`, `ops.rs`, `pool.rs`, `quant.rs`) |
+| `src/backend/` | `Backend` & `WeightMatrix` abstraction over `cuda/` (`mod.rs`, `ffi.rs`, `kernels.cu`, `session.rs`), `metal/` (`mod.rs`, `ffi.rs`, `shaders.metal`, `session.rs`), `vulkan/` (`mod.rs`, `ffi.rs`, `session.rs`), `cpu/` (`mod.rs`, `avx2.rs`, `neon.rs`, `ops.rs`, `pool.rs`, `quant.rs`) |
 | `src/server/` | OpenAI & `llama-server` HTTP+SSE server (`mod.rs`, `http.rs`, `routes.rs`), prefix KV reuse, `gemma4_tools.rs` tool/think parser |
 | `src/cli/` | `generate`, `embed`, `chat` REPL (`chat.rs`, `render.rs`, `term.rs`), `serve`, `bench` (`bench.rs`), `pull` (`hub.rs`), `update` (`update.rs`), and numerical `verify` subcommands |
 
