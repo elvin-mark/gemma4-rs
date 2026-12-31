@@ -457,6 +457,52 @@ pub struct KvSnapshot {
     pub layers: Vec<Option<LayerKvSnapshot>>,
 }
 
+/// Convert CUDA's in-VRAM per-head split Q8_0 KV layout (`[quants: head_dim][scales: n_blks*2]`)
+/// into standard GGML 34-byte Q8_0 blocks (`[scale: 2][quants: 32]` per block).
+fn cuda_kv_q8_0_to_ggml(src: &[u8], head_dim: usize) -> Vec<u8> {
+    let n_blks = head_dim / 32;
+    let head_bytes = n_blks * 34;
+    if head_bytes == 0 || src.is_empty() {
+        return Vec::new();
+    }
+    let mut dst = vec![0u8; src.len()];
+    for (s_head, d_head) in src
+        .chunks_exact(head_bytes)
+        .zip(dst.chunks_exact_mut(head_bytes))
+    {
+        let (quants, scales) = s_head.split_at(head_dim);
+        for b in 0..n_blks {
+            let db = &mut d_head[b * 34..(b + 1) * 34];
+            db[..2].copy_from_slice(&scales[b * 2..(b + 1) * 2]);
+            db[2..34].copy_from_slice(&quants[b * 32..(b + 1) * 32]);
+        }
+    }
+    dst
+}
+
+/// Convert standard GGML 34-byte Q8_0 blocks (`[scale: 2][quants: 32]` per block)
+/// into CUDA's in-VRAM per-head split Q8_0 KV layout (`[quants: head_dim][scales: n_blks*2]`).
+fn ggml_q8_0_to_cuda_kv(src: &[u8], head_dim: usize) -> Vec<u8> {
+    let n_blks = head_dim / 32;
+    let head_bytes = n_blks * 34;
+    if head_bytes == 0 || src.is_empty() {
+        return Vec::new();
+    }
+    let mut dst = vec![0u8; src.len()];
+    for (s_head, d_head) in src
+        .chunks_exact(head_bytes)
+        .zip(dst.chunks_exact_mut(head_bytes))
+    {
+        let (quants, scales) = d_head.split_at_mut(head_dim);
+        for b in 0..n_blks {
+            let sb = &s_head[b * 34..(b + 1) * 34];
+            scales[b * 2..(b + 1) * 2].copy_from_slice(&sb[..2]);
+            quants[b * 32..(b + 1) * 32].copy_from_slice(&sb[2..34]);
+        }
+    }
+    dst
+}
+
 impl KvSnapshot {
     /// Capture the current `KvCache` (downloading F16/Q8_0 tensors from VRAM on GPU, or copying host F32/F16/Q8_0).
     pub fn capture(
@@ -487,11 +533,25 @@ impl KvSnapshot {
                         let eff = kv_type.effective_for_head_dim(kv.head_dim);
                         let nbytes = stored_slots * eff.token_bytes(kv_dim);
                         let k_bytes = match &kv.gpu_k {
-                            Some(buf) if nbytes > 0 => sess.dtoh_bytes(buf.ptr(), nbytes)?,
+                            Some(buf) if nbytes > 0 => {
+                                let raw = sess.dtoh_bytes(buf.ptr(), nbytes)?;
+                                if eff == KvCacheType::Q8_0 {
+                                    cuda_kv_q8_0_to_ggml(&raw, kv.head_dim)
+                                } else {
+                                    raw
+                                }
+                            }
                             _ => Vec::new(),
                         };
                         let v_bytes = match &kv.gpu_v {
-                            Some(buf) if nbytes > 0 => sess.dtoh_bytes(buf.ptr(), nbytes)?,
+                            Some(buf) if nbytes > 0 => {
+                                let raw = sess.dtoh_bytes(buf.ptr(), nbytes)?;
+                                if eff == KvCacheType::Q8_0 {
+                                    cuda_kv_q8_0_to_ggml(&raw, kv.head_dim)
+                                } else {
+                                    raw
+                                }
+                            }
                             _ => Vec::new(),
                         };
                         layers.push(Some(LayerKvSnapshot {
@@ -704,8 +764,15 @@ impl KvSnapshot {
                                 sess.ensure_kv_buf(&mut dst.gpu_k, 0, alloc_bytes, alloc_bytes)?;
                             let (v_ptr, _) =
                                 sess.ensure_kv_buf(&mut dst.gpu_v, 0, alloc_bytes, alloc_bytes)?;
-                            sess.htod_bytes(k_ptr, &src.k_bytes)?;
-                            sess.htod_bytes(v_ptr, &src.v_bytes)?;
+                            if eff == KvCacheType::Q8_0 {
+                                let k_packed = ggml_q8_0_to_cuda_kv(&src.k_bytes, src.head_dim);
+                                let v_packed = ggml_q8_0_to_cuda_kv(&src.v_bytes, src.head_dim);
+                                sess.htod_bytes(k_ptr, &k_packed)?;
+                                sess.htod_bytes(v_ptr, &v_packed)?;
+                            } else {
+                                sess.htod_bytes(k_ptr, &src.k_bytes)?;
+                                sess.htod_bytes(v_ptr, &src.v_bytes)?;
+                            }
                             dst.ring_cap = src.ring_cap;
                             dst.sliding_window = src.sliding_window;
                             dst.seq_len = self.seq_len;
@@ -1231,5 +1298,40 @@ mod tests {
         assert!(KvSnapshot::load_from_file(&tmp, 0x1234).is_err());
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cuda_q8_0_kv_layout_roundtrip_and_alignment() {
+        for head_dim in [32usize, 256, 512] {
+            let n_blks = head_dim / 32;
+            let head_bytes = n_blks * 34;
+            let num_heads = 3; // e.g., 3 (slot, kvh) rows
+            let mut ggml = Vec::with_capacity(num_heads * head_bytes);
+            for h in 0..num_heads {
+                for b in 0..n_blks {
+                    // Distinct 2-byte scale + 32-byte quants per block
+                    ggml.push(((h * 31 + b * 7 + 1) & 0xFF) as u8);
+                    ggml.push(((h * 13 + b * 11 + 2) & 0xFF) as u8);
+                    for i in 0..32 {
+                        ggml.push(((h * 5 + b * 3 + i + 17) & 0xFF) as u8);
+                    }
+                }
+            }
+            let cuda_packed = ggml_q8_0_to_cuda_kv(&ggml, head_dim);
+            assert_eq!(cuda_packed.len(), ggml.len());
+            // Verify quants come first [0..head_dim] and scales follow [head_dim..head_bytes]
+            for h in 0..num_heads {
+                let row = &cuda_packed[h * head_bytes..(h + 1) * head_bytes];
+                for b in 0..n_blks {
+                    let g_blk = &ggml[h * head_bytes + b * 34..h * head_bytes + (b + 1) * 34];
+                    assert_eq!(&row[b * 32..(b + 1) * 32], &g_blk[2..34]);
+                    assert_eq!(&row[head_dim + b * 2..head_dim + (b + 1) * 2], &g_blk[..2]);
+                }
+            }
+            let restored = cuda_kv_q8_0_to_ggml(&cuda_packed, head_dim);
+            assert_eq!(restored, ggml);
+        }
+        assert!(ggml_q8_0_to_cuda_kv(&[], 256).is_empty());
+        assert!(cuda_kv_q8_0_to_ggml(&[], 512).is_empty());
     }
 }
