@@ -619,6 +619,10 @@ impl Backend {
         let fallback_cpu = |threads: usize| match &w.storage {
             WeightStorage::F32(data) => cpu::matmul_nt(x, data, m, n, k, threads),
             WeightStorage::Quantized { ggml_type, data } => {
+                assert!(
+                    !data.is_empty(),
+                    "quantized linear ({ggml_type:?} {m}x{n}x{k}) cannot fall back to CPU (host copy was released)"
+                );
                 cpu::matmul_nt_quantized(x, data, *ggml_type, m, n, k, threads)
             }
         };
@@ -695,7 +699,7 @@ impl Backend {
                     .unwrap_or_else(|_| fallback_cpu(4)),
                 (
                     Some(GpuWeightBuf::Vulkan { buf, byte_offset }),
-                    WeightStorage::Quantized { ggml_type, .. },
+                    WeightStorage::Quantized { ggml_type, data },
                 ) => vk
                     .matmul_nt_quantized_resident(
                         x,
@@ -707,7 +711,15 @@ impl Backend {
                         n,
                         k,
                     )
-                    .unwrap_or_else(|_| fallback_cpu(4)),
+                    .unwrap_or_else(|e| {
+                        if data.is_empty() {
+                            panic!(
+                                "Vulkan quantized linear ({ggml_type:?} {m}x{n}x{k}) failed: {e} (host copy was released, cannot fall back to CPU)"
+                            );
+                        }
+                        eprintln!("[Vulkan fallback {ggml_type:?} {m}x{n}x{k}]: {e}");
+                        fallback_cpu(4)
+                    }),
                 _ => fallback_cpu(4),
             },
         };

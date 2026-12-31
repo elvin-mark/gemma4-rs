@@ -25,6 +25,20 @@ pub fn matmul_nt_quantized(
     }
 
     let row_bytes = ggml_type.row_bytes(k);
+    assert!(
+        a.len() >= m * k,
+        "matmul_nt_quantized: input slice too small ({} < {} * {})",
+        a.len(),
+        m,
+        k
+    );
+    assert!(
+        b_raw.len() >= n * row_bytes,
+        "matmul_nt_quantized: weight buffer too small ({} < {} * {})",
+        b_raw.len(),
+        n,
+        row_bytes
+    );
     let work = m * n * k;
     let threads = if work >= 32_768 && num_threads > 1 {
         num_threads.min(n)
@@ -153,6 +167,26 @@ pub fn mlp_gate_up_geglu_quantized(
         return out;
     }
     let row_bytes = ggml_type.row_bytes(k);
+    assert!(
+        x.len() >= k,
+        "mlp_gate_up_geglu_quantized: input slice too small ({} < {})",
+        x.len(),
+        k
+    );
+    assert!(
+        gate_raw.len() >= inter * row_bytes,
+        "mlp_gate_up_geglu_quantized: gate buffer too small ({} < {} * {})",
+        gate_raw.len(),
+        inter,
+        row_bytes
+    );
+    assert!(
+        up_raw.len() >= inter * row_bytes,
+        "mlp_gate_up_geglu_quantized: up buffer too small ({} < {} * {})",
+        up_raw.len(),
+        inter,
+        row_bytes
+    );
     let work = inter * k * 2;
     let threads = if work >= 32_768 && num_threads > 1 {
         num_threads.min(inter)
@@ -296,6 +330,19 @@ pub fn argmax_matvec_quantized(
         return 0;
     }
     let row_bytes = ggml_type.row_bytes(k);
+    assert!(
+        x.len() >= k,
+        "argmax_matvec_quantized: input slice too small ({} < {})",
+        x.len(),
+        k
+    );
+    assert!(
+        b_raw.len() >= n * row_bytes,
+        "argmax_matvec_quantized: weight buffer too small ({} < {} * {})",
+        b_raw.len(),
+        n,
+        row_bytes
+    );
     let threads = if n * k >= 32_768 && num_threads > 1 {
         num_threads.min(n)
     } else {
@@ -608,5 +655,17 @@ pub(super) fn dot_quantized_row_scalar(
             dequantize_row(w_row, ggml_type, scratch);
             dot_f32(x, scratch)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "weight buffer too small")]
+    fn matmul_nt_quantized_panics_on_empty_weight_buffer() {
+        let x = vec![1.0f32; 32];
+        let _ = matmul_nt_quantized(&x, &[], GgmlType::Q4_0, 1, 4, 32, 1);
     }
 }

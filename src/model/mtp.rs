@@ -16,12 +16,26 @@ use crate::backend::cuda::{
     SCRATCH_MLP_ACT, SCRATCH_MLP_UP, SCRATCH_MOE_H1, SCRATCH_NORMED, SCRATCH_Q, SCRATCH_TMP,
     SCRATCH_V,
 };
+use crate::backend::metal::session::MetalBufRef;
+use crate::backend::metal::{
+    MetalBackend, MetalSession, METAL_SCRATCH_ARGMAX_OUT, METAL_SCRATCH_ARGMAX_TMP,
+    METAL_SCRATCH_ATTN_OUT, METAL_SCRATCH_ATTN_SPLIT, METAL_SCRATCH_FF_OUT, METAL_SCRATCH_H,
+    METAL_SCRATCH_LOGITS, METAL_SCRATCH_MLP_ACT, METAL_SCRATCH_MLP_UP, METAL_SCRATCH_MOE_H1,
+    METAL_SCRATCH_NORMED, METAL_SCRATCH_Q, METAL_SCRATCH_TMP,
+};
+use crate::backend::vulkan::session::VulkanBufRef;
+use crate::backend::vulkan::{
+    VulkanBackend, VulkanSession, VK_SCRATCH_ARGMAX_OUT, VK_SCRATCH_ARGMAX_TMP,
+    VK_SCRATCH_ATTN_OUT, VK_SCRATCH_ATTN_SPLIT, VK_SCRATCH_FF_OUT, VK_SCRATCH_H, VK_SCRATCH_LOGITS,
+    VK_SCRATCH_MLP_ACT, VK_SCRATCH_MLP_UP, VK_SCRATCH_MOE_H1, VK_SCRATCH_NORMED, VK_SCRATCH_Q,
+    VK_SCRATCH_TMP,
+};
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
 use crate::formats::gguf::GgufFile;
 use crate::model::config::{Gemma4TextConfig, RopeParams};
 use crate::model::text::{
-    apply_rope_inplace, compute_inv_freq, compute_rope_cos_sin, GpuNorm, KvCache,
+    apply_rope_inplace, compute_inv_freq, compute_rope_cos_sin, GpuNorm, KvCache, KvCacheType,
 };
 
 struct MtpLayer {
@@ -273,28 +287,59 @@ impl Gemma4MtpDrafter {
         target_cache: &KvCache,
         backend: &Backend,
     ) -> (Vec<f32>, Vec<f32>) {
-        if let Backend::Cuda(cu) = backend {
-            match self.forward_cuda(
-                target_embd_scaled,
-                h_in,
-                pos_start,
-                seq_len,
-                target_cache,
-                cu,
-            ) {
-                Ok(out) => return out,
-                Err(e) => {
-                    let gpu_only_kv = target_cache
-                        .layers
-                        .iter()
-                        .flatten()
-                        .any(|kv| kv.seq_len > 0 && !kv.has_cpu_data());
-                    if gpu_only_kv {
-                        panic!("CUDA MTP drafter failed with GPU-resident target KV cache: {e}");
-                    }
-                    eprintln!("[CUDA fallback mtp]: {e}");
+        let check_gpu_only_kv = |name: &str, e: &Error| {
+            let gpu_only_kv = target_cache
+                .layers
+                .iter()
+                .flatten()
+                .any(|kv| kv.seq_len > 0 && !kv.has_cpu_data());
+            if gpu_only_kv {
+                panic!("{name} MTP drafter failed with GPU-resident target KV cache: {e}");
+            }
+            eprintln!("[{name} fallback mtp]: {e}");
+        };
+
+        match backend {
+            Backend::Cuda(cu) => {
+                match self.forward_cuda(
+                    target_embd_scaled,
+                    h_in,
+                    pos_start,
+                    seq_len,
+                    target_cache,
+                    cu,
+                ) {
+                    Ok(out) => return out,
+                    Err(e) => check_gpu_only_kv("CUDA", &e),
                 }
             }
+            Backend::Metal(mt) => {
+                match self.forward_metal(
+                    target_embd_scaled,
+                    h_in,
+                    pos_start,
+                    seq_len,
+                    target_cache,
+                    mt,
+                ) {
+                    Ok(out) => return out,
+                    Err(e) => check_gpu_only_kv("Metal", &e),
+                }
+            }
+            Backend::Vulkan(vk) => {
+                match self.forward_vulkan(
+                    target_embd_scaled,
+                    h_in,
+                    pos_start,
+                    seq_len,
+                    target_cache,
+                    vk,
+                ) {
+                    Ok(out) => return out,
+                    Err(e) => check_gpu_only_kv("Vulkan", &e),
+                }
+            }
+            Backend::Cpu { .. } => {}
         }
 
         let d_t = self.target_hidden_size;
@@ -450,41 +495,95 @@ impl Gemma4MtpDrafter {
         target_cache: &KvCache,
         backend: &Backend,
     ) -> (u32, Vec<f32>) {
-        if let Backend::Cuda(cu) = backend {
-            let cuda_res = (|| -> Result<(u32, Vec<f32>)> {
-                let (mut sess, logits_ptr, hnext_ptr) = self.forward_cuda_core(
-                    target_embd_scaled,
-                    h_in,
-                    pos_start,
-                    1,
-                    target_cache,
-                    cu,
-                )?;
-                let vocab = self.lm_head.out_features;
-                let d_t = self.target_hidden_size;
-                let tok = sess.argmax_u32(logits_ptr, vocab)?;
-                let h_next = sess.dtoh_f32(hnext_ptr, d_t)?;
-                Ok((tok, h_next))
-            })();
-            match cuda_res {
-                Ok(out) => return out,
-                Err(e) => {
-                    let gpu_only_kv = target_cache
-                        .layers
-                        .iter()
-                        .flatten()
-                        .any(|kv| kv.seq_len > 0 && !kv.has_cpu_data());
-                    if gpu_only_kv {
-                        panic!(
-                            "CUDA MTP greedy drafter failed with GPU-resident target KV cache: {e}"
-                        );
-                    }
-                    eprintln!("[CUDA fallback mtp_greedy]: {e}");
+        let check_gpu_only_kv = |name: &str, e: &Error| {
+            let gpu_only_kv = target_cache
+                .layers
+                .iter()
+                .flatten()
+                .any(|kv| kv.seq_len > 0 && !kv.has_cpu_data());
+            if gpu_only_kv {
+                panic!("{name} MTP greedy drafter failed with GPU-resident target KV cache: {e}");
+            }
+            eprintln!("[{name} fallback mtp_greedy]: {e}");
+        };
+
+        match backend {
+            Backend::Cuda(cu) => {
+                let cuda_res = (|| -> Result<(u32, Vec<f32>)> {
+                    let (mut sess, logits_ptr, hnext_ptr) = self.forward_cuda_core(
+                        target_embd_scaled,
+                        h_in,
+                        pos_start,
+                        1,
+                        target_cache,
+                        cu,
+                    )?;
+                    let vocab = self.lm_head.out_features;
+                    let d_t = self.target_hidden_size;
+                    let tok = sess.argmax_u32(logits_ptr, vocab)?;
+                    let h_next = sess.dtoh_f32(hnext_ptr, d_t)?;
+                    Ok((tok, h_next))
+                })();
+                match cuda_res {
+                    Ok(out) => return out,
+                    Err(e) => check_gpu_only_kv("CUDA", &e),
                 }
             }
+            Backend::Metal(mt) => {
+                let metal_res = (|| -> Result<(u32, Vec<f32>)> {
+                    let vocab = self.lm_head.out_features;
+                    let d_t = self.target_hidden_size;
+                    let (mut sess, logits_buf, hnext_buf) = self.forward_metal_core(
+                        target_embd_scaled,
+                        h_in,
+                        pos_start,
+                        1,
+                        target_cache,
+                        mt,
+                    )?;
+                    let argmax_blocks = vocab.div_ceil(1024).clamp(1, 128);
+                    let argmax_tmp =
+                        sess.ensure_slot(METAL_SCRATCH_ARGMAX_TMP, argmax_blocks * 8)?;
+                    let argmax_out = sess.ensure_slot(METAL_SCRATCH_ARGMAX_OUT, 16)?;
+                    sess.argmax_launch(logits_buf, 0, vocab, argmax_tmp, argmax_out, 0);
+                    let tok = sess.read_u32_scalar(argmax_out);
+                    let h_next = sess.read_f32(hnext_buf, 0, d_t);
+                    Ok((tok, h_next))
+                })();
+                match metal_res {
+                    Ok(out) => return out,
+                    Err(e) => check_gpu_only_kv("Metal", &e),
+                }
+            }
+            Backend::Vulkan(vk) => {
+                let vk_res = (|| -> Result<(u32, Vec<f32>)> {
+                    let vocab = self.lm_head.out_features;
+                    let d_t = self.target_hidden_size;
+                    let (mut sess, logits_buf, hnext_buf) = self.forward_vulkan_core(
+                        target_embd_scaled,
+                        h_in,
+                        pos_start,
+                        1,
+                        target_cache,
+                        vk,
+                    )?;
+                    let argmax_blocks = vocab.div_ceil(1024).clamp(1, 128);
+                    let argmax_tmp = sess.ensure_slot(VK_SCRATCH_ARGMAX_TMP, argmax_blocks * 8)?;
+                    let argmax_out = sess.ensure_slot(VK_SCRATCH_ARGMAX_OUT, 16)?;
+                    sess.argmax_launch(logits_buf, 0, vocab, argmax_tmp, argmax_out, 0)?;
+                    let tok = sess.read_u32_scalar(argmax_out)?;
+                    let h_next = sess.read_f32(hnext_buf, 0, d_t)?;
+                    Ok((tok, h_next))
+                })();
+                match vk_res {
+                    Ok(out) => return out,
+                    Err(e) => check_gpu_only_kv("Vulkan", &e),
+                }
+            }
+            Backend::Cpu { .. } => {}
         }
         let cpu_fallback = Backend::Cpu { num_threads: 4 };
-        let eff_backend = if matches!(backend, Backend::Cuda(_)) {
+        let eff_backend = if backend.is_gpu() {
             &cpu_fallback
         } else {
             backend
@@ -753,6 +852,491 @@ impl Gemma4MtpDrafter {
 
         Ok((sess, logits_ptr, hnext_ptr))
     }
+
+    /// Full GPU-resident MTP drafter pass reading directly from the target model's Metal KV cache.
+    fn forward_metal(
+        &self,
+        target_embd_scaled: &[f32],
+        h_in: &[f32],
+        pos_start: usize,
+        seq_len: usize,
+        target_cache: &KvCache,
+        mt: &MetalBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let d_t = self.target_hidden_size;
+        let vocab = self.lm_head.out_features;
+        let (mut sess, logits_buf, hnext_buf) = self.forward_metal_core(
+            target_embd_scaled,
+            h_in,
+            pos_start,
+            seq_len,
+            target_cache,
+            mt,
+        )?;
+        let logits = sess.read_f32(logits_buf, 0, seq_len * vocab);
+        let h_next = sess.read_f32(hnext_buf, 0, seq_len * d_t);
+        Ok((logits, h_next))
+    }
+
+    fn forward_metal_core<'a>(
+        &self,
+        target_embd_scaled: &[f32],
+        h_in: &[f32],
+        pos_start: usize,
+        seq_len: usize,
+        target_cache: &KvCache,
+        mt: &'a MetalBackend,
+    ) -> Result<(MetalSession<'a>, MetalBufRef, MetalBufRef)> {
+        let d_t = self.target_hidden_size;
+        let d = self.hidden_size;
+        let eps = self.rms_norm_eps;
+        let vocab = self.lm_head.out_features;
+        let max_hd = self.head_dim.max(self.global_head_dim);
+        if max_hd > 512 {
+            return Err(Error::Backend(format!(
+                "Metal MTP drafter requires head_dim <= 512, got {max_hd}"
+            )));
+        }
+        let max_nh = self.layers.iter().map(|l| l.num_heads).max().unwrap_or(1);
+        let max_q = self
+            .layers
+            .iter()
+            .map(|l| l.num_heads * l.head_dim)
+            .max()
+            .unwrap_or(d);
+        let max_inter = self
+            .layers
+            .iter()
+            .map(|l| l.gate_proj.out_features)
+            .max()
+            .unwrap_or(d);
+
+        let mut xh = Vec::with_capacity(seq_len * 2 * d_t);
+        for t in 0..seq_len {
+            xh.extend_from_slice(&target_embd_scaled[t * d_t..(t + 1) * d_t]);
+            xh.extend_from_slice(&h_in[t * d_t..(t + 1) * d_t]);
+        }
+
+        let mut sess = mt.begin_session()?;
+        let tmp_buf = sess.ensure_slot(METAL_SCRATCH_TMP, seq_len * (2 * d_t).max(d) * 4)?;
+        let h_buf = sess.ensure_slot(METAL_SCRATCH_H, seq_len * d * 4)?;
+        let normed_buf = sess.ensure_slot(METAL_SCRATCH_NORMED, seq_len * d * 4)?;
+        let q_buf = sess.ensure_slot(METAL_SCRATCH_Q, seq_len * max_q * 4)?;
+        let attn_out_buf = sess.ensure_slot(METAL_SCRATCH_ATTN_OUT, seq_len * max_q * 4)?;
+        let attn_split_buf =
+            sess.ensure_slot(METAL_SCRATCH_ATTN_SPLIT, max_nh * 32 * (2 + max_hd) * 4)?;
+        let mlp_act_buf = sess.ensure_slot(METAL_SCRATCH_MLP_ACT, seq_len * max_inter * 4)?;
+        let mlp_up_buf = sess.ensure_slot(METAL_SCRATCH_MLP_UP, seq_len * max_inter * 4)?;
+        let ff_out_buf = sess.ensure_slot(METAL_SCRATCH_FF_OUT, seq_len * d * 4)?;
+        let logits_buf = sess.ensure_slot(METAL_SCRATCH_LOGITS, seq_len * vocab * 4)?;
+        let hnext_buf = sess.ensure_slot(METAL_SCRATCH_MOE_H1, seq_len * d_t * 4)?;
+
+        sess.write_f32(tmp_buf, &xh);
+
+        let pre_desc = self
+            .pre_proj
+            .metal_desc()
+            .ok_or_else(|| Error::Backend("missing Metal mtp pre_proj".into()))?;
+        sess.linear(tmp_buf, 0, pre_desc, h_buf, seq_len)?;
+
+        let sliding_freq = self
+            .sliding_inv_freq
+            .metal_buf()
+            .ok_or_else(|| Error::Backend("missing Metal mtp sliding_inv_freq".into()))?;
+        let full_freq = self
+            .full_inv_freq
+            .metal_buf()
+            .ok_or_else(|| Error::Backend("missing Metal mtp full_inv_freq".into()))?;
+
+        for layer in &self.layers {
+            sess.rmsnorm(
+                h_buf,
+                layer.attn_norm.metal_buf(),
+                normed_buf,
+                seq_len,
+                d,
+                eps,
+            );
+
+            let q_desc = layer
+                .q_proj
+                .metal_desc()
+                .ok_or_else(|| Error::Backend("missing Metal mtp q_proj".into()))?;
+            sess.linear(normed_buf, 0, q_desc, q_buf, seq_len)?;
+            let inv_freq = if layer.is_sliding {
+                sliding_freq
+            } else {
+                full_freq
+            };
+            sess.rmsnorm_rope_kv(
+                q_buf,
+                layer.q_norm.metal_buf(),
+                Some(inv_freq),
+                q_buf.raw,
+                seq_len,
+                pos_start,
+                layer.num_heads,
+                layer.head_dim,
+                eps,
+                false,
+                0,
+                0,
+            )?;
+
+            let kv = target_cache.layers[layer.kv_source_layer]
+                .as_ref()
+                .ok_or_else(|| Error::Backend("MTP KV source layer missing".into()))?;
+            let src_k = kv
+                .metal_k
+                .as_ref()
+                .ok_or_else(|| Error::Backend("MTP target Metal KV cache K missing".into()))?;
+            let src_v = kv
+                .metal_v
+                .as_ref()
+                .ok_or_else(|| Error::Backend("MTP target Metal KV cache V missing".into()))?;
+            let attn_kv_mode = match target_cache.kv_type.effective_for_head_dim(layer.head_dim) {
+                KvCacheType::Q8_0 => 2u32,
+                _ => 1u32,
+            };
+            sess.gqa_attention(
+                q_buf,
+                src_k,
+                src_v,
+                None,
+                attn_out_buf,
+                attn_split_buf,
+                seq_len,
+                pos_start,
+                kv.seq_len,
+                layer.num_heads,
+                kv.num_kv_heads,
+                layer.head_dim,
+                if layer.is_sliding {
+                    Some(self.sliding_window)
+                } else {
+                    None
+                },
+                attn_kv_mode,
+                kv.ring_cap,
+            )?;
+
+            let o_desc = layer
+                .o_proj
+                .metal_desc()
+                .ok_or_else(|| Error::Backend("missing Metal mtp o_proj".into()))?;
+            sess.linear(attn_out_buf, 0, o_desc, tmp_buf, seq_len)?;
+            sess.rmsnorm_residual_add(
+                tmp_buf,
+                layer.post_attention_norm.metal_buf(),
+                h_buf,
+                seq_len,
+                d,
+                eps,
+                1.0,
+            );
+
+            // GeGLU MLP
+            sess.rmsnorm(
+                h_buf,
+                layer.ffn_norm.metal_buf(),
+                normed_buf,
+                seq_len,
+                d,
+                eps,
+            );
+            let gd = layer
+                .gate_proj
+                .metal_desc()
+                .ok_or_else(|| Error::Backend("missing Metal mtp gate_proj".into()))?;
+            let ud = layer
+                .up_proj
+                .metal_desc()
+                .ok_or_else(|| Error::Backend("missing Metal mtp up_proj".into()))?;
+            let dd = layer
+                .down_proj
+                .metal_desc()
+                .ok_or_else(|| Error::Backend("missing Metal mtp down_proj".into()))?;
+            if gd.quant == ud.quant {
+                sess.mlp_gate_up_geglu(normed_buf, gd, ud, mlp_act_buf, seq_len, false)?;
+            } else {
+                sess.linear(normed_buf, 0, gd, mlp_act_buf, seq_len)?;
+                sess.linear(normed_buf, 0, ud, mlp_up_buf, seq_len)?;
+                sess.geglu(
+                    mlp_act_buf,
+                    mlp_up_buf,
+                    mlp_act_buf,
+                    seq_len * gd.out_features,
+                    false,
+                );
+            }
+            sess.linear(mlp_act_buf, 0, dd, ff_out_buf, seq_len)?;
+            sess.rmsnorm_residual_add(
+                ff_out_buf,
+                layer.post_ffw_norm.metal_buf(),
+                h_buf,
+                seq_len,
+                d,
+                eps,
+                1.0,
+            );
+
+            if layer.layer_scalar != 1.0 {
+                sess.scale_inplace(h_buf, layer.layer_scalar, seq_len * d);
+            }
+        }
+
+        sess.rmsnorm(
+            h_buf,
+            self.output_norm.metal_buf(),
+            normed_buf,
+            seq_len,
+            d,
+            eps,
+        );
+        let lm_desc = self
+            .lm_head
+            .metal_desc()
+            .ok_or_else(|| Error::Backend("missing Metal mtp lm_head".into()))?;
+        let post_desc = self
+            .post_proj
+            .metal_desc()
+            .ok_or_else(|| Error::Backend("missing Metal mtp post_proj".into()))?;
+        sess.linear(normed_buf, 0, lm_desc, logits_buf, seq_len)?;
+        sess.linear(normed_buf, 0, post_desc, hnext_buf, seq_len)?;
+
+        Ok((sess, logits_buf, hnext_buf))
+    }
+
+    /// Full GPU-resident MTP drafter pass reading directly from the target model's Vulkan KV cache.
+    fn forward_vulkan(
+        &self,
+        target_embd_scaled: &[f32],
+        h_in: &[f32],
+        pos_start: usize,
+        seq_len: usize,
+        target_cache: &KvCache,
+        vk: &VulkanBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let d_t = self.target_hidden_size;
+        let vocab = self.lm_head.out_features;
+        let (mut sess, logits_buf, hnext_buf) = self.forward_vulkan_core(
+            target_embd_scaled,
+            h_in,
+            pos_start,
+            seq_len,
+            target_cache,
+            vk,
+        )?;
+        let logits = sess.read_f32(logits_buf, 0, seq_len * vocab)?;
+        let h_next = sess.read_f32(hnext_buf, 0, seq_len * d_t)?;
+        Ok((logits, h_next))
+    }
+
+    fn forward_vulkan_core<'a>(
+        &self,
+        target_embd_scaled: &[f32],
+        h_in: &[f32],
+        pos_start: usize,
+        seq_len: usize,
+        target_cache: &KvCache,
+        vk: &'a VulkanBackend,
+    ) -> Result<(VulkanSession<'a>, VulkanBufRef, VulkanBufRef)> {
+        let d_t = self.target_hidden_size;
+        let d = self.hidden_size;
+        let eps = self.rms_norm_eps;
+        let vocab = self.lm_head.out_features;
+        let max_hd = self.head_dim.max(self.global_head_dim);
+        if max_hd > 512 {
+            return Err(Error::Backend(format!(
+                "Vulkan MTP drafter requires head_dim <= 512, got {max_hd}"
+            )));
+        }
+        let max_nh = self.layers.iter().map(|l| l.num_heads).max().unwrap_or(1);
+        let max_q = self
+            .layers
+            .iter()
+            .map(|l| l.num_heads * l.head_dim)
+            .max()
+            .unwrap_or(d);
+        let max_inter = self
+            .layers
+            .iter()
+            .map(|l| l.gate_proj.out_features)
+            .max()
+            .unwrap_or(d);
+
+        let mut xh = Vec::with_capacity(seq_len * 2 * d_t);
+        for t in 0..seq_len {
+            xh.extend_from_slice(&target_embd_scaled[t * d_t..(t + 1) * d_t]);
+            xh.extend_from_slice(&h_in[t * d_t..(t + 1) * d_t]);
+        }
+
+        let mut sess = vk.begin_session()?;
+        let tmp_buf = sess.ensure_slot(VK_SCRATCH_TMP, seq_len * (2 * d_t).max(d) * 4)?;
+        let h_buf = sess.ensure_slot(VK_SCRATCH_H, seq_len * d * 4)?;
+        let normed_buf = sess.ensure_slot(VK_SCRATCH_NORMED, seq_len * d * 4)?;
+        let q_buf = sess.ensure_slot(VK_SCRATCH_Q, seq_len * max_q * 4)?;
+        let attn_out_buf = sess.ensure_slot(VK_SCRATCH_ATTN_OUT, seq_len * max_q * 4)?;
+        let attn_split_buf =
+            sess.ensure_slot(VK_SCRATCH_ATTN_SPLIT, max_nh * 32 * (2 + max_hd) * 4)?;
+        let mlp_act_buf = sess.ensure_slot(VK_SCRATCH_MLP_ACT, seq_len * max_inter * 4)?;
+        let mlp_up_buf = sess.ensure_slot(VK_SCRATCH_MLP_UP, seq_len * max_inter * 4)?;
+        let ff_out_buf = sess.ensure_slot(VK_SCRATCH_FF_OUT, seq_len * d * 4)?;
+        let logits_buf = sess.ensure_slot(VK_SCRATCH_LOGITS, seq_len * vocab * 4)?;
+        let hnext_buf = sess.ensure_slot(VK_SCRATCH_MOE_H1, seq_len * d_t * 4)?;
+
+        sess.write_f32(tmp_buf, &xh);
+
+        let pre_desc = self
+            .pre_proj
+            .vulkan_desc()
+            .ok_or_else(|| Error::Backend("missing Vulkan mtp pre_proj".into()))?;
+        sess.linear(tmp_buf, 0, pre_desc, h_buf, seq_len)?;
+
+        let sliding_freq = self
+            .sliding_inv_freq
+            .vk_buf()
+            .ok_or_else(|| Error::Backend("missing Vulkan mtp sliding_inv_freq".into()))?;
+        let full_freq = self
+            .full_inv_freq
+            .vk_buf()
+            .ok_or_else(|| Error::Backend("missing Vulkan mtp full_inv_freq".into()))?;
+
+        for layer in &self.layers {
+            sess.rmsnorm(h_buf, layer.attn_norm.vk_buf(), normed_buf, seq_len, d, eps)?;
+
+            let q_desc = layer
+                .q_proj
+                .vulkan_desc()
+                .ok_or_else(|| Error::Backend("missing Vulkan mtp q_proj".into()))?;
+            sess.linear(normed_buf, 0, q_desc, q_buf, seq_len)?;
+            let inv_freq = if layer.is_sliding {
+                sliding_freq
+            } else {
+                full_freq
+            };
+            sess.rmsnorm_rope_kv(
+                q_buf,
+                layer.q_norm.vk_buf(),
+                Some(inv_freq),
+                q_buf.raw,
+                seq_len,
+                pos_start,
+                layer.num_heads,
+                layer.head_dim,
+                eps,
+                0,
+                false,
+                0,
+            )?;
+
+            let kv = target_cache.layers[layer.kv_source_layer]
+                .as_ref()
+                .ok_or_else(|| Error::Backend("MTP KV source layer missing".into()))?;
+            let src_kv = kv
+                .vk_kv
+                .as_ref()
+                .ok_or_else(|| Error::Backend("MTP target Vulkan KV cache missing".into()))?;
+            let kv_is_q8 = matches!(
+                target_cache.kv_type.effective_for_head_dim(layer.head_dim),
+                KvCacheType::Q8_0
+            );
+            sess.gqa_attention(
+                q_buf,
+                src_kv,
+                None,
+                attn_out_buf,
+                attn_split_buf,
+                seq_len,
+                pos_start,
+                kv.seq_len,
+                layer.num_heads,
+                kv.num_kv_heads,
+                layer.head_dim,
+                if layer.is_sliding {
+                    Some(self.sliding_window)
+                } else {
+                    None
+                },
+                kv_is_q8,
+                kv.ring_cap,
+            )?;
+
+            let o_desc = layer
+                .o_proj
+                .vulkan_desc()
+                .ok_or_else(|| Error::Backend("missing Vulkan mtp o_proj".into()))?;
+            sess.linear(attn_out_buf, 0, o_desc, tmp_buf, seq_len)?;
+            sess.rmsnorm_residual_add(
+                tmp_buf,
+                layer.post_attention_norm.vk_buf(),
+                h_buf,
+                seq_len,
+                d,
+                eps,
+                1.0,
+            )?;
+
+            // GeGLU MLP
+            sess.rmsnorm(h_buf, layer.ffn_norm.vk_buf(), normed_buf, seq_len, d, eps)?;
+            let gd = layer
+                .gate_proj
+                .vulkan_desc()
+                .ok_or_else(|| Error::Backend("missing Vulkan mtp gate_proj".into()))?;
+            let ud = layer
+                .up_proj
+                .vulkan_desc()
+                .ok_or_else(|| Error::Backend("missing Vulkan mtp up_proj".into()))?;
+            let dd = layer
+                .down_proj
+                .vulkan_desc()
+                .ok_or_else(|| Error::Backend("missing Vulkan mtp down_proj".into()))?;
+            sess.linear(normed_buf, 0, gd, mlp_act_buf, seq_len)?;
+            sess.linear(normed_buf, 0, ud, mlp_up_buf, seq_len)?;
+            sess.geglu(
+                mlp_act_buf,
+                mlp_up_buf,
+                mlp_act_buf,
+                seq_len * gd.out_features,
+                false,
+            )?;
+            sess.linear(mlp_act_buf, 0, dd, ff_out_buf, seq_len)?;
+            sess.rmsnorm_residual_add(
+                ff_out_buf,
+                layer.post_ffw_norm.vk_buf(),
+                h_buf,
+                seq_len,
+                d,
+                eps,
+                1.0,
+            )?;
+
+            if layer.layer_scalar != 1.0 {
+                sess.scale_inplace(h_buf, layer.layer_scalar, seq_len * d)?;
+            }
+        }
+
+        sess.rmsnorm(
+            h_buf,
+            self.output_norm.vk_buf(),
+            normed_buf,
+            seq_len,
+            d,
+            eps,
+        )?;
+        let lm_desc = self
+            .lm_head
+            .vulkan_desc()
+            .ok_or_else(|| Error::Backend("missing Vulkan mtp lm_head".into()))?;
+        let post_desc = self
+            .post_proj
+            .vulkan_desc()
+            .ok_or_else(|| Error::Backend("missing Vulkan mtp post_proj".into()))?;
+        sess.linear(normed_buf, 0, lm_desc, logits_buf, seq_len)?;
+        sess.linear(normed_buf, 0, post_desc, hnext_buf, seq_len)?;
+
+        Ok((sess, logits_buf, hnext_buf))
+    }
 }
 
 #[cfg(test)]
@@ -841,6 +1425,155 @@ mod tests {
         assert_eq!(greedy_tok, expected_argmax);
         for (a, b) in h_next.iter().zip(h_next_greedy.iter()) {
             assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn mtp_drafter_vulkan_matches_cpu_on_synthetic_weights() {
+        let Ok(vk) = VulkanBackend::new() else {
+            return; // No Vulkan GPU available
+        };
+        let cpu_backend = Backend::Cpu { num_threads: 1 };
+        let vk_backend = Backend::Vulkan(std::sync::Arc::new(vk));
+
+        let d = 16usize;
+        let vocab = 32usize;
+        let head_dim = 16usize;
+        let build_drafter = |backend: &Backend| -> Gemma4MtpDrafter {
+            let w = |r: usize, c: usize, seed: usize| -> WeightMatrix {
+                let data: Vec<f32> = (0..r * c)
+                    .map(|i| (((i + seed) % 7) as f32 - 3.0) * 0.05)
+                    .collect();
+                WeightMatrix::new(r, c, data, backend).unwrap()
+            };
+            let norm = || GpuNorm::new(vec![1.0f32; d], backend).unwrap();
+            let rope = RopeParams {
+                rope_theta: 10_000.0,
+                rope_type: "default".into(),
+                partial_rotary_factor: 1.0,
+                factor: 1.0,
+            };
+            let inv = compute_inv_freq(head_dim, &rope);
+            Gemma4MtpDrafter {
+                num_layers: 1,
+                hidden_size: d,
+                target_hidden_size: d,
+                head_dim,
+                global_head_dim: head_dim,
+                sliding_window: 16,
+                rms_norm_eps: 1e-6,
+                pre_proj: w(d, 2 * d, 1),
+                post_proj: w(d, d, 2),
+                layers: vec![MtpLayer {
+                    is_sliding: true,
+                    head_dim,
+                    num_heads: 1,
+                    kv_source_layer: 0,
+                    attn_norm: norm(),
+                    q_proj: w(head_dim, d, 3),
+                    q_norm: GpuNorm::new(vec![1.0f32; head_dim], backend).unwrap(),
+                    o_proj: w(d, head_dim, 4),
+                    post_attention_norm: norm(),
+                    ffn_norm: norm(),
+                    gate_proj: w(32, d, 5),
+                    up_proj: w(32, d, 6),
+                    down_proj: w(d, 32, 7),
+                    post_ffw_norm: norm(),
+                    layer_scalar: 1.0,
+                }],
+                output_norm: norm(),
+                lm_head: w(vocab, d, 8),
+                sliding_inv_freq: GpuNorm::new(inv.clone(), backend).unwrap(),
+                full_inv_freq: GpuNorm::new(inv, backend).unwrap(),
+            }
+        };
+
+        let cpu_drafter = build_drafter(&cpu_backend);
+        let vk_drafter = build_drafter(&vk_backend);
+
+        let k_vals: Vec<f32> = (0..head_dim)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.3)
+            .collect();
+        let v_vals: Vec<f32> = (0..head_dim)
+            .map(|i| ((i as f32) * 0.19).cos() * 0.4)
+            .collect();
+        let k_f16_ref: Vec<f32> = k_vals
+            .iter()
+            .map(|&x| {
+                crate::formats::safetensors::f16_to_f32(crate::formats::safetensors::f32_to_f16(x))
+            })
+            .collect();
+        let v_f16_ref: Vec<f32> = v_vals
+            .iter()
+            .map(|&x| {
+                crate::formats::safetensors::f16_to_f32(crate::formats::safetensors::f32_to_f16(x))
+            })
+            .collect();
+
+        let mut cpu_kv = LayerKvCache::new(1, head_dim, 0, 0);
+        cpu_kv.append(&k_f16_ref, &v_f16_ref, 1);
+        let cpu_cache = KvCache {
+            kv_type: KvCacheType::F32,
+            layers: vec![Some(cpu_kv)],
+            seq_len: 1,
+            cuda_graph: None,
+        };
+
+        // GPU-only Vulkan KV cache (empty CPU vectors, seq_len == 1)
+        let mut vk_kv = LayerKvCache::new_with_type(1, head_dim, 0, 0, KvCacheType::F16);
+        if let Backend::Vulkan(vk_ref) = &vk_backend {
+            vk_ref
+                .ensure_kv_buf(&mut vk_kv.vk_kv, 0, head_dim, head_dim)
+                .unwrap();
+            vk_ref.append_kv_f16(
+                vk_kv.vk_kv.as_ref().unwrap(),
+                &k_vals,
+                &v_vals,
+                0,
+                1,
+                1,
+                head_dim,
+                0,
+            );
+        }
+        vk_kv.seq_len = 1;
+        assert!(!vk_kv.has_cpu_data());
+        let vk_cache = KvCache {
+            kv_type: KvCacheType::F16,
+            layers: vec![Some(vk_kv)],
+            seq_len: 1,
+            cuda_graph: None,
+        };
+
+        let emb: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.21).sin() * 0.3).collect();
+        let h: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.17).cos() * 0.3).collect();
+
+        let (cpu_logits, cpu_h) = cpu_drafter.forward(&emb, &h, 1, 1, &cpu_cache, &cpu_backend);
+        let (vk_logits, vk_h) = vk_drafter.forward(&emb, &h, 1, 1, &vk_cache, &vk_backend);
+
+        assert_eq!(vk_logits.len(), cpu_logits.len());
+        assert_eq!(vk_h.len(), cpu_h.len());
+        for (a, b) in cpu_logits.iter().zip(vk_logits.iter()) {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Vulkan MTP logits mismatch: cpu={a} vk={b}"
+            );
+        }
+        for (a, b) in cpu_h.iter().zip(vk_h.iter()) {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Vulkan MTP h_next mismatch: cpu={a} vk={b}"
+            );
+        }
+
+        let (cpu_tok, cpu_gh) = cpu_drafter.forward_greedy(&emb, &h, 1, &cpu_cache, &cpu_backend);
+        let (vk_tok, vk_gh) = vk_drafter.forward_greedy(&emb, &h, 1, &vk_cache, &vk_backend);
+        assert_eq!(vk_tok, cpu_tok);
+        for (a, b) in cpu_gh.iter().zip(vk_gh.iter()) {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Vulkan MTP greedy h_next mismatch: cpu={a} vk={b}"
+            );
         }
     }
 }
