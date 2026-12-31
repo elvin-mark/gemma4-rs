@@ -759,6 +759,27 @@ impl Gemma4Model {
                 }
             }
         }
+        if let Backend::Vulkan(vk) = &self.backend {
+            match self.language_model.forward_vulkan_with_lm_head(
+                &inputs_embeds,
+                token_ple.as_deref(),
+                vis_opt.as_deref(),
+                seq_len,
+                cache,
+                &self.lm_head,
+                self.config.text_config.final_logit_softcapping,
+                all_logits,
+                vk,
+            ) {
+                Ok(pair) => return Ok(pair),
+                Err(e) => {
+                    if cache.seq_len > 0 {
+                        return Err(e);
+                    }
+                    eprintln!("[Vulkan fallback forward_with_hidden]: {e}");
+                }
+            }
+        }
 
         let hidden_out = self.language_model.forward(
             &inputs_embeds,
@@ -839,6 +860,26 @@ impl Gemma4Model {
                         return Err(e);
                     }
                     eprintln!("[Metal fallback forward_greedy]: {e}");
+                }
+            }
+        }
+        if let Backend::Vulkan(vk) = &self.backend {
+            match self.language_model.forward_vulkan_greedy(
+                &inputs_embeds,
+                token_ple.as_deref(),
+                vis_opt.as_deref(),
+                seq_len,
+                cache,
+                &self.lm_head,
+                self.config.text_config.final_logit_softcapping,
+                vk,
+            ) {
+                Ok(tok) => return Ok(tok),
+                Err(e) => {
+                    if cache.seq_len > 0 {
+                        return Err(e);
+                    }
+                    eprintln!("[Vulkan fallback forward_greedy]: {e}");
                 }
             }
         }

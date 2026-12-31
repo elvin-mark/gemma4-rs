@@ -1,0 +1,248 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Batched MoE down_proj + weighted reduction over top_k experts for all tokens.
+// Supports F32 (qtype == 0) and all 10 GGML quantized weight formats.
+layout(set = 0, binding = 0) readonly buffer BufAct { float Act[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { uint W[]; };
+layout(set = 0, binding = 2) readonly buffer BufMeta { uint Meta[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq_len;
+    uint top_k;
+    uint hidden;
+    uint moe_inter;
+    uint qtype;
+    uint row_bytes;
+    uint expert_stride;
+    uint w_base_off;
+    uint wts_u32_off;
+    uint _pad;
+} pc;
+
+shared float sdata[64];
+
+uint read_u8(uint byte_off) {
+    uint word = W[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+int read_i8(uint byte_off) {
+    uint b = read_u8(byte_off);
+    return (b >= 128u) ? int(b) - 256 : int(b);
+}
+uint read_u16(uint byte_off) {
+    return read_u8(byte_off) | (read_u8(byte_off + 1u) << 8u);
+}
+uint read_u32_unaligned(uint byte_off) {
+    return read_u8(byte_off)
+         | (read_u8(byte_off + 1u) << 8u)
+         | (read_u8(byte_off + 2u) << 16u)
+         | (read_u8(byte_off + 3u) << 24u);
+}
+float f16_to_f32(uint h) { return unpackHalf2x16(h).x; }
+float bf16_to_f32(uint h) { return uintBitsToFloat(h << 16u); }
+
+void get_scale_min_k4(uint j, uint scales_off, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = read_u8(scales_off + j) & 63u;
+        mn = read_u8(scales_off + j + 4u) & 63u;
+    } else {
+        sc = (read_u8(scales_off + j + 4u) & 0xFu) | ((read_u8(scales_off + j - 4u) >> 6u) << 4u);
+        mn = (read_u8(scales_off + j + 4u) >> 4u) | ((read_u8(scales_off + j) >> 6u) << 4u);
+    }
+}
+
+float dot_row(uint x_base, uint w_base, uint K, uint qtype, uint tid) {
+    float sum = 0.0;
+    if (qtype == 0u) {
+        uint w_u32 = w_base >> 2u;
+        for (uint k = tid; k < K; k += 64u) {
+            sum = fma(Act[x_base + k], uintBitsToFloat(W[w_u32 + k]), sum);
+        }
+    } else if (qtype == 1u) {
+        for (uint k = tid; k < K; k += 64u) {
+            sum = fma(Act[x_base + k], f16_to_f32(read_u16(w_base + k * 2u)), sum);
+        }
+    } else if (qtype == 30u) {
+        for (uint k = tid; k < K; k += 64u) {
+            sum = fma(Act[x_base + k], bf16_to_f32(read_u16(w_base + k * 2u)), sum);
+        }
+    } else if (qtype == 8u) {
+        uint nb = K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 34u;
+            float d = f16_to_f32(read_u16(boff));
+            float bsum = 0.0;
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 32u; ++i) {
+                bsum = fma(Act[xb + i], float(read_i8(boff + 2u + i)), bsum);
+            }
+            sum = fma(bsum, d, sum);
+        }
+    } else if (qtype == 2u) {
+        uint nb = K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 18u;
+            float d = f16_to_f32(read_u16(boff));
+            float bsum = 0.0;
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 16u; ++i) {
+                uint q = read_u8(boff + 2u + i);
+                bsum = fma(Act[xb + i], float(int(q & 0xFu) - 8), bsum);
+                bsum = fma(Act[xb + i + 16u], float(int(q >> 4u) - 8), bsum);
+            }
+            sum = fma(bsum, d, sum);
+        }
+    } else if (qtype == 3u) {
+        uint nb = K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 20u;
+            float d = f16_to_f32(read_u16(boff));
+            float m = f16_to_f32(read_u16(boff + 2u));
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 16u; ++i) {
+                uint q = read_u8(boff + 4u + i);
+                sum = fma(Act[xb + i], float(q & 0xFu) * d + m, sum);
+                sum = fma(Act[xb + i + 16u], float(q >> 4u) * d + m, sum);
+            }
+        }
+    } else if (qtype == 6u) {
+        uint nb = K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 22u;
+            float d = f16_to_f32(read_u16(boff));
+            uint qh = read_u32_unaligned(boff + 2u);
+            float bsum = 0.0;
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 16u; ++i) {
+                uint q = read_u8(boff + 6u + i);
+                uint xh0 = ((qh >> i) & 1u) << 4u;
+                uint xh1 = ((qh >> (i + 16u)) & 1u) << 4u;
+                bsum = fma(Act[xb + i], float(int((q & 0xFu) | xh0) - 16), bsum);
+                bsum = fma(Act[xb + i + 16u], float(int((q >> 4u) | xh1) - 16), bsum);
+            }
+            sum = fma(bsum, d, sum);
+        }
+    } else if (qtype == 7u) {
+        uint nb = K / 32u;
+        for (uint b = tid; b < nb; b += 64u) {
+            uint boff = w_base + b * 24u;
+            float d = f16_to_f32(read_u16(boff));
+            float m = f16_to_f32(read_u16(boff + 2u));
+            uint qh = read_u32_unaligned(boff + 4u);
+            uint xb = x_base + b * 32u;
+            for (uint i = 0u; i < 16u; ++i) {
+                uint q = read_u8(boff + 8u + i);
+                uint xh0 = ((qh >> i) & 1u) << 4u;
+                uint xh1 = ((qh >> (i + 16u)) & 1u) << 4u;
+                sum = fma(Act[xb + i], float((q & 0xFu) | xh0) * d + m, sum);
+                sum = fma(Act[xb + i + 16u], float((q >> 4u) | xh1) * d + m, sum);
+            }
+        }
+    } else if (qtype == 12u) {
+        uint nb = K / 256u;
+        uint lane = tid & 31u;
+        uint sub = tid >> 5u;
+        for (uint b = 0u; b < nb; ++b) {
+            uint boff = w_base + b * 144u;
+            float d = f16_to_f32(read_u16(boff));
+            float dmin = f16_to_f32(read_u16(boff + 2u));
+            uint scales_off = boff + 4u;
+            uint qs_off = boff + 16u;
+            uint xb = x_base + b * 256u;
+            for (uint g = sub; g < 4u; g += 2u) {
+                uint sc1, m1, sc2, m2;
+                get_scale_min_k4(g * 2u, scales_off, sc1, m1);
+                get_scale_min_k4(g * 2u + 1u, scales_off, sc2, m2);
+                uint q = read_u8(qs_off + g * 32u + lane);
+                uint j = g * 64u;
+                sum = fma(Act[xb + j + lane], d * float(sc1) * float(q & 0xFu) - dmin * float(m1), sum);
+                sum = fma(Act[xb + j + 32u + lane], d * float(sc2) * float(q >> 4u) - dmin * float(m2), sum);
+            }
+        }
+    } else if (qtype == 13u) {
+        uint nb = K / 256u;
+        uint lane = tid & 31u;
+        uint sub = tid >> 5u;
+        for (uint b = 0u; b < nb; ++b) {
+            uint boff = w_base + b * 176u;
+            float d = f16_to_f32(read_u16(boff));
+            float dmin = f16_to_f32(read_u16(boff + 2u));
+            uint scales_off = boff + 4u;
+            uint qh_off = boff + 16u;
+            uint qs_off = boff + 48u;
+            uint xb = x_base + b * 256u;
+            uint qh = read_u8(qh_off + lane);
+            for (uint g = sub; g < 4u; g += 2u) {
+                uint sc1, m1, sc2, m2;
+                get_scale_min_k4(g * 2u, scales_off, sc1, m1);
+                get_scale_min_k4(g * 2u + 1u, scales_off, sc2, m2);
+                uint u1 = 1u << (g * 2u);
+                uint u2 = u1 << 1u;
+                uint q = read_u8(qs_off + g * 32u + lane);
+                uint h1 = ((qh & u1) != 0u) ? 16u : 0u;
+                uint h2 = ((qh & u2) != 0u) ? 16u : 0u;
+                uint j = g * 64u;
+                sum = fma(Act[xb + j + lane], d * float(sc1) * float((q & 0xFu) + h1) - dmin * float(m1), sum);
+                sum = fma(Act[xb + j + 32u + lane], d * float(sc2) * float((q >> 4u) + h2) - dmin * float(m2), sum);
+            }
+        }
+    } else if (qtype == 14u) {
+        uint nb = K / 256u;
+        uint lane = tid & 31u;
+        uint sub = tid >> 5u;
+        uint n = sub * 128u;
+        uint is_i = lane >> 4u;
+        for (uint b = 0u; b < nb; ++b) {
+            uint boff = w_base + b * 210u;
+            uint ql_s = boff + n / 2u;
+            uint qh_s = boff + 128u + n / 4u;
+            uint sc_s = boff + 192u + n / 16u;
+            float d = f16_to_f32(read_u16(boff + 208u));
+            uint xb = x_base + b * 256u;
+            uint qh_b = read_u8(qh_s + lane);
+            uint ql0 = read_u8(ql_s + lane);
+            uint ql32 = read_u8(ql_s + lane + 32u);
+            int q1 = int((ql0 & 0xFu) | ((qh_b & 3u) << 4u)) - 32;
+            int q2 = int((ql32 & 0xFu) | (((qh_b >> 2u) & 3u) << 4u)) - 32;
+            int q3 = int((ql0 >> 4u) | (((qh_b >> 4u) & 3u) << 4u)) - 32;
+            int q4 = int((ql32 >> 4u) | (((qh_b >> 6u) & 3u) << 4u)) - 32;
+            sum = fma(Act[xb + n + lane], d * float(read_i8(sc_s + is_i)) * float(q1), sum);
+            sum = fma(Act[xb + n + lane + 32u], d * float(read_i8(sc_s + is_i + 2u)) * float(q2), sum);
+            sum = fma(Act[xb + n + lane + 64u], d * float(read_i8(sc_s + is_i + 4u)) * float(q3), sum);
+            sum = fma(Act[xb + n + lane + 96u], d * float(read_i8(sc_s + is_i + 6u)) * float(q4), sum);
+        }
+    }
+    return sum;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (row >= pc.hidden || t >= pc.seq_len) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    float total = 0.0;
+
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        uint tk = t * pc.top_k + k;
+        uint eid = Meta[tk];
+        float w = uintBitsToFloat(Meta[pc.wts_u32_off + tk]);
+        uint w_base = pc.w_base_off + eid * pc.expert_stride + row * pc.row_bytes;
+        float partial = dot_row(tk * pc.moe_inter, w_base, pc.moe_inter, pc.qtype, tid);
+        total = fma(w, partial, total);
+    }
+
+    sdata[tid] = total;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        Out[t * pc.hidden + row] = sdata[0];
+    }
+}

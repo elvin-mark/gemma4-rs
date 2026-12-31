@@ -9,6 +9,8 @@ layout(set = 0, binding = 2) writeonly buffer BufY { float Y[]; };
 layout(push_constant) uniform PushConstants {
     uint N;
     uint K;
+    uint x_off;
+    uint w_off;
 } pc;
 
 shared float sdata[64];
@@ -18,11 +20,11 @@ void main() {
     if (row >= pc.N) return;
 
     uint tid = gl_LocalInvocationID.x;
-    uint base = row * pc.K;
+    uint base = pc.w_off + row * pc.K;
     float sum = 0.0;
 
     for (uint k = tid; k < pc.K; k += 64u) {
-        sum = fma(X[k], W[base + k], sum);
+        sum = fma(X[pc.x_off + k], W[base + k], sum);
     }
 
     sdata[tid] = sum;

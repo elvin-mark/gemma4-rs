@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::backend::cuda::{CudaBackend, CudaBuffer, CudaWeightDesc};
 use crate::backend::metal::{MetalBackend, MetalBuffer, MetalWeightDesc};
-use crate::backend::vulkan::{GpuBuffer, VulkanBackend};
+use crate::backend::vulkan::{GpuBuffer, VulkanBackend, VulkanWeightDesc};
 use crate::error::Result;
 use crate::formats::gguf::GgmlType;
 use crate::formats::SharedBytes;
@@ -49,7 +49,10 @@ enum GpuWeightBuf {
         buf: Arc<MetalBuffer>,
         byte_offset: usize,
     },
-    Vulkan(Arc<GpuBuffer>),
+    Vulkan {
+        buf: Arc<GpuBuffer>,
+        byte_offset: usize,
+    },
 }
 
 /// A 2D weight matrix `[out_features, in_features]` stored compactly (F32 or GGML quantized)
@@ -175,6 +178,60 @@ impl WeightMatrix {
         Some((buf0, *off0, qtype_id, row_bytes, stride))
     }
 
+    pub(crate) fn vulkan_desc(&self) -> Option<VulkanWeightDesc<'_>> {
+        let GpuWeightBuf::Vulkan { buf, byte_offset } = self.gpu_buf.as_ref()? else {
+            return None;
+        };
+        let quant = match &self.storage {
+            WeightStorage::F32(_) => None,
+            WeightStorage::Quantized { ggml_type, .. } => {
+                Some((*ggml_type as u32, ggml_type.row_bytes(self.in_features)))
+            }
+        };
+        Some(VulkanWeightDesc {
+            buf,
+            byte_offset: *byte_offset,
+            quant,
+            out_features: self.out_features,
+            in_features: self.in_features,
+        })
+    }
+
+    pub(crate) fn vulkan_packed_moe_slices(
+        exps: &[WeightMatrix],
+    ) -> Option<(&GpuBuffer, usize, u32, usize, usize)> {
+        let first = exps.first()?;
+        let GpuWeightBuf::Vulkan {
+            buf: buf0,
+            byte_offset: off0,
+        } = first.gpu_buf.as_ref()?
+        else {
+            return None;
+        };
+        let (qtype_id, row_bytes) = match &first.storage {
+            WeightStorage::F32(_) => (0u32, first.in_features * 4),
+            WeightStorage::Quantized { ggml_type, .. } => {
+                (*ggml_type as u32, ggml_type.row_bytes(first.in_features))
+            }
+        };
+        let stride = if exps.len() >= 2 {
+            let GpuWeightBuf::Vulkan {
+                buf: buf1,
+                byte_offset: off1,
+            } = exps[1].gpu_buf.as_ref()?
+            else {
+                return None;
+            };
+            if !Arc::ptr_eq(buf0, buf1) || *off1 <= *off0 {
+                return None;
+            }
+            *off1 - *off0
+        } else {
+            first.out_features * row_bytes
+        };
+        Some((buf0, *off0, qtype_id, row_bytes, stride))
+    }
+
     pub fn new(
         out_features: usize,
         in_features: usize,
@@ -201,9 +258,10 @@ impl WeightMatrix {
                 buf: Arc::new(mt.create_buffer_f32(&data)?),
                 byte_offset: 0,
             }),
-            Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan(Arc::new(
-                vk.create_buffer_with_data(&data)?,
-            ))),
+            Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan {
+                buf: Arc::new(vk.create_buffer_with_data(&data)?),
+                byte_offset: 0,
+            }),
             Backend::Cpu { .. } => None,
         };
         Ok(Self {
@@ -262,9 +320,10 @@ impl WeightMatrix {
                     byte_offset,
                 })
             }
-            Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan(Arc::new(
-                vk.create_device_buffer_bytes(&raw)?,
-            ))),
+            Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan {
+                buf: Arc::new(vk.create_device_buffer_bytes(&raw)?),
+                byte_offset: 0,
+            }),
             Backend::Cpu { .. } => None,
         };
         let host_data = if matches!(backend, Backend::Cuda(_) | Backend::Metal(_)) {
@@ -293,7 +352,10 @@ impl WeightMatrix {
         raw: &[u8],
         backend: &Backend,
     ) -> Result<Vec<Self>> {
-        if matches!(backend, Backend::Cuda(_) | Backend::Metal(_)) {
+        if matches!(
+            backend,
+            Backend::Cuda(_) | Backend::Metal(_) | Backend::Vulkan(_)
+        ) {
             Self::from_packed_slices_inner(
                 num_slices,
                 out_features,
@@ -362,6 +424,10 @@ impl WeightMatrix {
             }
             _ => None,
         };
+        let shared_vulkan = match backend {
+            Backend::Vulkan(vk) => Some(Arc::new(vk.create_device_buffer_bytes(raw)?)),
+            _ => None,
+        };
 
         let mut out = Vec::with_capacity(num_slices);
         for s in 0..num_slices {
@@ -413,6 +479,30 @@ impl WeightMatrix {
                     gpu_buf: Some(GpuWeightBuf::Metal {
                         buf: Arc::clone(mt_buf),
                         byte_offset: base_off + offset,
+                    }),
+                });
+            } else if let Some(vk_buf) = &shared_vulkan {
+                let storage = if ggml_type == GgmlType::F32 {
+                    let data: Vec<f32> = slice_raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect();
+                    WeightStorage::F32(Arc::from(data))
+                } else {
+                    WeightStorage::Quantized {
+                        ggml_type,
+                        data: SharedBytes::empty(),
+                    }
+                };
+                out.push(Self {
+                    out_features,
+                    in_features,
+                    storage,
+                    gpu_buf: Some(GpuWeightBuf::Vulkan {
+                        buf: Arc::clone(vk_buf),
+                        byte_offset: offset,
                     }),
                 });
             } else if let Some(shared) = shared_raw {
@@ -600,13 +690,17 @@ impl Backend {
                 _ => fallback_cpu(4),
             },
             Backend::Vulkan(vk) => match (&w.gpu_buf, &w.storage) {
-                (Some(GpuWeightBuf::Vulkan(buf)), WeightStorage::F32(_)) => vk
-                    .matmul_nt_resident(x, buf, m, n, k)
+                (Some(GpuWeightBuf::Vulkan { buf, byte_offset }), WeightStorage::F32(_)) => vk
+                    .matmul_nt_resident(x, buf, *byte_offset, m, n, k)
                     .unwrap_or_else(|_| fallback_cpu(4)),
-                (Some(GpuWeightBuf::Vulkan(buf)), WeightStorage::Quantized { ggml_type, .. }) => vk
+                (
+                    Some(GpuWeightBuf::Vulkan { buf, byte_offset }),
+                    WeightStorage::Quantized { ggml_type, .. },
+                ) => vk
                     .matmul_nt_quantized_resident(
                         x,
                         buf,
+                        *byte_offset,
                         *ggml_type as u32,
                         ggml_type.row_bytes(k),
                         m,

@@ -33,9 +33,16 @@ fn main() {
         ("matvec.comp", "matvec.spv"),
         ("matvec_quant.comp", "matvec_quant.spv"),
         ("rmsnorm.comp", "rmsnorm.spv"),
+        ("rmsnorm_residual.comp", "rmsnorm_residual.spv"),
+        ("rmsnorm_rope_kv.comp", "rmsnorm_rope_kv.spv"),
         ("geglu.comp", "geglu.spv"),
+        ("elementwise.comp", "elementwise.spv"),
         ("gqa_attn.comp", "gqa_attn.spv"),
         ("gqa_attn_reduce.comp", "gqa_attn_reduce.spv"),
+        ("moe_topk.comp", "moe_topk.spv"),
+        ("moe_gate_up.comp", "moe_gate_up.spv"),
+        ("moe_down_reduce.comp", "moe_down_reduce.spv"),
+        ("argmax.comp", "argmax.spv"),
     ];
 
     let compiler = detect_compiler();

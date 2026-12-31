@@ -3,9 +3,9 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // Computes RMSNorm over each row of length D:
 // out[row, i] = x[row, i] * pow(mean(x^2) + eps, -0.5) * (with_scale != 0 ? w[i] : 1.0)
-layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 0) buffer BufX { float X[]; };
 layout(set = 0, binding = 1) readonly buffer BufW { float W[]; };
-layout(set = 0, binding = 2) writeonly buffer BufY { float Y[]; };
+layout(set = 0, binding = 2) buffer BufY { float Y[]; };
 
 layout(push_constant) uniform PushConstants {
     uint rows;

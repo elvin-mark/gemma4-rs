@@ -10,6 +10,8 @@ layout(push_constant) uniform PushConstants {
     uint M;
     uint N;
     uint K;
+    uint a_off;
+    uint b_off;
 } pc;
 
 shared float tileA[16][16];
@@ -27,7 +29,7 @@ void main() {
     for (uint t = 0u; t < num_tiles; ++t) {
         uint kA = t * 16u + lx;
         if (row < pc.M && kA < pc.K) {
-            tileA[ly][lx] = A[row * pc.K + kA];
+            tileA[ly][lx] = A[pc.a_off + row * pc.K + kA];
         } else {
             tileA[ly][lx] = 0.0;
         }
@@ -36,7 +38,7 @@ void main() {
         uint b_row = gl_WorkGroupID.x * 16u + ly;
         uint kB = t * 16u + lx;
         if (b_row < pc.N && kB < pc.K) {
-            tileB[ly][lx] = B[b_row * pc.K + kB];
+            tileB[ly][lx] = B[pc.b_off + b_row * pc.K + kB];
         } else {
             tileB[ly][lx] = 0.0;
         }
