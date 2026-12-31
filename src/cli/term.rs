@@ -415,7 +415,7 @@ impl LineEditor {
         };
 
         let mut stdout = io::stdout();
-        let _ = write!(stdout, "\x1b[?2004h{prompt}");
+        let _ = write!(stdout, "{prompt}");
         let _ = stdout.flush();
 
         let mut buf: Vec<char> = Vec::new();
@@ -663,8 +663,6 @@ impl LineEditor {
             }
         };
 
-        let _ = write!(stdout, "\x1b[?2004l");
-        let _ = stdout.flush();
         Ok(result)
     }
 }
@@ -713,6 +711,9 @@ impl RawModeGuard {
         if !status.success() {
             return None;
         }
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "\x1b[?2004h");
+        let _ = stdout.flush();
         Some(Self { saved_state })
     }
 }
@@ -720,6 +721,9 @@ impl RawModeGuard {
 #[cfg(unix)]
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "\x1b[?2004l");
+        let _ = stdout.flush();
         let _ = std::process::Command::new("stty")
             .arg(&self.saved_state)
             .stdin(std::process::Stdio::inherit())

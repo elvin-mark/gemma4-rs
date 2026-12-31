@@ -712,6 +712,9 @@ impl Gemma4Model {
         all_logits: bool,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let seq_len = input_ids.len();
+        if seq_len == 0 {
+            return Err(Error::Model("input_ids must not be empty".into()));
+        }
         self.check_ctx_capacity(cache.seq_len, seq_len)?;
         let hidden = self.config.text_config.hidden_size;
         let (inputs_embeds, token_ple, vis_opt) =
@@ -820,6 +823,9 @@ impl Gemma4Model {
         cache: &mut KvCache,
     ) -> Result<u32> {
         let seq_len = input_ids.len();
+        if seq_len == 0 {
+            return Err(Error::Model("input_ids must not be empty".into()));
+        }
         self.check_ctx_capacity(cache.seq_len, seq_len)?;
         let (inputs_embeds, token_ple, vis_opt) =
             self.prepare_embeddings(input_ids, images, audios)?;

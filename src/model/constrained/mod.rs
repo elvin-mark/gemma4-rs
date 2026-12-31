@@ -9,7 +9,7 @@ use crate::formats::json::JsonValue;
 use crate::tokenizer::Tokenizer;
 
 /// Maximum branching parse threads for `anyOf`/`oneOf`/multi-type schemas.
-pub(super) const MAX_PARSE_THREADS: usize = 32;
+pub(super) const MAX_PARSE_THREADS: usize = 256;
 /// Maximum JSON nesting depth to prevent pathological recursion.
 pub(super) const MAX_JSON_DEPTH: usize = 64;
 
@@ -499,5 +499,38 @@ mod tests {
         }
         // Now complete -> <eos> (1) is allowed and wins!
         assert_eq!(dec.pick_greedy(&logits), 1);
+    }
+
+    #[test]
+    fn max_length_allows_utf8_continuation_bytes() {
+        let schema = JsonValue::parse(r#"{"type": "string", "maxLength": 1}"#).unwrap();
+        let compiled =
+            CompiledSchema::from_response_format(&ResponseFormat::JsonSchema(schema)).unwrap();
+        let mut st = JsonParserState::new(compiled);
+        assert!(st.advance_bytes(b"\""));
+        // Leading byte of 'é' (U+00E9 = 0xC3 0xA9) brings char count to 1 == maxLength.
+        assert!(st.advance_bytes(&[0xC3]));
+        let allowed = st.allowed_next_bytes();
+        assert!(
+            allowed[0xA9],
+            "UTF-8 continuation byte 0xA9 must remain allowed at maxLength"
+        );
+        assert!(st.advance_bytes(&[0xA9, b'"']));
+        assert!(st.is_complete());
+    }
+
+    #[test]
+    fn large_enum_beyond_32_variants_is_not_truncated() {
+        let items: Vec<String> = (0..50).map(|i| format!("\"item_{i:02}\"")).collect();
+        let schema_str = format!(r#"{{"enum": [{}]}}"#, items.join(","));
+        let schema = JsonValue::parse(&schema_str).unwrap();
+        let compiled =
+            CompiledSchema::from_response_format(&ResponseFormat::JsonSchema(schema)).unwrap();
+        let mut st = JsonParserState::new(compiled.clone());
+        assert!(st.advance_bytes(b"\"item_49\""));
+        assert!(st.is_complete());
+
+        let mut st_bad = JsonParserState::new(compiled);
+        assert!(!st_bad.advance_bytes(b"\"item_50\""));
     }
 }

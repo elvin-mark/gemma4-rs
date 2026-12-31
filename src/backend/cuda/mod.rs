@@ -434,8 +434,12 @@ impl CudaBackend {
                     .is_some_and(|b| b.capacity_bytes > max_keep_bytes)
             });
             if has_oversized {
-                unsafe {
-                    let _ = (self.fns.cuStreamSynchronize)(self.handle.stream);
+                let sync_ok = unsafe {
+                    (self.fns.cuCtxSetCurrent)(self.handle.ctx) == CUDA_SUCCESS
+                        && (self.fns.cuStreamSynchronize)(self.handle.stream) == CUDA_SUCCESS
+                };
+                if !sync_ok {
+                    return;
                 }
                 for slot in &mut s.slots {
                     if slot

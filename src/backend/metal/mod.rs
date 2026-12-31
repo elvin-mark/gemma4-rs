@@ -423,13 +423,13 @@ impl MetalBackend {
     }
 
     pub fn create_buffer_bytes(&self, data: &[u8]) -> Result<MetalBuffer> {
-        let len = data.len().max(16);
+        let actual_len = if data.is_empty() { 16 } else { data.len() };
         unsafe {
             let buf = if data.is_empty() {
                 self.handle.fns.new_buf_len(
                     self.handle.device,
                     self.sel_new_buf_len,
-                    len,
+                    actual_len,
                     MTL_RESOURCE_STORAGE_MODE_SHARED,
                 )
             } else {
@@ -444,13 +444,13 @@ impl MetalBackend {
             if buf.is_null() {
                 return Err(Error::Backend(format!(
                     "Metal buffer allocation failed ({:.2} MB)",
-                    len as f64 / (1024.0 * 1024.0)
+                    actual_len as f64 / (1024.0 * 1024.0)
                 )));
             }
             Ok(MetalBuffer {
                 handle: Arc::clone(&self.handle),
                 buf,
-                capacity_bytes: len,
+                capacity_bytes: actual_len,
                 _backing: None,
             })
         }

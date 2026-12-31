@@ -34,6 +34,7 @@ FROM debian:bookworm-slim AS cpu
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
+        curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system gemma \
     && useradd --system --gid gemma --create-home gemma
@@ -55,6 +56,7 @@ FROM nvidia/cuda:12.6.3-base-ubuntu24.04 AS cuda
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
+        curl \
         cuda-nvrtc-12-6 \
     && ldconfig \
     && rm -rf /var/lib/apt/lists/* \

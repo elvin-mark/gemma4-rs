@@ -283,6 +283,9 @@ main() {
     trap cleanup EXIT INT TERM
 
     if [ "$FROM_SOURCE" = "1" ]; then
+        if [ -z "$REF_EXPLICIT" ] && [ "$VERSION" != "latest" ]; then
+            REF="$VERSION"
+        fi
         install_from_source
     else
         if ! try_install_prebuilt; then

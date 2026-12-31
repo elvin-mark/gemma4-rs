@@ -58,14 +58,16 @@ impl JsonValue {
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            JsonValue::Number(n) => Some(*n as i64),
+            JsonValue::Number(n) if n.is_finite() => Some(*n as i64),
             _ => None,
         }
     }
 
     pub fn as_usize(&self) -> Option<usize> {
         match self {
-            JsonValue::Number(n) if *n >= 0.0 => Some(*n as usize),
+            JsonValue::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+                Some(*n as usize)
+            }
             _ => None,
         }
     }
@@ -253,6 +255,9 @@ impl<'a> Parser<'a> {
         let n: f64 = s
             .parse()
             .map_err(|_| Error::Json(format!("invalid number '{s}'")))?;
+        if !n.is_finite() {
+            return Err(Error::Json(format!("number out of range '{s}'")));
+        }
         Ok(JsonValue::Number(n))
     }
 
@@ -467,11 +472,17 @@ mod tests {
             "nul",
             "1.",
             "1e",
+            "1e500",
+            "-1e500",
             "-",
             "\"raw\nnewline\"",
         ] {
             assert!(JsonValue::parse(bad).is_err(), "expected Err for {bad:?}");
         }
+        assert_eq!(JsonValue::Number(f64::INFINITY).as_usize(), None);
+        assert_eq!(JsonValue::Number(f64::INFINITY).as_i64(), None);
+        assert_eq!(JsonValue::Number(1.9).as_usize(), None);
+        assert_eq!(JsonValue::Number(42.0).as_usize(), Some(42));
 
         // Deterministic prefix truncations and byte mutations must never panic.
         let seed_doc = br#"{"a":123.45e-2,"b":[true,false,null,"\u0041\n\t"],"c":{"k":"v"}}"#;

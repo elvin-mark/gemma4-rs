@@ -71,6 +71,11 @@ pub(super) enum Frame {
         target: Vec<u8>,
         pos: usize,
     },
+    Enum {
+        schema: SchemaId,
+        active: Vec<u32>,
+        pos: usize,
+    },
     String {
         min_len: usize,
         max_len: Option<usize>,
@@ -220,6 +225,19 @@ impl JsonParserState {
                     allowed[b as usize] = true;
                 }
             }
+            Frame::Enum {
+                schema,
+                active,
+                pos,
+            } => {
+                if let SchemaNode::Enum(lits) = &self.schema.nodes[*schema] {
+                    for &idx in active {
+                        if let Some(&b) = lits[idx as usize].get(*pos) {
+                            allowed[b as usize] = true;
+                        }
+                    }
+                }
+            }
             Frame::String {
                 min_len,
                 max_len,
@@ -235,6 +253,12 @@ impl JsonParserState {
                             if b != b'"' {
                                 allowed[b as usize] = true;
                             }
+                        }
+                    } else {
+                        // At maxLength, still allow UTF-8 continuation bytes so a multi-byte
+                        // character split across byte-level tokens can complete cleanly.
+                        for b in 0x80u8..=0xBF {
+                            allowed[b as usize] = true;
                         }
                     }
                 }
@@ -474,6 +498,13 @@ impl JsonParserState {
                     allowed[b as usize] = true;
                 }
             }
+            SchemaNode::Enum(lits) => {
+                for lit in lits {
+                    if let Some(&b) = lit.first() {
+                        allowed[b as usize] = true;
+                    }
+                }
+            }
             SchemaNode::Array { .. } => allowed[b'[' as usize] = true,
             SchemaNode::Object(_) => allowed[b'{' as usize] = true,
             SchemaNode::Union(alts) => {
@@ -558,6 +589,42 @@ impl JsonParserState {
                         *p += 1;
                     }
                     out.push(ParseThread::with_stack(st));
+                }
+            }
+            Frame::Enum {
+                schema,
+                active,
+                pos,
+            } => {
+                if let SchemaNode::Enum(lits) = &self.schema.nodes[*schema] {
+                    let mut completed = false;
+                    let mut next_active = Vec::new();
+                    for &idx in active {
+                        let lit = &lits[idx as usize];
+                        if lit.get(*pos) == Some(&b) {
+                            if *pos + 1 == lit.len() {
+                                completed = true;
+                            } else {
+                                next_active.push(idx);
+                            }
+                        }
+                    }
+                    if completed {
+                        let mut st = th.stack.clone();
+                        st.pop();
+                        out.push(ParseThread::with_stack(st));
+                    }
+                    if !next_active.is_empty() {
+                        let mut st = th.stack.clone();
+                        if let Some(Frame::Enum {
+                            active: a, pos: p, ..
+                        }) = st.last_mut()
+                        {
+                            *a = next_active;
+                            *p += 1;
+                        }
+                        out.push(ParseThread::with_stack(st));
+                    }
                 }
             }
             Frame::String {
@@ -1075,6 +1142,31 @@ impl JsonParserState {
             SchemaNode::Literal(lit) => {
                 if lit.first() == Some(&b) {
                     push_literal(base_stack, lit, out);
+                }
+            }
+            SchemaNode::Enum(lits) => {
+                let mut completed = false;
+                let mut active = Vec::new();
+                for (idx, lit) in lits.iter().enumerate() {
+                    if lit.first() == Some(&b) {
+                        if lit.len() == 1 {
+                            completed = true;
+                        } else {
+                            active.push(idx as u32);
+                        }
+                    }
+                }
+                if completed {
+                    out.push(ParseThread::with_stack(base_stack.to_vec()));
+                }
+                if !active.is_empty() {
+                    let mut st = base_stack.to_vec();
+                    st.push(Frame::Enum {
+                        schema: sid,
+                        active,
+                        pos: 1,
+                    });
+                    out.push(ParseThread::with_stack(st));
                 }
             }
             SchemaNode::Array { .. } => {

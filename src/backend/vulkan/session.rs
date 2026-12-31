@@ -105,14 +105,22 @@ impl<'a> VulkanSession<'a> {
 
     fn next_desc_set(&mut self) -> Result<VkDescriptorSet> {
         if self.desc_cursor >= self.scratch.session_desc_sets.len() {
+            const MAX_SESSION_SETS: usize = 8192;
             const BATCH: usize = 256;
+            let remaining = MAX_SESSION_SETS.saturating_sub(self.scratch.session_desc_sets.len());
+            if remaining == 0 {
+                return Err(Error::Backend(
+                    "Vulkan session descriptor pool exhausted".into(),
+                ));
+            }
+            let count = BATCH.min(remaining);
             let layouts = [self.vk.desc_layout; BATCH];
             let mut new_sets = [0u64; BATCH];
             let ai = VkDescriptorSetAllocateInfo {
                 sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                 pNext: ptr::null(),
                 descriptorPool: self.vk.desc_pool,
-                descriptorSetCount: BATCH as u32,
+                descriptorSetCount: count as u32,
                 pSetLayouts: layouts.as_ptr(),
             };
             unsafe {
@@ -122,7 +130,9 @@ impl<'a> VulkanSession<'a> {
                     new_sets.as_mut_ptr(),
                 ))?;
             }
-            self.scratch.session_desc_sets.extend_from_slice(&new_sets);
+            self.scratch
+                .session_desc_sets
+                .extend_from_slice(&new_sets[..count]);
         }
         let ds = self.scratch.session_desc_sets[self.desc_cursor];
         self.desc_cursor += 1;

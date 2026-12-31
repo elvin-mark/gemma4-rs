@@ -255,15 +255,16 @@ impl VulkanBackend {
                 &mut desc_layout,
             ))?;
 
+            const VK_POOL_TOTAL_SETS: u32 = 1 + 8192;
             let pool_size = VkDescriptorPoolSize {
                 descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptorCount: 4096 * 4,
+                descriptorCount: VK_POOL_TOTAL_SETS * 4,
             };
             let dp_ci = VkDescriptorPoolCreateInfo {
                 sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 pNext: ptr::null(),
                 flags: 0,
-                maxSets: 4096,
+                maxSets: VK_POOL_TOTAL_SETS,
                 poolSizeCount: 1,
                 pPoolSizes: &pool_size,
             };

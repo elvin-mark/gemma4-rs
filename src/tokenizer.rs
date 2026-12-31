@@ -181,14 +181,21 @@ impl Tokenizer {
             }
         }
 
+        const MAX_VOCAB_ID: usize = 4 * 1024 * 1024;
         let mut special_tokens = Vec::new();
         let mut special_ids = HashMap::new();
         if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
             for item in added {
-                let id = match item.get("id").and_then(|v| v.as_usize()) {
-                    Some(id) => id as u32,
+                let id_usize = match item.get("id").and_then(|v| v.as_usize()) {
+                    Some(id) => id,
                     None => continue,
                 };
+                if id_usize > MAX_VOCAB_ID {
+                    return Err(Error::Tokenizer(format!(
+                        "added token id {id_usize} exceeds max allowed {MAX_VOCAB_ID}"
+                    )));
+                }
+                let id = id_usize as u32;
                 let content = match item.get("content").and_then(|v| v.as_str()) {
                     Some(s) => s.to_string(),
                     None => continue,
@@ -197,8 +204,8 @@ impl Tokenizer {
                     .get("special")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if id as usize > max_id {
-                    max_id = id as usize;
+                if id_usize > max_id {
+                    max_id = id_usize;
                 }
                 token_to_id.insert(content.clone(), id);
                 special_tokens.push((content, id));
@@ -210,7 +217,6 @@ impl Tokenizer {
         // Longest special tokens first for greedy splitting.
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
-        const MAX_VOCAB_ID: usize = 4 * 1024 * 1024;
         if max_id > MAX_VOCAB_ID {
             return Err(Error::Tokenizer(format!(
                 "tokenizer max token id {max_id} exceeds limit of {MAX_VOCAB_ID}"
@@ -660,5 +666,20 @@ mod tests {
         assert_eq!(tok.encode("abc", false), vec![6]);
         // "aaa" has two rank-0 "a"+"a" pairs; leftmost tie-breaking merges indices (0,1) -> [7, 1]
         assert_eq!(tok.encode("aaa", false), vec![7, 1]);
+    }
+
+    #[test]
+    fn rejects_added_token_id_exceeding_max_vocab_id_without_u32_truncation() {
+        let json = r#"{
+            "model": {
+                "vocab": { "<pad>": 0, "a": 1 },
+                "merges": []
+            },
+            "added_tokens": [
+                { "id": 4294967296, "content": "<overflow>", "special": true }
+            ]
+        }"#;
+        let err = Tokenizer::from_json_str(json, 0, vec![], 0).unwrap_err();
+        assert!(err.to_string().contains("exceeds max allowed"));
     }
 }

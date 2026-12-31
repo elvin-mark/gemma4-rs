@@ -140,8 +140,13 @@ fn run_install_script(
         script_args.push("--from-source".to_string());
     }
     if let Some(tag) = version {
-        script_args.push("--version".to_string());
-        script_args.push(tag.to_string());
+        if from_source {
+            script_args.push("--ref".to_string());
+            script_args.push(tag.to_string());
+        } else {
+            script_args.push("--version".to_string());
+            script_args.push(tag.to_string());
+        }
     }
 
     let curl_out = Command::new("curl")

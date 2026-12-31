@@ -110,6 +110,12 @@ impl Gemma4TextModel {
         let ff_out = sess.ensure_slot(VK_SCRATCH_FF_OUT, seq_len * hidden * 4)?;
 
         let (moe_h1, moe_x2, moe_scores, moe_meta, moe_wts_offset) = if cfg.enable_moe_block {
+            if cfg.num_experts > 256 {
+                return Err(Error::Backend(format!(
+                    "Vulkan MoE top-k requires num_experts <= 256, got {}",
+                    cfg.num_experts
+                )));
+            }
             let h1 = sess.ensure_slot(VK_SCRATCH_MOE_H1, seq_len * hidden * 4)?;
             let x2 = sess.ensure_slot(VK_SCRATCH_MOE_X2, seq_len * hidden * 4)?;
             let sc = sess.ensure_slot(VK_SCRATCH_MOE_SCORES, seq_len * cfg.num_experts * 4)?;
@@ -652,12 +658,15 @@ impl Gemma4TextModel {
             sess.write_i32(vb, bids);
         }
 
-        let h_buf = self.forward_vulkan_core_encode(sess, &bufs, seq_len, past_len, cache)?;
+        self.forward_vulkan_core_encode(sess, &bufs, seq_len, past_len, cache)
+    }
+
+    fn advance_vulkan_cache_seq_len(cache: &mut KvCache, seq_len: usize) {
+        let new_len = cache.seq_len + seq_len;
         for kv in cache.layers.iter_mut().flatten() {
-            kv.seq_len = past_len + seq_len;
+            kv.seq_len = new_len;
         }
-        cache.seq_len = past_len + seq_len;
-        Ok(h_buf)
+        cache.seq_len = new_len;
     }
 
     pub(super) fn forward_vulkan_hidden(
@@ -678,7 +687,9 @@ impl Gemma4TextModel {
             seq_len,
             cache,
         )?;
-        sess.read_f32(h_buf, 0, seq_len * self.config.hidden_size)
+        let out = sess.read_f32(h_buf, 0, seq_len * self.config.hidden_size)?;
+        Self::advance_vulkan_cache_seq_len(cache, seq_len);
+        Ok(out)
     }
 
     /// Prefill-only Vulkan pass for intermediate chunks (populates GPU KV cache with zero host readback).
@@ -700,7 +711,9 @@ impl Gemma4TextModel {
             seq_len,
             cache,
         )?;
-        sess.finish()
+        sess.finish()?;
+        Self::advance_vulkan_cache_seq_len(cache, seq_len);
+        Ok(())
     }
 
     /// Full GPU-resident Vulkan forward pass + `lm_head` + `softcap` in a single command buffer.
@@ -745,6 +758,7 @@ impl Gemma4TextModel {
         }
         let logits = sess.read_f32(logits_buf, 0, out_rows * vocab)?;
         let h_ret = sess.read_f32(h_buf, h_elem_off, out_rows * hidden)?;
+        Self::advance_vulkan_cache_seq_len(cache, seq_len);
         Ok((logits, h_ret))
     }
 
@@ -786,6 +800,7 @@ impl Gemma4TextModel {
         }
         let tokens = sess.read_u32_vec(argmax_out, seq_len)?;
         let h_ret = sess.read_f32(h_buf, 0, seq_len * hidden)?;
+        Self::advance_vulkan_cache_seq_len(cache, seq_len);
         Ok((tokens, h_ret))
     }
 
@@ -827,6 +842,8 @@ impl Gemma4TextModel {
         sess.linear(h_buf, last_h_elem_off, lm_desc, logits_buf, 1)?;
         let _ = softcap;
         sess.argmax_launch(logits_buf, 0, vocab, argmax_tmp, argmax_out, 0)?;
-        sess.read_u32_scalar(argmax_out)
+        let tok = sess.read_u32_scalar(argmax_out)?;
+        Self::advance_vulkan_cache_seq_len(cache, seq_len);
+        Ok(tok)
     }
 }

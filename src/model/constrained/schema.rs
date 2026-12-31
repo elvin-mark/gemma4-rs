@@ -33,8 +33,10 @@ pub(super) enum SchemaNode {
         min_len: usize,
         max_len: Option<usize>,
     },
-    /// Exact serialized JSON literal (used for `const` and `enum` items).
+    /// Exact serialized JSON literal (used for `const`).
     Literal(Vec<u8>),
+    /// Set of exact serialized JSON literals (used for `enum`), tracked in a single parse thread.
+    Enum(Vec<Vec<u8>>),
     Array {
         items: SchemaId,
         min_items: usize,
@@ -176,14 +178,14 @@ impl<'a> SchemaBuilder<'a> {
 
         // enum
         if let Some(arr) = schema.get("enum").and_then(|v| v.as_array()) {
-            let mut alts = Vec::with_capacity(arr.len());
-            for item in arr {
-                alts.push(self.push(SchemaNode::Literal(item.to_json_string().into_bytes())));
-            }
-            return Ok(if alts.len() == 1 {
-                alts[0]
+            let lits: Vec<Vec<u8>> = arr
+                .iter()
+                .map(|item| item.to_json_string().into_bytes())
+                .collect();
+            return Ok(if lits.len() == 1 {
+                self.push(SchemaNode::Literal(lits.into_iter().next().unwrap()))
             } else {
-                self.push(SchemaNode::Union(alts))
+                self.push(SchemaNode::Enum(lits))
             });
         }
 

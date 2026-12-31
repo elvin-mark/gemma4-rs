@@ -165,16 +165,93 @@ impl Drop for PoolWaitGuard<'_> {
 }
 
 struct CpuPool {
-    num_workers: usize,
+    num_workers: AtomicUsize,
     shared: Arc<PoolShared>,
     dispatch_lock: Mutex<()>,
 }
 
+const MAX_POOL_WORKERS: usize = 255;
+
 fn noop_task(_: usize) {}
+
+fn spawn_pool_worker(shared: Arc<PoolShared>, worker_id: usize, initial_gen: u64) -> bool {
+    std::thread::Builder::new()
+        .name(format!("gemma4-cpu-{worker_id}"))
+        .spawn(move || {
+            const WORKER_SPIN_ITERS: usize = 32_768;
+            let mut seen_gen = initial_gen;
+            loop {
+                let mut state = shared.gen_and_active.load(Ordering::Acquire);
+                let (mut cur_gen, mut active_workers) = unpack_gen_active(state);
+                if cur_gen == seen_gen {
+                    for _ in 0..WORKER_SPIN_ITERS {
+                        std::hint::spin_loop();
+                        state = shared.gen_and_active.load(Ordering::Acquire);
+                        (cur_gen, active_workers) = unpack_gen_active(state);
+                        if cur_gen != seen_gen {
+                            break;
+                        }
+                    }
+                }
+                if cur_gen == seen_gen {
+                    let mut guard = shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    shared.parked_workers.fetch_add(1, Ordering::SeqCst);
+                    loop {
+                        state = shared.gen_and_active.load(Ordering::SeqCst);
+                        (cur_gen, active_workers) = unpack_gen_active(state);
+                        if cur_gen != seen_gen {
+                            break;
+                        }
+                        guard = shared
+                            .wake_cv
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    shared.parked_workers.fetch_sub(1, Ordering::Release);
+                }
+                seen_gen = cur_gen;
+
+                if worker_id < active_workers {
+                    // SAFETY: `worker_id < active_workers` for `cur_gen`, so this worker
+                    // is counted in `remaining` and the caller cannot overwrite `task`
+                    // until `remaining` reaches 0.
+                    let task = unsafe { *shared.task.get() };
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+                        let idx = shared.next_task.fetch_add(1, Ordering::Relaxed);
+                        if idx >= task.num_tasks {
+                            break;
+                        }
+                        // SAFETY: Caller holds `dispatch_lock` and `PoolWaitGuard`
+                        // blocks until `remaining == 0` even on unwind.
+                        unsafe {
+                            (*task.func)(idx);
+                        }
+                    }));
+                    if let Err(payload) = res {
+                        let mut slot = shared
+                            .worker_panic
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(payload);
+                        }
+                        shared.has_panic.store(true, Ordering::Release);
+                    }
+                    if shared.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+                        && shared.caller_parked.load(Ordering::SeqCst)
+                    {
+                        let _g = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        shared.done_cv.notify_one();
+                    }
+                }
+            }
+        })
+        .is_ok()
+}
 
 impl CpuPool {
     fn new(max_threads: usize) -> Self {
-        let target_workers = max_threads.saturating_sub(1).min(u16::MAX as usize);
+        let target_workers = max_threads.saturating_sub(1).min(MAX_POOL_WORKERS);
         let noop: &(dyn Fn(usize) + Sync) = &noop_task;
         let shared = Arc::new(PoolShared {
             gen_and_active: CachePadded(AtomicU64::new(0)),
@@ -196,84 +273,13 @@ impl CpuPool {
 
         let mut spawned_workers = 0usize;
         for _ in 0..target_workers {
-            let worker_id = spawned_workers;
-            let sh = Arc::clone(&shared);
-            let res = std::thread::Builder::new()
-                .name(format!("gemma4-cpu-{worker_id}"))
-                .spawn(move || {
-                    const WORKER_SPIN_ITERS: usize = 32_768;
-                    let mut seen_gen = 0u64;
-                    loop {
-                        let mut state = sh.gen_and_active.load(Ordering::Acquire);
-                        let (mut cur_gen, mut active_workers) = unpack_gen_active(state);
-                        if cur_gen == seen_gen {
-                            for _ in 0..WORKER_SPIN_ITERS {
-                                std::hint::spin_loop();
-                                state = sh.gen_and_active.load(Ordering::Acquire);
-                                (cur_gen, active_workers) = unpack_gen_active(state);
-                                if cur_gen != seen_gen {
-                                    break;
-                                }
-                            }
-                        }
-                        if cur_gen == seen_gen {
-                            let mut guard = sh.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
-                            sh.parked_workers.fetch_add(1, Ordering::SeqCst);
-                            loop {
-                                state = sh.gen_and_active.load(Ordering::SeqCst);
-                                (cur_gen, active_workers) = unpack_gen_active(state);
-                                if cur_gen != seen_gen {
-                                    break;
-                                }
-                                guard = sh.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                            }
-                            sh.parked_workers.fetch_sub(1, Ordering::Release);
-                        }
-                        seen_gen = cur_gen;
-
-                        if worker_id < active_workers {
-                            // SAFETY: `worker_id < active_workers` for `cur_gen`, so this worker
-                            // is counted in `remaining` and the caller cannot overwrite `task`
-                            // until `remaining` reaches 0.
-                            let task = unsafe { *sh.task.get() };
-                            let res =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    loop {
-                                        let idx = sh.next_task.fetch_add(1, Ordering::Relaxed);
-                                        if idx >= task.num_tasks {
-                                            break;
-                                        }
-                                        // SAFETY: Caller holds `dispatch_lock` and `PoolWaitGuard`
-                                        // blocks until `remaining == 0` even on unwind.
-                                        unsafe {
-                                            (*task.func)(idx);
-                                        }
-                                    }
-                                }));
-                            if let Err(payload) = res {
-                                let mut slot =
-                                    sh.worker_panic.lock().unwrap_or_else(|e| e.into_inner());
-                                if slot.is_none() {
-                                    *slot = Some(payload);
-                                }
-                                sh.has_panic.store(true, Ordering::Release);
-                            }
-                            if sh.remaining.fetch_sub(1, Ordering::SeqCst) == 1
-                                && sh.caller_parked.load(Ordering::SeqCst)
-                            {
-                                let _g = sh.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-                                sh.done_cv.notify_one();
-                            }
-                        }
-                    }
-                });
-            if res.is_ok() {
+            if spawn_pool_worker(Arc::clone(&shared), spawned_workers, 0) {
                 spawned_workers += 1;
             }
         }
 
         Self {
-            num_workers: spawned_workers,
+            num_workers: AtomicUsize::new(spawned_workers),
             shared,
             dispatch_lock: Mutex::new(()),
         }
@@ -283,8 +289,34 @@ impl CpuPool {
         if num_tasks == 0 {
             return;
         }
-        let use_threads = threads.min(self.num_workers + 1).min(num_tasks);
+        let want_threads = threads.min(num_tasks).min(MAX_POOL_WORKERS + 1);
+        if want_threads <= 1 {
+            for idx in 0..num_tasks {
+                f(idx);
+            }
+            return;
+        }
+
+        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_gen = unpack_gen_active(self.shared.gen_and_active.load(Ordering::Relaxed)).0;
+
+        // Grow the persistent pool on demand if `--threads N` exceeds `default_cpu_threads()`.
+        let mut cur_workers = self.num_workers.load(Ordering::Acquire);
+        let want_workers = want_threads - 1;
+        if want_workers > cur_workers {
+            while cur_workers < want_workers {
+                if spawn_pool_worker(Arc::clone(&self.shared), cur_workers, prev_gen) {
+                    cur_workers += 1;
+                } else {
+                    break;
+                }
+            }
+            self.num_workers.store(cur_workers, Ordering::Release);
+        }
+
+        let use_threads = want_threads.min(cur_workers + 1);
         if use_threads <= 1 {
+            drop(_dispatch);
             for idx in 0..num_tasks {
                 f(idx);
             }
@@ -292,7 +324,6 @@ impl CpuPool {
         }
 
         let active_workers = use_threads - 1;
-        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if self.shared.has_panic.swap(false, Ordering::AcqRel) {
             *self

@@ -404,6 +404,46 @@ impl<'a> Gemma4ValParser<'a> {
                         out.push('\x0c');
                         self.pos += 1;
                     }
+                    b'u' => {
+                        if self.pos + 5 <= bytes.len() {
+                            if let Ok(hex) = std::str::from_utf8(&bytes[self.pos + 1..self.pos + 5])
+                            {
+                                if let Ok(code) = u16::from_str_radix(hex, 16) {
+                                    self.pos += 5;
+                                    if (0xD800..=0xDBFF).contains(&code)
+                                        && self.pos + 6 <= bytes.len()
+                                        && bytes[self.pos] == b'\\'
+                                        && bytes[self.pos + 1] == b'u'
+                                    {
+                                        if let Some(low) =
+                                            std::str::from_utf8(&bytes[self.pos + 2..self.pos + 6])
+                                                .ok()
+                                                .and_then(|h| u16::from_str_radix(h, 16).ok())
+                                                .filter(|&c| (0xDC00..=0xDFFF).contains(&c))
+                                        {
+                                            self.pos += 6;
+                                            let cp = 0x10000
+                                                + (((code as u32 - 0xD800) << 10)
+                                                    | (low as u32 - 0xDC00));
+                                            if let Some(ch) = char::from_u32(cp) {
+                                                out.push(ch);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if let Some(ch) = char::from_u32(code as u32) {
+                                        out.push(ch);
+                                    } else {
+                                        out.push(char::REPLACEMENT_CHARACTER);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push('\\');
+                        out.push('u');
+                        self.pos += 1;
+                    }
                     _ => {
                         let ch = self
                             .rest()
@@ -1022,5 +1062,17 @@ mod tests {
         assert_eq!(vb.get("b").and_then(|s| s.as_str()), Some("false_alarm"));
         assert_eq!(vb.get("c").and_then(|s| s.as_str()), Some("nullable"));
         assert_eq!(vb.get("d").and_then(|s| s.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn decodes_unicode_escapes_and_surrogate_pairs_in_tool_calls() {
+        let (name, args) = parse_gemma4_tool_call(
+            r#"call:write{text:"caf\u00e9 \uD83D\uDE00", tag:"\u003cok\u003e"}"#,
+        )
+        .unwrap();
+        assert_eq!(name, "write");
+        let parsed = JsonValue::parse(&args).unwrap();
+        assert_eq!(parsed.get("text").and_then(|v| v.as_str()), Some("café 😀"));
+        assert_eq!(parsed.get("tag").and_then(|v| v.as_str()), Some("<ok>"));
     }
 }
