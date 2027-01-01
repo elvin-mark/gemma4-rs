@@ -229,7 +229,7 @@ pub struct WeightMatrix {
 }
 ```
 - **Zero-copy CPU mmap & zero host duplication on CUDA/Metal**: On CPU, GGUF weights and embeddings are backed directly by `mmap`-sliced `SharedBytes` without copying into heap `Vec<u8>` buffers. When a quantized GGUF weight is uploaded to CUDA VRAM or Metal shared memory, `storage.data` is left **empty (`SharedBytes::empty()`)** so the model doesn't waste host RAM storing two copies of compressed weights.
-- **Zero-copy packed MoE slicing**: `WeightMatrix::from_quantized_packed_slices` uploads all 128 experts of a layer into a **single contiguous GPU allocation**, returning lightweight `WeightMatrix` views with different `byte_offset` values.
+- **Zero-copy packed MoE slicing & hybrid CPU MoE offload (`--cpu-moe` / `--n-cpu-moe N`)**: `WeightMatrix::from_quantized_packed_slices` uploads all 128 experts of a layer into a **single contiguous GPU allocation**, returning lightweight `WeightMatrix` views with different `byte_offset` values. On discrete GPUs (`CUDA` and `Vulkan`), passing `--cpu-moe` (or `--n-cpu-moe N` for partial layer offload) keeps the selected layers' `gate_up_exps` and `down_exps` zero-copy `mmap`-backed in host RAM while keeping attention, dense MLP, router, norms, KV cache, and `lm_head` resident in VRAM. During forward passes, the GPU runs the router and transfers only the tiny activation vector (`~11 KB/tok`) plus top-K IDs/weights (`64 B/tok`) to the CPU `CpuPool` (never streaming expert weights over PCIe), then uploads the `~11 KB` expert output back to VRAM. On Apple Metal (Unified Memory), the flag is ignored since CPU and GPU already share RAM.
 
 ### Hardware Backend Comparison
 
