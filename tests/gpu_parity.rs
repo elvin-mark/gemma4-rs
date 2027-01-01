@@ -813,6 +813,80 @@ fn end_to_end_decoder_cpu_vs_gpu_parity() {
         eprintln!(
             "  [PASS] e2e_{variant} (prefill+3 decode+greedy): logits_diff={max_l:.2e} hidden_diff={max_h:.2e}"
         );
+
+        // For MoE variants, also verify partial (`--n-cpu-moe 2`) and full (`--cpu-moe`)
+        // hybrid GPU + CPU MoE offloading against the pure-CPU reference.
+        if m_cpu.config.text_config.enable_moe_block {
+            use gemma4_rs::model::ModelLoadOptions;
+            for (label, n_cpu_moe, expected_cuda_vk) in [
+                ("n_cpu_moe=2", 2usize, 2usize),
+                ("cpu_moe=all", usize::MAX, num_layers),
+            ] {
+                let gpu_backend = Backend::new(DevicePreference::Gpu).unwrap();
+                let is_discrete = matches!(gpu_backend, Backend::Cuda(_) | Backend::Vulkan(_));
+                let m_hybrid = Gemma4Model::load_with_options(
+                    &dir,
+                    None,
+                    gpu_backend,
+                    ModelLoadOptions {
+                        n_cpu_moe,
+                        cpu_threads: Some(2),
+                    },
+                )
+                .unwrap();
+                let expected = if is_discrete { expected_cuda_vk } else { 0 };
+                assert_eq!(
+                    m_hybrid.language_model.cpu_moe_layer_count(),
+                    expected,
+                    "{variant} ({label}): unexpected cpu_moe_layer_count"
+                );
+
+                let mut c_ref = m_cpu.new_cache();
+                let mut c_hyb = m_hybrid.new_cache();
+                let (l_ref, h_ref) = m_cpu
+                    .forward_with_hidden(&prompt, &[], &[], &mut c_ref, true)
+                    .unwrap();
+                let (l_hyb, h_hyb) = m_hybrid
+                    .forward_with_hidden(&prompt, &[], &[], &mut c_hyb, true)
+                    .unwrap();
+                let hl = l_ref
+                    .iter()
+                    .zip(l_hyb.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let hh = h_ref
+                    .iter()
+                    .zip(h_hyb.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    hl < 5e-3,
+                    "{variant} ({label}) prefill logits max_diff={hl}"
+                );
+                assert!(
+                    hh < 2e-2,
+                    "{variant} ({label}) prefill hidden max_diff={hh}"
+                );
+
+                let mut tok = 33u32;
+                for step in 0..3 {
+                    let t_ref = m_cpu
+                        .forward_greedy_next_token(&[tok], &[], &[], &mut c_ref)
+                        .unwrap();
+                    let t_hyb = m_hybrid
+                        .forward_greedy_next_token(&[tok], &[], &[], &mut c_hyb)
+                        .unwrap();
+                    assert_eq!(
+                        t_ref, t_hyb,
+                        "{variant} ({label}) greedy decode step {step} mismatch: cpu={t_ref} hybrid={t_hyb}"
+                    );
+                    tok = t_ref;
+                }
+                eprintln!(
+                    "  [PASS] e2e_{variant}_{label} (prefill+3 decode+greedy): logits_diff={hl:.2e} hidden_diff={hh:.2e}"
+                );
+            }
+        }
     }
 
     let _ = std::fs::remove_dir_all(&tmp_root);

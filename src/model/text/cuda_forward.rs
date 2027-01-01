@@ -558,32 +558,48 @@ impl Gemma4TextModel {
                     hidden,
                     eps,
                 )?;
-                let (gu_buf, gu_qt, gu_rb, gu_stride) =
-                    WeightMatrix::cuda_packed_moe_slices(&moe.gate_up_exps)
-                        .ok_or_else(|| Error::Backend("missing CUDA packed gate_up_exps".into()))?;
-                let (dn_buf, dn_qt, dn_rb, dn_stride) =
-                    WeightMatrix::cuda_packed_moe_slices(&moe.down_exps)
-                        .ok_or_else(|| Error::Backend("missing CUDA packed down_exps".into()))?;
-                sess.moe_experts_batched(
-                    ptrs.moe_x2_ptr,
-                    gu_buf,
-                    gu_qt,
-                    gu_rb,
-                    gu_stride,
-                    dn_buf,
-                    dn_qt,
-                    dn_rb,
-                    dn_stride,
-                    ptrs.moe_ids_ptr,
-                    ptrs.moe_wts_ptr,
-                    ptrs.mlp_act_ptr,
-                    ptrs.tmp_ptr,
-                    seq_len,
-                    moe.top_k,
-                    hidden,
-                    moe.moe_inter,
-                    is_silu,
-                )?;
+                if moe.cpu_offloaded {
+                    let (x2_host, ids_host, wts_host) = sess.dtoh_moe_inputs(
+                        ptrs.moe_x2_ptr,
+                        seq_len * hidden,
+                        ptrs.moe_ids_ptr,
+                        ptrs.moe_wts_ptr,
+                        seq_len * moe.top_k,
+                    )?;
+                    let moe_out = self.run_moe_experts_cpu(
+                        moe, &x2_host, &ids_host, &wts_host, seq_len, hidden, is_silu,
+                    );
+                    sess.htod_f32_pinned(ptrs.tmp_ptr, &moe_out, 0)?;
+                } else {
+                    let (gu_buf, gu_qt, gu_rb, gu_stride) = WeightMatrix::cuda_packed_moe_slices(
+                        &moe.gate_up_exps,
+                    )
+                    .ok_or_else(|| Error::Backend("missing CUDA packed gate_up_exps".into()))?;
+                    let (dn_buf, dn_qt, dn_rb, dn_stride) =
+                        WeightMatrix::cuda_packed_moe_slices(&moe.down_exps).ok_or_else(|| {
+                            Error::Backend("missing CUDA packed down_exps".into())
+                        })?;
+                    sess.moe_experts_batched(
+                        ptrs.moe_x2_ptr,
+                        gu_buf,
+                        gu_qt,
+                        gu_rb,
+                        gu_stride,
+                        dn_buf,
+                        dn_qt,
+                        dn_rb,
+                        dn_stride,
+                        ptrs.moe_ids_ptr,
+                        ptrs.moe_wts_ptr,
+                        ptrs.mlp_act_ptr,
+                        ptrs.tmp_ptr,
+                        seq_len,
+                        moe.top_k,
+                        hidden,
+                        moe.moe_inter,
+                        is_silu,
+                    )?;
+                }
                 // Fused post_ff_norm_2 + add into moe_h1_ptr
                 sess.rmsnorm_residual_add(
                     ptrs.tmp_ptr,
@@ -876,6 +892,7 @@ impl Gemma4TextModel {
         if seq_len == 1
             && vision_block_ids.is_none()
             && !self.config.is_bidirectional_encoder
+            && !self.has_cpu_moe()
             && cu.supports_graphs()
         {
             let past_len = cache.seq_len;

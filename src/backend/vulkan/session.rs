@@ -326,6 +326,52 @@ impl<'a> VulkanSession<'a> {
         self.submit_and_wait()
     }
 
+    /// Submit all recorded commands, wait for GPU completion, and reset recording state
+    /// so subsequent commands can be recorded into a fresh command buffer in the same session.
+    pub(crate) fn flush_and_reset(&mut self) -> Result<()> {
+        self.submit_and_wait()?;
+        self.recording = false;
+        self.submitted = false;
+        self.desc_cursor = 0;
+        Ok(())
+    }
+
+    /// Read `f32` elements from a host-coherent scratch buffer after `flush_and_reset()`.
+    pub(crate) fn read_f32_synced(
+        &self,
+        src: VulkanBufRef,
+        elem_off: usize,
+        len: usize,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; len];
+        if len > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(src.mapped.add(elem_off), out.as_mut_ptr(), len);
+            }
+        }
+        out
+    }
+
+    /// Read `u32` elements from a host-coherent scratch buffer after `flush_and_reset()`.
+    pub(crate) fn read_u32_synced(
+        &self,
+        src: VulkanBufRef,
+        elem_off: usize,
+        len: usize,
+    ) -> Vec<u32> {
+        let mut out = vec![0u32; len];
+        if len > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    (src.mapped as *const u32).add(elem_off),
+                    out.as_mut_ptr(),
+                    len,
+                );
+            }
+        }
+        out
+    }
+
     pub(crate) fn read_f32(
         &mut self,
         src: VulkanBufRef,

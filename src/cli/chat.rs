@@ -30,6 +30,7 @@ struct ChatArgs {
     mtp_path: Option<PathBuf>,
     device: DevicePreference,
     threads: Option<usize>,
+    n_cpu_moe: usize,
     ctx_size: Option<usize>,
     kv_type: crate::model::text::KvCacheType,
     kv_cache_path: Option<PathBuf>,
@@ -48,6 +49,7 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
         mtp_path: crate::cli::env_path("GEMMA4_MTP"),
         device: crate::cli::env_device(DevicePreference::Auto)?,
         threads: crate::cli::env_threads()?,
+        n_cpu_moe: crate::cli::env_n_cpu_moe()?,
         ctx_size: None,
         kv_type: crate::cli::env_kv_type()?,
         kv_cache_path: None,
@@ -85,6 +87,14 @@ fn parse_chat_args(args: &[String]) -> Result<ChatArgs> {
             "--device" => {
                 i += 1;
                 cfg.device = crate::cli::parse_device(crate::cli::req_arg(args, i, "--device")?)?;
+            }
+            "--cpu-moe" => {
+                cfg.n_cpu_moe = usize::MAX;
+            }
+            "--n-cpu-moe" => {
+                i += 1;
+                cfg.n_cpu_moe =
+                    crate::cli::parse_n_cpu_moe(crate::cli::req_arg(args, i, "--n-cpu-moe")?)?;
             }
             "--threads" | "-t" => {
                 i += 1;
@@ -445,6 +455,7 @@ pub fn cmd_chat(args: &[String]) -> Result<()> {
         cfg.mtp_path.as_deref(),
         cfg.device,
         cfg.threads,
+        cfg.n_cpu_moe,
     )?;
     if let Some(c) = cfg.ctx_size {
         model.set_ctx_size(c)?;

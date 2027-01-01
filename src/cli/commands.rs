@@ -11,14 +11,14 @@ use crate::media::{load_wav_16khz, ProcessedAudio, ProcessedImage, RgbImage};
 use crate::model::constrained::{CompiledSchema, ConstrainedDecoder, ResponseFormat, VocabIndex};
 use crate::model::{
     expand_multimodal_tokens, extract_audio_for_config, preprocess_image_for_config, Gemma4Model,
-    SamplingParams,
+    ModelLoadOptions, SamplingParams,
 };
 use crate::server;
 use crate::tokenizer::format_chat_prompt;
 
 use super::{
-    env_device, env_kv_type, env_path, env_threads, load_model_and_tokenizer, parse_device,
-    parse_threads, req_arg,
+    env_device, env_kv_type, env_n_cpu_moe, env_path, env_threads, load_model_and_tokenizer,
+    parse_device, parse_n_cpu_moe, parse_threads, req_arg,
 };
 
 pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
@@ -29,6 +29,7 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
     let mut prompt = String::new();
     let mut device = env_device(DevicePreference::Auto)?;
     let mut threads = env_threads()?;
+    let mut n_cpu_moe = env_n_cpu_moe()?;
     let mut ctx_size: Option<usize> = None;
     let mut kv_type = env_kv_type()?;
     let mut kv_cache_path: Option<PathBuf> = None;
@@ -70,6 +71,13 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
             "--device" => {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--cpu-moe" => {
+                n_cpu_moe = usize::MAX;
+            }
+            "--n-cpu-moe" => {
+                i += 1;
+                n_cpu_moe = parse_n_cpu_moe(req_arg(args, i, "--n-cpu-moe")?)?;
             }
             "--threads" | "-t" => {
                 i += 1;
@@ -197,6 +205,7 @@ pub(super) fn cmd_generate(args: &[String]) -> Result<()> {
         mtp_path.as_deref(),
         device,
         threads,
+        n_cpu_moe,
     )?;
     if let Some(c) = ctx_size {
         model.set_ctx_size(c)?;
@@ -450,6 +459,7 @@ pub(super) fn cmd_embed(args: &[String]) -> Result<()> {
         None,
         device,
         threads,
+        0,
     )?;
 
     let mut images = Vec::new();
@@ -530,6 +540,7 @@ pub(super) fn cmd_serve(args: &[String]) -> Result<()> {
     let mut port: u16 = 8080;
     let mut device = env_device(DevicePreference::Auto)?;
     let mut threads = env_threads()?;
+    let mut n_cpu_moe = env_n_cpu_moe()?;
     let mut ctx_size: Option<usize> = None;
     let mut kv_type = env_kv_type()?;
     let mut kv_cache_path: Option<PathBuf> = None;
@@ -567,6 +578,13 @@ pub(super) fn cmd_serve(args: &[String]) -> Result<()> {
             "--device" => {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--cpu-moe" => {
+                n_cpu_moe = usize::MAX;
+            }
+            "--n-cpu-moe" => {
+                i += 1;
+                n_cpu_moe = parse_n_cpu_moe(req_arg(args, i, "--n-cpu-moe")?)?;
             }
             "--threads" | "-t" => {
                 i += 1;
@@ -618,6 +636,7 @@ pub(super) fn cmd_serve(args: &[String]) -> Result<()> {
         mtp_path.as_deref(),
         device,
         threads,
+        n_cpu_moe,
     )?;
     if let Some(c) = ctx_size {
         model.set_ctx_size(c)?;
@@ -645,6 +664,7 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<()> {
     let mut out_logits_path: Option<PathBuf> = None;
     let mut device = DevicePreference::Cpu;
     let mut threads = env_threads()?;
+    let mut n_cpu_moe = env_n_cpu_moe()?;
     let mut image_bin: Option<PathBuf> = None;
     let mut image_pos_bin: Option<PathBuf> = None;
     let mut max_patches: usize = 0;
@@ -676,6 +696,13 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<()> {
             "--device" => {
                 i += 1;
                 device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--cpu-moe" => {
+                n_cpu_moe = usize::MAX;
+            }
+            "--n-cpu-moe" => {
+                i += 1;
+                n_cpu_moe = parse_n_cpu_moe(req_arg(args, i, "--n-cpu-moe")?)?;
             }
             "--threads" | "-t" => {
                 i += 1;
@@ -756,7 +783,15 @@ pub(super) fn cmd_verify(args: &[String]) -> Result<()> {
 
     let backend = Backend::new_with_threads(device, threads)?;
     eprintln!("Verify backend: {}", backend.name());
-    let mut model = Gemma4Model::load_with_mmproj(&model_dir, mmproj_path.as_deref(), backend)?;
+    let mut model = Gemma4Model::load_with_options(
+        &model_dir,
+        mmproj_path.as_deref(),
+        backend,
+        ModelLoadOptions {
+            n_cpu_moe,
+            cpu_threads: threads,
+        },
+    )?;
     if let Some(mp) = &mtp_path {
         model.attach_mtp(mp)?;
     }

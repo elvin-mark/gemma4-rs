@@ -27,6 +27,19 @@ use crate::model::mtp::Gemma4MtpDrafter;
 use crate::model::text::{Gemma4TextModel, KvCache, KvCacheType, KvSnapshot};
 use crate::model::vision::{Gemma4UnifiedVisionEmbedder, Gemma4VisionModel, MultimodalEmbedder};
 
+/// Options controlling model loading, such as hybrid CPU MoE expert offloading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelLoadOptions {
+    /// Number of leading decoder layers whose MoE expert tensors (`gate_up_exps`,
+    /// `down_exps`) stay in host RAM and execute on CPU while attention, dense MLP,
+    /// router, KV cache, and `lm_head` stay on GPU (`CUDA` / `Vulkan`).
+    /// `0` keeps all MoE experts on GPU; `usize::MAX` offloads all MoE layers (`--cpu-moe`).
+    pub n_cpu_moe: usize,
+    /// Optional CPU worker thread count used for hybrid CPU-side ops (such as CPU-offloaded
+    /// MoE experts when running on a GPU backend). `None` defaults to physical cores.
+    pub cpu_threads: Option<usize>,
+}
+
 /// Top-level Gemma 4 Conditional Generation model (Text + Vision + Audio + LM Head + optional MTP).
 pub struct Gemma4Model {
     pub config: Gemma4Config,
@@ -56,6 +69,20 @@ impl Gemma4Model {
         mmproj_path: Option<&Path>,
         backend: Backend,
     ) -> Result<Self> {
+        Self::load_with_options(
+            model_path,
+            mmproj_path,
+            backend,
+            ModelLoadOptions::default(),
+        )
+    }
+
+    pub fn load_with_options(
+        model_path: &Path,
+        mmproj_path: Option<&Path>,
+        backend: Backend,
+        options: ModelLoadOptions,
+    ) -> Result<Self> {
         if model_path.is_file()
             && model_path
                 .extension()
@@ -63,7 +90,7 @@ impl Gemma4Model {
                 .map(|s| s.eq_ignore_ascii_case("gguf"))
                 .unwrap_or(false)
         {
-            return Self::load_gguf_with_mmproj(model_path, mmproj_path, backend);
+            return Self::load_gguf_with_options(model_path, mmproj_path, backend, options);
         }
 
         let config = Gemma4Config::from_dir(model_path)?;
@@ -79,8 +106,14 @@ impl Gemma4Model {
             "model"
         };
 
-        let language_model =
-            Gemma4TextModel::load(&st, text_prefix, config.text_config.clone(), &backend)?;
+        let language_model = Gemma4TextModel::load_with_options(
+            &st,
+            text_prefix,
+            config.text_config.clone(),
+            &backend,
+            options.n_cpu_moe,
+            options.cpu_threads,
+        )?;
 
         let (vision_tower, unified_vision, embed_vision) = if let Some(vc) = &config.vision_config {
             if st.contains("model.vision_embedder.patch_dense.weight") {
@@ -221,6 +254,15 @@ impl Gemma4Model {
         mmproj_path: Option<&Path>,
         backend: Backend,
     ) -> Result<Self> {
+        Self::load_gguf_with_options(gguf_path, mmproj_path, backend, ModelLoadOptions::default())
+    }
+
+    pub fn load_gguf_with_options(
+        gguf_path: &Path,
+        mmproj_path: Option<&Path>,
+        backend: Backend,
+        options: ModelLoadOptions,
+    ) -> Result<Self> {
         let gguf = GgufFile::open(gguf_path)?;
         let mut config = Gemma4Config::from_gguf(&gguf)?;
 
@@ -266,8 +308,13 @@ impl Gemma4Model {
             }
         }
 
-        let language_model =
-            Gemma4TextModel::load_gguf(&gguf, config.text_config.clone(), &backend)?;
+        let language_model = Gemma4TextModel::load_gguf_with_options(
+            &gguf,
+            config.text_config.clone(),
+            &backend,
+            options.n_cpu_moe,
+            options.cpu_threads,
+        )?;
 
         let (vision_tower, unified_vision, embed_vision, audio_tower, embed_audio) =
             if let Some(mp_path) = mmproj_path {
