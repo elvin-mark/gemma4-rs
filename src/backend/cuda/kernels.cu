@@ -1331,14 +1331,14 @@ __device__ __forceinline__ void dot_q8_0_dp4a_4(
     *out3 = warp_sum(s3);
 }
 
-__global__ __launch_bounds__(128, 4) void matvec_q4_0_dp4a_4row(
+__global__ __launch_bounds__(64, 8) void matvec_q4_0_dp4a_4row(
     const BlockQ8_1* __restrict__ Xq,
     const unsigned char* __restrict__ W,
     float* __restrict__ Y,
     unsigned int N, unsigned int K, unsigned int qtype, unsigned int row_bytes
 ) {
     (void)qtype;
-    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
+    unsigned int row0 = (blockIdx.x * 2u + threadIdx.y) * 4u;
     if (row0 >= N) return;
     unsigned int tid = threadIdx.x;
     const unsigned char* w0 = W + (size_t)row0 * row_bytes;
@@ -1355,14 +1355,14 @@ __global__ __launch_bounds__(128, 4) void matvec_q4_0_dp4a_4row(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void matvec_q8_0_dp4a_4row(
+__global__ __launch_bounds__(64, 8) void matvec_q8_0_dp4a_4row(
     const BlockQ8_1* __restrict__ Xq,
     const unsigned char* __restrict__ W,
     float* __restrict__ Y,
     unsigned int N, unsigned int K, unsigned int qtype, unsigned int row_bytes
 ) {
     (void)qtype;
-    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
+    unsigned int row0 = (blockIdx.x * 2u + threadIdx.y) * 4u;
     if (row0 >= N) return;
     unsigned int tid = threadIdx.x;
     const unsigned char* w0 = W + (size_t)row0 * row_bytes;
@@ -1379,7 +1379,7 @@ __global__ __launch_bounds__(128, 4) void matvec_q8_0_dp4a_4row(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void mlp_gate_up_geglu_q4_0_dp4a(
+__global__ __launch_bounds__(64, 8) void mlp_gate_up_geglu_q4_0_dp4a(
     const BlockQ8_1* __restrict__ Xq,
     const unsigned char* __restrict__ W_gate,
     const unsigned char* __restrict__ W_up,
@@ -1387,7 +1387,7 @@ __global__ __launch_bounds__(128, 4) void mlp_gate_up_geglu_q4_0_dp4a(
     unsigned int N, unsigned int K, unsigned int qtype, unsigned int row_bytes, unsigned int mode
 ) {
     (void)qtype;
-    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 2u;
+    unsigned int row0 = (blockIdx.x * 2u + threadIdx.y) * 2u;
     if (row0 >= N) return;
     unsigned int tid = threadIdx.x;
     const unsigned char* wg0 = W_gate + (size_t)row0 * row_bytes;
@@ -1402,7 +1402,7 @@ __global__ __launch_bounds__(128, 4) void mlp_gate_up_geglu_q4_0_dp4a(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void moe_gate_up_geglu_q4_0_dp4a(
+__global__ __launch_bounds__(64, 8) void moe_gate_up_geglu_q4_0_dp4a(
     const BlockQ8_1* __restrict__ Xq,
     const unsigned char* __restrict__ W_gu,
     const unsigned int* __restrict__ exp_ids,
@@ -1416,7 +1416,7 @@ __global__ __launch_bounds__(128, 4) void moe_gate_up_geglu_q4_0_dp4a(
     unsigned int mode
 ) {
     (void)qtype;
-    unsigned int r0 = (blockIdx.x * 4u + threadIdx.y) * 2u;
+    unsigned int r0 = (blockIdx.x * 2u + threadIdx.y) * 2u;
     unsigned int k_idx = blockIdx.y;
     if (r0 >= moe_inter || k_idx >= top_k) return;
     unsigned int tid = threadIdx.x;
@@ -1436,7 +1436,7 @@ __global__ __launch_bounds__(128, 4) void moe_gate_up_geglu_q4_0_dp4a(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void moe_down_reduce_q4_0_dp4a(
+__global__ __launch_bounds__(64, 8) void moe_down_reduce_q4_0_dp4a(
     const BlockQ8_1* __restrict__ Act_q,
     const unsigned char* __restrict__ W_dn,
     const unsigned int* __restrict__ exp_ids,
@@ -1450,7 +1450,7 @@ __global__ __launch_bounds__(128, 4) void moe_down_reduce_q4_0_dp4a(
     unsigned long long expert_stride
 ) {
     (void)qtype;
-    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
+    unsigned int row0 = (blockIdx.x * 2u + threadIdx.y) * 4u;
     if (row0 >= hidden) return;
     unsigned int tid = threadIdx.x;
     unsigned int nb_inter = moe_inter >> 5;
@@ -1480,26 +1480,26 @@ __global__ __launch_bounds__(128, 4) void moe_down_reduce_q4_0_dp4a(
     }
 }
 
-__global__ __launch_bounds__(128, 2) void matvec_q8_1_dp4a_1row(
+__global__ __launch_bounds__(64, 4) void matvec_q8_1_dp4a_1row(
     const BlockQ8_1* __restrict__ Xq,
     const unsigned char* __restrict__ W,
     float* __restrict__ Y,
     unsigned int N, unsigned int K, unsigned int qtype, unsigned int row_bytes
 ) {
-    unsigned int row = blockIdx.x * 4u + threadIdx.y;
+    unsigned int row = blockIdx.x * 2u + threadIdx.y;
     if (row >= N) return;
     unsigned int tid = threadIdx.x;
     float s = dot_q8_1_dp4a_1(Xq, W + (size_t)row * row_bytes, K, qtype, tid);
     if (tid == 0u) Y[row] = s;
 }
 
-__global__ __launch_bounds__(128, 2) void matvec_q8_1_dp4a_4row(
+__global__ __launch_bounds__(64, 4) void matvec_q8_1_dp4a_4row(
     const BlockQ8_1* __restrict__ Xq,
     const unsigned char* __restrict__ W,
     float* __restrict__ Y,
     unsigned int N, unsigned int K, unsigned int qtype, unsigned int row_bytes
 ) {
-    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
+    unsigned int row0 = (blockIdx.x * 2u + threadIdx.y) * 4u;
     if (row0 >= N) return;
     unsigned int tid = threadIdx.x;
     const unsigned char* w0 = W + (size_t)row0 * row_bytes;
@@ -1517,14 +1517,14 @@ __global__ __launch_bounds__(128, 2) void matvec_q8_1_dp4a_4row(
 }
 
 // Fused MLP gate+up+GeGLU/SwiGLU using Q8_1 + dp4a (2 output rows = 4 weight rows per warp).
-__global__ __launch_bounds__(128, 2) void mlp_gate_up_geglu_dp4a(
+__global__ __launch_bounds__(64, 4) void mlp_gate_up_geglu_dp4a(
     const BlockQ8_1* __restrict__ Xq,
     const unsigned char* __restrict__ W_gate,
     const unsigned char* __restrict__ W_up,
     float* __restrict__ Out,
     unsigned int N, unsigned int K, unsigned int qtype, unsigned int row_bytes, unsigned int mode
 ) {
-    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 2u;
+    unsigned int row0 = (blockIdx.x * 2u + threadIdx.y) * 2u;
     if (row0 >= N) return;
     unsigned int tid = threadIdx.x;
     const unsigned char* wg0 = W_gate + (size_t)row0 * row_bytes;
@@ -1540,7 +1540,7 @@ __global__ __launch_bounds__(128, 2) void mlp_gate_up_geglu_dp4a(
 }
 
 // Fused MoE gate+up+GeGLU using Q8_1 + dp4a for seq_len == 1 (2 rows = 4 weight rows per warp).
-__global__ __launch_bounds__(128, 2) void moe_gate_up_geglu_dp4a(
+__global__ __launch_bounds__(64, 4) void moe_gate_up_geglu_dp4a(
     const BlockQ8_1* __restrict__ Xq,
     const unsigned char* __restrict__ W_gu,
     const unsigned int* __restrict__ exp_ids,
@@ -1553,7 +1553,7 @@ __global__ __launch_bounds__(128, 2) void moe_gate_up_geglu_dp4a(
     unsigned long long expert_stride,
     unsigned int mode
 ) {
-    unsigned int r0 = (blockIdx.x * 4u + threadIdx.y) * 2u;
+    unsigned int r0 = (blockIdx.x * 2u + threadIdx.y) * 2u;
     unsigned int k_idx = blockIdx.y;
     if (r0 >= moe_inter || k_idx >= top_k) return;
     unsigned int tid = threadIdx.x;
@@ -1574,7 +1574,7 @@ __global__ __launch_bounds__(128, 2) void moe_gate_up_geglu_dp4a(
 }
 
 // Fused MoE down-projection + weighted reduction using Q8_1 + dp4a for seq_len == 1 (4 rows per warp).
-__global__ __launch_bounds__(128, 2) void moe_down_reduce_dp4a(
+__global__ __launch_bounds__(64, 4) void moe_down_reduce_dp4a(
     const BlockQ8_1* __restrict__ Act_q,
     const unsigned char* __restrict__ W_dn,
     const unsigned int* __restrict__ exp_ids,
@@ -1587,7 +1587,7 @@ __global__ __launch_bounds__(128, 2) void moe_down_reduce_dp4a(
     unsigned int row_bytes,
     unsigned long long expert_stride
 ) {
-    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
+    unsigned int row0 = (blockIdx.x * 2u + threadIdx.y) * 4u;
     if (row0 >= hidden) return;
     unsigned int tid = threadIdx.x;
     unsigned int nb_inter = moe_inter >> 5;

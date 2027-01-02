@@ -503,16 +503,16 @@ impl<'a> CudaSession<'a> {
                         &mut rb_u as *mut _ as *mut c_void,
                     ];
                     let (func, grid_x) = if n_u >= 1024 {
-                        // 4 rows/warp * 4 warps/CTA = 16 rows/CTA (high X_q8 reuse + 100% occupancy)
+                        // 4 rows/warp * 2 warps/CTA = 8 rows/CTA (high X_q8 reuse + minimal wave tail)
                         let f = match qtype_id {
                             2 => self.cu.fn_matvec_q4_0_dp4a_4row,
                             8 => self.cu.fn_matvec_q8_0_dp4a_4row,
                             _ => self.cu.fn_matvec_q8_1_dp4a_4row,
                         };
-                        (f, n_u.div_ceil(16))
+                        (f, n_u.div_ceil(8))
                     } else {
-                        // 1 row/warp * 4 warps/CTA = 4 rows/CTA (saturates SMs on small N=256)
-                        (self.cu.fn_matvec_q8_1_dp4a_1row, n_u.div_ceil(4))
+                        // 1 row/warp * 2 warps/CTA = 2 rows/CTA (saturates SMs on small N=256)
+                        (self.cu.fn_matvec_q8_1_dp4a_1row, n_u.div_ceil(2))
                     };
                     unsafe {
                         return check_cu(
@@ -522,7 +522,7 @@ impl<'a> CudaSession<'a> {
                                 1,
                                 1,
                                 32,
-                                4,
+                                2,
                                 1,
                                 0,
                                 self.stream(),
@@ -586,11 +586,11 @@ impl<'a> CudaSession<'a> {
                     return check_cu(
                         (self.cu.fns.cuLaunchKernel)(
                             mlp_fn,
-                            n_u.div_ceil(8),
+                            n_u.div_ceil(4),
                             1,
                             1,
                             32,
-                            4,
+                            2,
                             1,
                             0,
                             self.stream(),
@@ -962,9 +962,6 @@ impl<'a> CudaSession<'a> {
     }
 
     /// RMSNorm on device buffers (`x_ptr == y_ptr` is safe in-place).
-    /// On `rows == 1` with `dp4a` and `dim % 32 == 0`, fuses `BlockQ8_1` activation
-    /// quantization into the same kernel so the following linear/MLP/MoE gets an instant
-    /// `ensure_xq8` cache hit with zero extra launches or F32 VRAM round-trips.
     pub(crate) fn rmsnorm(
         &mut self,
         x_ptr: CUdeviceptr,
@@ -975,46 +972,6 @@ impl<'a> CudaSession<'a> {
         eps: f32,
     ) -> Result<()> {
         self.invalidate_xq8_if(y_ptr);
-        if rows == 1 && self.cu.has_dp4a && dim.is_multiple_of(32) {
-            let need_xq = (dim / 32) * 40;
-            let mut xq_ptr = self.ensure_slot(SCRATCH_XQ8, need_xq)?;
-            let mut xa = x_ptr;
-            let mut wa = w_ptr.unwrap_or(0);
-            let mut ya = y_ptr;
-            let mut d_u = dim as u32;
-            let mut eps_f = eps;
-            let mut ws_u = if w_ptr.is_some() { 1u32 } else { 0u32 };
-            let mut params: [*mut c_void; 7] = [
-                &mut xa as *mut _ as *mut c_void,
-                &mut wa as *mut _ as *mut c_void,
-                &mut ya as *mut _ as *mut c_void,
-                &mut xq_ptr as *mut _ as *mut c_void,
-                &mut d_u as *mut _ as *mut c_void,
-                &mut eps_f as *mut _ as *mut c_void,
-                &mut ws_u as *mut _ as *mut c_void,
-            ];
-            unsafe {
-                check_cu(
-                    (self.cu.fns.cuLaunchKernel)(
-                        self.cu.fn_rmsnorm_q8_1,
-                        1,
-                        1,
-                        1,
-                        128,
-                        1,
-                        1,
-                        0,
-                        self.stream(),
-                        params.as_mut_ptr(),
-                        ptr::null_mut(),
-                    ),
-                    "cuLaunchKernel(rmsnorm_q8_1_f32)",
-                )?;
-            }
-            self.xq8_src_ptr = y_ptr;
-            self.xq8_src_k = dim;
-            return Ok(());
-        }
         let mut xa = x_ptr;
         let mut wa = w_ptr.unwrap_or(0);
         let mut ya = y_ptr;
@@ -1659,11 +1616,11 @@ impl<'a> CudaSession<'a> {
                 check_cu(
                     (self.cu.fns.cuLaunchKernel)(
                         moe_gu_fn,
-                        mi_u.div_ceil(8),
+                        mi_u.div_ceil(4),
                         tk_u,
                         1,
                         32,
-                        4,
+                        2,
                         1,
                         0,
                         self.stream(),
@@ -1745,11 +1702,11 @@ impl<'a> CudaSession<'a> {
                 return check_cu(
                     (self.cu.fns.cuLaunchKernel)(
                         moe_dn_fn,
-                        hid_u.div_ceil(16),
+                        hid_u.div_ceil(8),
                         1,
                         1,
                         32,
-                        4,
+                        2,
                         1,
                         0,
                         self.stream(),
