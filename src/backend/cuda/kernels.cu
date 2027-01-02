@@ -1617,6 +1617,220 @@ __global__ __launch_bounds__(64, 4) void moe_down_reduce_dp4a(
     }
 }
 
+// Batched Q4_0 dp4a GEMM for M >= 2 (prefill & MTP):
+// 4 rows/warp x 4 warps/CTA = 16 rows/CTA, 8 tokens/tile -> 32 outputs/warp.
+// Reuses each unpacked Q4_0 weight block across 8 tokens and each Q8_1 activation across 4 rows.
+__global__ __launch_bounds__(128, 4) void matvec_q4_0_dp4a_batch(
+    const BlockQ8_1* __restrict__ Xq,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int row_bytes
+) {
+    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
+    unsigned int m0 = blockIdx.y * 8u;
+    if (row0 >= N || m0 >= M) return;
+    unsigned int m_cnt = (M - m0 < 8u) ? (M - m0) : 8u;
+    unsigned int tid = threadIdx.x;
+    unsigned int nb = K >> 5;
+    unsigned int grp = tid >> 2;
+    unsigned int lane4 = tid & 3u;
+
+    const unsigned char* ws[4];
+    ws[0] = W + (size_t)row0 * row_bytes;
+    ws[1] = (row0 + 1u < N) ? (ws[0] + (size_t)row_bytes) : ws[0];
+    ws[2] = (row0 + 2u < N) ? (ws[1] + (size_t)row_bytes) : ws[0];
+    ws[3] = (row0 + 3u < N) ? (ws[2] + (size_t)row_bytes) : ws[0];
+
+    float acc[4][8];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) acc[r][t] = 0.0f;
+    }
+
+    for (unsigned int b = grp; b < nb; b += 8u) {
+        float dw[4];
+        unsigned int v_lo[4], v_hi[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const unsigned short* p16 = (const unsigned short*)(ws[r] + (size_t)b * 18u);
+            dw[r] = f16_to_f32(__ldg(p16));
+            unsigned int lo = (unsigned int)__ldg(p16 + 1u + lane4 * 2u);
+            unsigned int hi = (unsigned int)__ldg(p16 + 2u + lane4 * 2u);
+            unsigned int v = lo | (hi << 16);
+            v_lo[r] = v & 0x0F0F0F0Fu;
+            v_hi[r] = (v >> 4) & 0x0F0F0F0Fu;
+        }
+        for (unsigned int t = 0u; t < m_cnt; ++t) {
+            const BlockQ8_1* xtb = Xq + (size_t)(m0 + t) * nb + b;
+            int qx_lo = xtb->qs[lane4];
+            int qx_hi = xtb->qs[lane4 + 4u];
+            float dx = xtb->d;
+            float sx2 = -2.0f * xtb->s;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                int sumi = dp4a_u32_s32(v_lo[r], qx_lo, 0);
+                sumi = dp4a_u32_s32(v_hi[r], qx_hi, sumi);
+                acc[r][t] = fmaf(dw[r], fmaf(dx, (float)sumi, sx2), acc[r][t]);
+            }
+        }
+    }
+
+    for (unsigned int t = 0u; t < m_cnt; ++t) {
+        float s0 = warp_sum(acc[0][t]);
+        float s1 = warp_sum(acc[1][t]);
+        float s2 = warp_sum(acc[2][t]);
+        float s3 = warp_sum(acc[3][t]);
+        if (tid == 0u) {
+            float* yt = Y + (size_t)(m0 + t) * N;
+            yt[row0] = s0;
+            if (row0 + 1u < N) yt[row0 + 1u] = s1;
+            if (row0 + 2u < N) yt[row0 + 2u] = s2;
+            if (row0 + 3u < N) yt[row0 + 3u] = s3;
+        }
+    }
+}
+
+// Batched Q8_0 dp4a GEMM for M >= 2 (prefill & MTP):
+// 4 rows/warp x 4 warps/CTA = 16 rows/CTA, 8 tokens/tile -> 32 outputs/warp.
+__global__ __launch_bounds__(128, 4) void matvec_q8_0_dp4a_batch(
+    const BlockQ8_1* __restrict__ Xq,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int row_bytes
+) {
+    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 4u;
+    unsigned int m0 = blockIdx.y * 8u;
+    if (row0 >= N || m0 >= M) return;
+    unsigned int m_cnt = (M - m0 < 8u) ? (M - m0) : 8u;
+    unsigned int tid = threadIdx.x;
+    unsigned int nb = K >> 5;
+    unsigned int grp = tid >> 3;
+    unsigned int lane8 = tid & 7u;
+
+    const unsigned char* ws[4];
+    ws[0] = W + (size_t)row0 * row_bytes;
+    ws[1] = (row0 + 1u < N) ? (ws[0] + (size_t)row_bytes) : ws[0];
+    ws[2] = (row0 + 2u < N) ? (ws[1] + (size_t)row_bytes) : ws[0];
+    ws[3] = (row0 + 3u < N) ? (ws[2] + (size_t)row_bytes) : ws[0];
+
+    float acc[4][8];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) acc[r][t] = 0.0f;
+    }
+
+    for (unsigned int b = grp; b < nb; b += 4u) {
+        float dw[4];
+        int vw[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const unsigned short* p16 = (const unsigned short*)(ws[r] + (size_t)b * 34u);
+            dw[r] = f16_to_f32(__ldg(p16));
+            unsigned int lo = (unsigned int)__ldg(p16 + 1u + lane8 * 2u);
+            unsigned int hi = (unsigned int)__ldg(p16 + 2u + lane8 * 2u);
+            vw[r] = (int)(lo | (hi << 16));
+        }
+        for (unsigned int t = 0u; t < m_cnt; ++t) {
+            const BlockQ8_1* xtb = Xq + (size_t)(m0 + t) * nb + b;
+            int qx = xtb->qs[lane8];
+            float dx = xtb->d;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                int sumi = dp4a_s32(vw[r], qx, 0);
+                acc[r][t] = fmaf(dw[r] * dx, (float)sumi, acc[r][t]);
+            }
+        }
+    }
+
+    for (unsigned int t = 0u; t < m_cnt; ++t) {
+        float s0 = warp_sum(acc[0][t]);
+        float s1 = warp_sum(acc[1][t]);
+        float s2 = warp_sum(acc[2][t]);
+        float s3 = warp_sum(acc[3][t]);
+        if (tid == 0u) {
+            float* yt = Y + (size_t)(m0 + t) * N;
+            yt[row0] = s0;
+            if (row0 + 1u < N) yt[row0 + 1u] = s1;
+            if (row0 + 2u < N) yt[row0 + 2u] = s2;
+            if (row0 + 3u < N) yt[row0 + 3u] = s3;
+        }
+    }
+}
+
+// Batched fused MLP gate+up+GeGLU/SwiGLU Q4_0 dp4a for M >= 2 (prefill & MTP):
+// 2 output rows (= 4 weight rows: g0, u0, g1, u1) per warp x 4 warps/CTA = 8 output rows/CTA, 8 tokens/tile.
+__global__ __launch_bounds__(128, 4) void mlp_gate_up_geglu_q4_0_dp4a_batch(
+    const BlockQ8_1* __restrict__ Xq,
+    const unsigned char* __restrict__ W_gate,
+    const unsigned char* __restrict__ W_up,
+    float* __restrict__ Out,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int row_bytes, unsigned int mode
+) {
+    unsigned int row0 = (blockIdx.x * 4u + threadIdx.y) * 2u;
+    unsigned int m0 = blockIdx.y * 8u;
+    if (row0 >= N || m0 >= M) return;
+    unsigned int m_cnt = (M - m0 < 8u) ? (M - m0) : 8u;
+    unsigned int tid = threadIdx.x;
+    unsigned int nb = K >> 5;
+    unsigned int grp = tid >> 2;
+    unsigned int lane4 = tid & 3u;
+
+    const unsigned char* ws[4];
+    ws[0] = W_gate + (size_t)row0 * row_bytes;
+    ws[1] = W_up   + (size_t)row0 * row_bytes;
+    ws[2] = (row0 + 1u < N) ? (ws[0] + (size_t)row_bytes) : ws[0];
+    ws[3] = (row0 + 1u < N) ? (ws[1] + (size_t)row_bytes) : ws[1];
+
+    float acc[4][8];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) acc[r][t] = 0.0f;
+    }
+
+    for (unsigned int b = grp; b < nb; b += 8u) {
+        float dw[4];
+        unsigned int v_lo[4], v_hi[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const unsigned short* p16 = (const unsigned short*)(ws[r] + (size_t)b * 18u);
+            dw[r] = f16_to_f32(__ldg(p16));
+            unsigned int lo = (unsigned int)__ldg(p16 + 1u + lane4 * 2u);
+            unsigned int hi = (unsigned int)__ldg(p16 + 2u + lane4 * 2u);
+            unsigned int v = lo | (hi << 16);
+            v_lo[r] = v & 0x0F0F0F0Fu;
+            v_hi[r] = (v >> 4) & 0x0F0F0F0Fu;
+        }
+        for (unsigned int t = 0u; t < m_cnt; ++t) {
+            const BlockQ8_1* xtb = Xq + (size_t)(m0 + t) * nb + b;
+            int qx_lo = xtb->qs[lane4];
+            int qx_hi = xtb->qs[lane4 + 4u];
+            float dx = xtb->d;
+            float sx2 = -2.0f * xtb->s;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                int sumi = dp4a_u32_s32(v_lo[r], qx_lo, 0);
+                sumi = dp4a_u32_s32(v_hi[r], qx_hi, sumi);
+                acc[r][t] = fmaf(dw[r], fmaf(dx, (float)sumi, sx2), acc[r][t]);
+            }
+        }
+    }
+
+    for (unsigned int t = 0u; t < m_cnt; ++t) {
+        float g0 = warp_sum(acc[0][t]);
+        float u0 = warp_sum(acc[1][t]);
+        float g1 = warp_sum(acc[2][t]);
+        float u1 = warp_sum(acc[3][t]);
+        if (tid == 0u) {
+            float* ot = Out + (size_t)(m0 + t) * N;
+            ot[row0] = apply_act(g0, mode) * u0;
+            if (row0 + 1u < N) ot[row0 + 1u] = apply_act(g1, mode) * u1;
+        }
+    }
+}
+
 // Coalesced 128-bit SMEM-staged exact-f32 fused MLP gate+up+GeGLU for Q4_0 (m == 1, zero __syncthreads).
 __global__ void mlp_gate_up_geglu_q4_0_smem(
     const float* __restrict__ X,
@@ -1935,83 +2149,6 @@ __global__ void rmsnorm_f32(
             float v = xrow[i] * inv;
             if (with_scale) v *= W[i];
             yrow[i] = v;
-        }
-    }
-}
-
-// Fused single-row RMSNorm + Q8_1 quantization in 1 launch (4 warps, D % 32 == 0).
-// Writes both F32 normalized output Y (safe if a non-dp4a fallback reads Y) and
-// BlockQ8_1 Yq directly from registers, eliminating quantize_q8_1_f32 launches and
-// F32 VRAM round-trips on every decoder layer. Safe for in-place (X == Y).
-__global__ __launch_bounds__(128, 4) void rmsnorm_q8_1_f32(
-    const float* __restrict__ X,
-    const float* __restrict__ W,
-    float* __restrict__ Y,
-    BlockQ8_1* __restrict__ Yq,
-    unsigned int D, float eps, unsigned int with_scale
-) {
-    unsigned int tid = threadIdx.x;
-    unsigned int lane = tid & 31u;
-    unsigned int wid = tid >> 5;
-    bool aligned4 = (((size_t)X & 15u) == 0u) && (!with_scale || (((size_t)W & 15u) == 0u));
-
-    float ss = 0.0f;
-    if (aligned4) {
-        unsigned int d4 = D >> 2;
-        const float4* x4 = (const float4*)X;
-        for (unsigned int i = tid; i < d4; i += 128u) {
-            float4 v = x4[i];
-            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
-        }
-    } else {
-        for (unsigned int i = tid; i < D; i += 128u) {
-            float v = X[i];
-            ss = fmaf(v, v, ss);
-        }
-    }
-    ss = warp_sum(ss);
-    __shared__ float sm_ss[4];
-    if (lane == 0u) sm_ss[wid] = ss;
-    __syncthreads();
-    if (tid == 0u) {
-        float total = sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3];
-        sm_ss[0] = rsqrtf(total / (float)D + eps);
-    }
-    __syncthreads();
-    float inv = sm_ss[0];
-
-    unsigned int nb = D >> 5;
-    unsigned int base = lane & ~3u;
-    for (unsigned int b = wid; b < nb; b += 4u) {
-        unsigned int idx = (b << 5) + lane;
-        float v = X[idx] * inv;
-        if (with_scale) v *= W[idx];
-        Y[idx] = v;
-
-        float amax = fabsf(v);
-        for (int off = 16; off > 0; off >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-        }
-        float d = amax * (1.0f / 127.0f);
-        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        int q = __float2int_rn(v * inv_d);
-        if (q > 127) q = 127;
-        if (q < -127) q = -127;
-        int sumi = q;
-        for (int off = 16; off > 0; off >>= 1) {
-            sumi += __shfl_down_sync(0xFFFFFFFFu, sumi, off);
-        }
-        unsigned int qb = (unsigned int)(q & 0xFF);
-        unsigned int q0 = __shfl_sync(0xFFFFFFFFu, qb, base);
-        unsigned int q1 = __shfl_sync(0xFFFFFFFFu, qb, base + 1u);
-        unsigned int q2 = __shfl_sync(0xFFFFFFFFu, qb, base + 2u);
-        unsigned int q3 = __shfl_sync(0xFFFFFFFFu, qb, base + 3u);
-        if ((lane & 3u) == 0u) {
-            Yq[b].qs[lane >> 2] = (int)(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
-        }
-        if (lane == 0u) {
-            Yq[b].d = d;
-            Yq[b].s = d * (float)sumi;
         }
     }
 }
@@ -3906,6 +4043,363 @@ __global__ __launch_bounds__(128, 4) void gqa_attn_split_q8_0_dp4a(
         for (unsigned int d = tid; d < head_dim; d += 32u) {
             sp_dst[2u + d] = a0 * sm_o[0][d] + a1 * sm_o[1][d]
                            + a2 * sm_o[2][d] + a3 * sm_o[3][d];
+        }
+    }
+}
+
+// FlashAttention-style Br=8 x Bc=8 tiled causal/sliding prefill for F16 KV cache:
+// grid=(ceil(seq_len / 8), num_heads, 1), block=(32, 8, 1).
+// All 8 warps (8 query tokens) share each 8-token F16 KV tile staged in 16 KB SMEM (8x less KV VRAM traffic!).
+__global__ __launch_bounds__(256, 2) void gqa_attn_prefill_f16(
+    const float* __restrict__ Q,
+    const void* __restrict__ K_cache,
+    const void* __restrict__ V_cache,
+    float* __restrict__ O,
+    unsigned int seq_len,
+    unsigned int past_len,
+    unsigned int total_kv,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int sliding_window,
+    unsigned int kv_ring_cap
+) {
+    unsigned int q_start = blockIdx.x * 8u;
+    unsigned int h       = blockIdx.y;
+    if (q_start >= seq_len || h >= num_heads) return;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int w   = threadIdx.y;
+    unsigned int qi  = q_start + w;
+    bool active = (qi < seq_len);
+
+    unsigned int kv_groups = num_heads / num_kv_heads;
+    unsigned int kvh = h / kv_groups;
+
+    unsigned int q_pos = past_len + qi;
+    unsigned int my_ki_end = (q_pos + 1u < total_kv) ? (q_pos + 1u) : total_kv;
+    unsigned int my_ki_start = (sliding_window > 0u && q_pos + 1u > sliding_window)
+                             ? (q_pos + 1u - sliding_window) : 0u;
+
+    unsigned int q_last = (q_start + 7u < seq_len) ? (q_start + 7u) : (seq_len - 1u);
+    unsigned int blk_ki_start = (sliding_window > 0u && past_len + q_start + 1u > sliding_window)
+                              ? (past_len + q_start + 1u - sliding_window) : 0u;
+    unsigned int blk_ki_end = (past_len + q_last + 1u < total_kv)
+                            ? (past_len + q_last + 1u) : total_kv;
+
+    const unsigned short* K_f16 = (const unsigned short*)K_cache;
+    const unsigned short* V_f16 = (const unsigned short*)V_cache;
+    unsigned int n_u4 = head_dim >> 3;         // 64 for hd=512, 32 for hd=256
+    unsigned int n_vec = (n_u4 + 31u) >> 5;    // 2 for hd=512, 1 for hd=256
+
+    float q_reg[16];
+    float o_reg[16];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 16u; ++i) { q_reg[i] = 0.0f; o_reg[i] = 0.0f; }
+
+    if (active) {
+        const float* q_vec = Q + ((size_t)qi * num_heads + h) * head_dim;
+        for (unsigned int v = 0u; v < n_vec; ++v) {
+            unsigned int d0 = (tid + v * 32u) * 8u;
+            if (d0 < head_dim) {
+                const float4* q4 = (const float4*)(q_vec + d0);
+                float4 qa = q4[0];
+                float4 qb = q4[1];
+                q_reg[v * 8u + 0u] = qa.x; q_reg[v * 8u + 1u] = qa.y;
+                q_reg[v * 8u + 2u] = qa.z; q_reg[v * 8u + 3u] = qa.w;
+                q_reg[v * 8u + 4u] = qb.x; q_reg[v * 8u + 5u] = qb.y;
+                q_reg[v * 8u + 6u] = qb.z; q_reg[v * 8u + 7u] = qb.w;
+            }
+        }
+    }
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    __shared__ uint4 sm_k[8][64];
+    __shared__ uint4 sm_v[8][64];
+
+    for (unsigned int kb = blk_ki_start; kb < blk_ki_end; kb += 8u) {
+        unsigned int t_len = (blk_ki_end - kb < 8u) ? (blk_ki_end - kb) : 8u;
+        if (w < t_len) {
+            unsigned int ki = kb + w;
+            unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
+            size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * head_dim;
+            const uint4* k_v4 = (const uint4*)(K_f16 + kv_off);
+            const uint4* v_v4 = (const uint4*)(V_f16 + kv_off);
+            for (unsigned int i = tid; i < n_u4; i += 32u) {
+                sm_k[w][i] = __ldg(k_v4 + i);
+                sm_v[w][i] = __ldg(v_v4 + i);
+            }
+        }
+        __syncthreads();
+
+        if (active) {
+            for (unsigned int t = 0u; t < t_len; ++t) {
+                unsigned int ki = kb + t;
+                if (ki < my_ki_start || ki >= my_ki_end) continue;
+                float dot = 0.0f;
+                for (unsigned int v = 0u; v < n_vec; ++v) {
+                    unsigned int vec_idx = tid + v * 32u;
+                    if (vec_idx < n_u4) {
+                        uint4 kv = sm_k[t][vec_idx];
+                        dot = fmaf(q_reg[v * 8u + 0u], f16_to_f32((unsigned short)(kv.x & 0xFFFFu)), dot);
+                        dot = fmaf(q_reg[v * 8u + 1u], f16_to_f32((unsigned short)(kv.x >> 16)),      dot);
+                        dot = fmaf(q_reg[v * 8u + 2u], f16_to_f32((unsigned short)(kv.y & 0xFFFFu)), dot);
+                        dot = fmaf(q_reg[v * 8u + 3u], f16_to_f32((unsigned short)(kv.y >> 16)),      dot);
+                        dot = fmaf(q_reg[v * 8u + 4u], f16_to_f32((unsigned short)(kv.z & 0xFFFFu)), dot);
+                        dot = fmaf(q_reg[v * 8u + 5u], f16_to_f32((unsigned short)(kv.z >> 16)),      dot);
+                        dot = fmaf(q_reg[v * 8u + 6u], f16_to_f32((unsigned short)(kv.w & 0xFFFFu)), dot);
+                        dot = fmaf(q_reg[v * 8u + 7u], f16_to_f32((unsigned short)(kv.w >> 16)),      dot);
+                    }
+                }
+                dot = warp_sum(dot);
+                float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+                float new_m = fmaxf(m_max, s);
+                float exp_old = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+                float exp_s   = expf(s - new_m);
+                l_sum = l_sum * exp_old + exp_s;
+                m_max = new_m;
+
+                for (unsigned int v = 0u; v < n_vec; ++v) {
+                    unsigned int vec_idx = tid + v * 32u;
+                    if (vec_idx < n_u4) {
+                        uint4 vv = sm_v[t][vec_idx];
+                        o_reg[v * 8u + 0u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.x & 0xFFFFu)), o_reg[v * 8u + 0u] * exp_old);
+                        o_reg[v * 8u + 1u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.x >> 16)),      o_reg[v * 8u + 1u] * exp_old);
+                        o_reg[v * 8u + 2u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.y & 0xFFFFu)), o_reg[v * 8u + 2u] * exp_old);
+                        o_reg[v * 8u + 3u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.y >> 16)),      o_reg[v * 8u + 3u] * exp_old);
+                        o_reg[v * 8u + 4u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.z & 0xFFFFu)), o_reg[v * 8u + 4u] * exp_old);
+                        o_reg[v * 8u + 5u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.z >> 16)),      o_reg[v * 8u + 5u] * exp_old);
+                        o_reg[v * 8u + 6u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.w & 0xFFFFu)), o_reg[v * 8u + 6u] * exp_old);
+                        o_reg[v * 8u + 7u] = fmaf(exp_s, f16_to_f32((unsigned short)(vv.w >> 16)),      o_reg[v * 8u + 7u] * exp_old);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        float* o_vec = O + ((size_t)qi * num_heads + h) * head_dim;
+        for (unsigned int v = 0u; v < n_vec; ++v) {
+            unsigned int d0 = (tid + v * 32u) * 8u;
+            if (d0 < head_dim) {
+                #pragma unroll
+                for (unsigned int j = 0u; j < 8u; ++j) {
+                    o_vec[d0 + j] = o_reg[v * 8u + j] * inv_l;
+                }
+            }
+        }
+    }
+}
+
+// FlashAttention-style Br=8 x Bc=8 tiled causal/sliding prefill for Q8_0 split-layout KV cache
+// with hardware __dp4a for Q * K: grid=(ceil(seq_len / 8), num_heads, 1), block=(32, 8, 1).
+// Stages 8 raw Q8_0 K+V rows in 8.5 KB SMEM (8x less KV VRAM traffic + 4x faster Q*K ALU!).
+__global__ __launch_bounds__(256, 3) void gqa_attn_prefill_q8_0(
+    const float* __restrict__ Q,
+    const void* __restrict__ K_cache,
+    const void* __restrict__ V_cache,
+    float* __restrict__ O,
+    unsigned int seq_len,
+    unsigned int past_len,
+    unsigned int total_kv,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int sliding_window,
+    unsigned int kv_ring_cap
+) {
+    unsigned int q_start = blockIdx.x * 8u;
+    unsigned int h       = blockIdx.y;
+    if (q_start >= seq_len || h >= num_heads) return;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int w   = threadIdx.y;
+    unsigned int qi  = q_start + w;
+    bool active = (qi < seq_len);
+
+    unsigned int kv_groups = num_heads / num_kv_heads;
+    unsigned int kvh = h / kv_groups;
+
+    unsigned int q_pos = past_len + qi;
+    unsigned int my_ki_end = (q_pos + 1u < total_kv) ? (q_pos + 1u) : total_kv;
+    unsigned int my_ki_start = (sliding_window > 0u && q_pos + 1u > sliding_window)
+                             ? (q_pos + 1u - sliding_window) : 0u;
+
+    unsigned int q_last = (q_start + 7u < seq_len) ? (q_start + 7u) : (seq_len - 1u);
+    unsigned int blk_ki_start = (sliding_window > 0u && past_len + q_start + 1u > sliding_window)
+                              ? (past_len + q_start + 1u - sliding_window) : 0u;
+    unsigned int blk_ki_end = (past_len + q_last + 1u < total_kv)
+                            ? (past_len + q_last + 1u) : total_kv;
+
+    const unsigned char* K_q8 = (const unsigned char*)K_cache;
+    const unsigned char* V_q8 = (const unsigned char*)V_cache;
+
+    float o_reg[16];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 16u; ++i) o_reg[i] = 0.0f;
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    __shared__ uint4 sm_kq[8][32];
+    __shared__ uint4 sm_vq[8][32];
+    __shared__ unsigned short sm_kd[8][16];
+    __shared__ unsigned short sm_vd[8][16];
+
+    if (head_dim == 512u) {
+        int qq0 = 0, qq1 = 0, qq2 = 0, qq3 = 0;
+        float qd = 0.0f;
+        unsigned int d0 = tid * 16u;
+        if (active) {
+            const float* q_vec = Q + ((size_t)qi * num_heads + h) * 512u;
+            const float4* q_v4 = (const float4*)(q_vec + d0);
+            float4 qv0 = q_v4[0], qv1 = q_v4[1], qv2 = q_v4[2], qv3 = q_v4[3];
+            float amax = fmaxf(
+                fmaxf(fmaxf(fabsf(qv0.x), fabsf(qv0.y)), fmaxf(fabsf(qv0.z), fabsf(qv0.w))),
+                fmaxf(fmaxf(fabsf(qv1.x), fabsf(qv1.y)), fmaxf(fabsf(qv1.z), fabsf(qv1.w)))
+            );
+            amax = fmaxf(amax, fmaxf(
+                fmaxf(fmaxf(fabsf(qv2.x), fabsf(qv2.y)), fmaxf(fabsf(qv2.z), fabsf(qv2.w))),
+                fmaxf(fmaxf(fabsf(qv3.x), fabsf(qv3.y)), fmaxf(fabsf(qv3.z), fabsf(qv3.w)))
+            ));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            qd = amax * (1.0f / 127.0f);
+            float inv_qd = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            qq0 = pack_q4_i8(qv0.x, qv0.y, qv0.z, qv0.w, inv_qd);
+            qq1 = pack_q4_i8(qv1.x, qv1.y, qv1.z, qv1.w, inv_qd);
+            qq2 = pack_q4_i8(qv2.x, qv2.y, qv2.z, qv2.w, inv_qd);
+            qq3 = pack_q4_i8(qv3.x, qv3.y, qv3.z, qv3.w, inv_qd);
+        }
+        unsigned int blk_idx = tid >> 1;
+
+        for (unsigned int kb = blk_ki_start; kb < blk_ki_end; kb += 8u) {
+            unsigned int t_len = (blk_ki_end - kb < 8u) ? (blk_ki_end - kb) : 8u;
+            if (w < t_len) {
+                unsigned int ki = kb + w;
+                unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
+                size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * 544u;
+                const unsigned char* k_row = K_q8 + kv_off;
+                const unsigned char* v_row = V_q8 + kv_off;
+                sm_kq[w][tid] = __ldg(((const uint4*)k_row) + tid);
+                sm_vq[w][tid] = __ldg(((const uint4*)v_row) + tid);
+                if (tid < 16u) {
+                    sm_kd[w][tid] = __ldg(((const unsigned short*)(k_row + 512u)) + tid);
+                    sm_vd[w][tid] = __ldg(((const unsigned short*)(v_row + 512u)) + tid);
+                }
+            }
+            __syncthreads();
+
+            if (active) {
+                for (unsigned int t = 0u; t < t_len; ++t) {
+                    unsigned int ki = kb + t;
+                    if (ki < my_ki_start || ki >= my_ki_end) continue;
+                    uint4 kq = sm_kq[t][tid];
+                    float kd = f16_to_f32(sm_kd[t][blk_idx]);
+                    int sumi = dp4a_s32((int)kq.x, qq0, 0);
+                    sumi = dp4a_s32((int)kq.y, qq1, sumi);
+                    sumi = dp4a_s32((int)kq.z, qq2, sumi);
+                    sumi = dp4a_s32((int)kq.w, qq3, sumi);
+                    float dot = warp_sum((float)sumi * (kd * qd));
+                    float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+                    float new_m = fmaxf(m_max, s);
+                    float exp_old = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+                    float exp_s   = expf(s - new_m);
+                    l_sum = l_sum * exp_old + exp_s;
+                    m_max = new_m;
+
+                    uint4 vq = sm_vq[t][tid];
+                    float vd = f16_to_f32(sm_vd[t][blk_idx]);
+                    float vs = exp_s * vd;
+                    axpy4_s8(&o_reg[0],  vq.x, vs, exp_old);
+                    axpy4_s8(&o_reg[4],  vq.y, vs, exp_old);
+                    axpy4_s8(&o_reg[8],  vq.z, vs, exp_old);
+                    axpy4_s8(&o_reg[12], vq.w, vs, exp_old);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (active) {
+            float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            float* o_vec = O + ((size_t)qi * num_heads + h) * 512u + d0;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 16u; ++j) o_vec[j] = o_reg[j] * inv_l;
+        }
+    } else if (head_dim == 256u) {
+        int qq0 = 0, qq1 = 0;
+        float qd = 0.0f;
+        unsigned int d0 = tid * 8u;
+        if (active) {
+            const float* q_vec = Q + ((size_t)qi * num_heads + h) * 256u;
+            const float4* q_v4 = (const float4*)(q_vec + d0);
+            float4 qv0 = q_v4[0], qv1 = q_v4[1];
+            float amax = fmaxf(
+                fmaxf(fmaxf(fabsf(qv0.x), fabsf(qv0.y)), fmaxf(fabsf(qv0.z), fabsf(qv0.w))),
+                fmaxf(fmaxf(fabsf(qv1.x), fabsf(qv1.y)), fmaxf(fabsf(qv1.z), fabsf(qv1.w)))
+            );
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            qd = amax * (1.0f / 127.0f);
+            float inv_qd = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            qq0 = pack_q4_i8(qv0.x, qv0.y, qv0.z, qv0.w, inv_qd);
+            qq1 = pack_q4_i8(qv1.x, qv1.y, qv1.z, qv1.w, inv_qd);
+        }
+        unsigned int blk_idx = tid >> 2;
+
+        for (unsigned int kb = blk_ki_start; kb < blk_ki_end; kb += 8u) {
+            unsigned int t_len = (blk_ki_end - kb < 8u) ? (blk_ki_end - kb) : 8u;
+            if (w < t_len) {
+                unsigned int ki = kb + w;
+                unsigned int slot = (kv_ring_cap > 0u) ? (ki % kv_ring_cap) : ki;
+                size_t kv_off = ((size_t)slot * num_kv_heads + kvh) * 272u;
+                const unsigned char* k_row = K_q8 + kv_off;
+                const unsigned char* v_row = V_q8 + kv_off;
+                ((uint2*)sm_kq[w])[tid] = __ldg(((const uint2*)k_row) + tid);
+                ((uint2*)sm_vq[w])[tid] = __ldg(((const uint2*)v_row) + tid);
+                if (tid < 8u) {
+                    sm_kd[w][tid] = __ldg(((const unsigned short*)(k_row + 256u)) + tid);
+                    sm_vd[w][tid] = __ldg(((const unsigned short*)(v_row + 256u)) + tid);
+                }
+            }
+            __syncthreads();
+
+            if (active) {
+                for (unsigned int t = 0u; t < t_len; ++t) {
+                    unsigned int ki = kb + t;
+                    if (ki < my_ki_start || ki >= my_ki_end) continue;
+                    uint2 kq = ((const uint2*)sm_kq[t])[tid];
+                    float kd = f16_to_f32(sm_kd[t][blk_idx]);
+                    int sumi = dp4a_s32((int)kq.x, qq0, 0);
+                    sumi = dp4a_s32((int)kq.y, qq1, sumi);
+                    float dot = warp_sum((float)sumi * (kd * qd));
+                    float s = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+                    float new_m = fmaxf(m_max, s);
+                    float exp_old = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+                    float exp_s   = expf(s - new_m);
+                    l_sum = l_sum * exp_old + exp_s;
+                    m_max = new_m;
+
+                    uint2 vq = ((const uint2*)sm_vq[t])[tid];
+                    float vd = f16_to_f32(sm_vd[t][blk_idx]);
+                    float vs = exp_s * vd;
+                    axpy4_s8(&o_reg[0], vq.x, vs, exp_old);
+                    axpy4_s8(&o_reg[4], vq.y, vs, exp_old);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (active) {
+            float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            float* o_vec = O + ((size_t)qi * num_heads + h) * 256u + d0;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 8u; ++j) o_vec[j] = o_reg[j] * inv_l;
         }
     }
 }

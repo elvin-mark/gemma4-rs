@@ -535,6 +535,52 @@ impl<'a> CudaSession<'a> {
                 }
             }
         }
+        if m >= 2 && self.cu.has_dp4a {
+            if let Some((qtype_id, row_bytes)) = w.quant {
+                if (qtype_id == 2 || qtype_id == 8) && w.in_features.is_multiple_of(32) {
+                    let xq_ptr = self.ensure_xq8(x_ptr, m * w.in_features)?;
+                    let mut xq_arg = xq_ptr;
+                    let mut w_arg = w.buf.ptr + w.byte_offset as u64;
+                    let mut y_arg = y_ptr;
+                    let mut m_u = m as u32;
+                    let mut n_u = w.out_features as u32;
+                    let mut k_u = w.in_features as u32;
+                    let mut rb_u = row_bytes as u32;
+                    let mut params: [*mut c_void; 7] = [
+                        &mut xq_arg as *mut _ as *mut c_void,
+                        &mut w_arg as *mut _ as *mut c_void,
+                        &mut y_arg as *mut _ as *mut c_void,
+                        &mut m_u as *mut _ as *mut c_void,
+                        &mut n_u as *mut _ as *mut c_void,
+                        &mut k_u as *mut _ as *mut c_void,
+                        &mut rb_u as *mut _ as *mut c_void,
+                    ];
+                    let func = if qtype_id == 2 {
+                        self.cu.fn_matvec_q4_0_dp4a_batch
+                    } else {
+                        self.cu.fn_matvec_q8_0_dp4a_batch
+                    };
+                    unsafe {
+                        return check_cu(
+                            (self.cu.fns.cuLaunchKernel)(
+                                func,
+                                n_u.div_ceil(16),
+                                m_u.div_ceil(8),
+                                1,
+                                32,
+                                4,
+                                1,
+                                0,
+                                self.stream(),
+                                params.as_mut_ptr(),
+                                ptr::null_mut(),
+                            ),
+                            "cuLaunchKernel(matvec_dp4a_batch)",
+                        );
+                    }
+                }
+            }
+        }
         unsafe { self.cu.launch_linear_dev(x_ptr, w, y_ptr, m) }
     }
 
@@ -598,6 +644,48 @@ impl<'a> CudaSession<'a> {
                             ptr::null_mut(),
                         ),
                         "cuLaunchKernel(mlp_gate_up_geglu_dp4a)",
+                    );
+                }
+            }
+            if m >= 2 && self.cu.has_dp4a && qtype_id == 2 && gate_w.in_features.is_multiple_of(32)
+            {
+                let xq_ptr = self.ensure_xq8(x_ptr, m * gate_w.in_features)?;
+                let mut xq_arg = xq_ptr;
+                let mut wg_arg = gate_w.buf.ptr + gate_w.byte_offset as u64;
+                let mut wu_arg = up_w.buf.ptr + up_w.byte_offset as u64;
+                let mut o_arg = out_ptr;
+                let mut m_u = m as u32;
+                let mut n_u = gate_w.out_features as u32;
+                let mut k_u = gate_w.in_features as u32;
+                let mut rb_u = row_bytes as u32;
+                let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+                let mut params: [*mut c_void; 9] = [
+                    &mut xq_arg as *mut _ as *mut c_void,
+                    &mut wg_arg as *mut _ as *mut c_void,
+                    &mut wu_arg as *mut _ as *mut c_void,
+                    &mut o_arg as *mut _ as *mut c_void,
+                    &mut m_u as *mut _ as *mut c_void,
+                    &mut n_u as *mut _ as *mut c_void,
+                    &mut k_u as *mut _ as *mut c_void,
+                    &mut rb_u as *mut _ as *mut c_void,
+                    &mut mode_u as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    return check_cu(
+                        (self.cu.fns.cuLaunchKernel)(
+                            self.cu.fn_mlp_gate_up_geglu_q4_0_dp4a_batch,
+                            n_u.div_ceil(8),
+                            m_u.div_ceil(8),
+                            1,
+                            32,
+                            4,
+                            1,
+                            0,
+                            self.stream(),
+                            params.as_mut_ptr(),
+                            ptr::null_mut(),
+                        ),
+                        "cuLaunchKernel(mlp_gate_up_geglu_q4_0_dp4a_batch)",
                     );
                 }
             }
@@ -1231,6 +1319,70 @@ impl<'a> CudaSession<'a> {
                     )
                 };
             }
+        }
+
+        // FlashAttention-style Br=8 x Bc=8 tiled prefill for causal/sliding attention (seq_len >= 2).
+        if seq_len >= 2
+            && vis_bids_ptr.is_none()
+            && d_pos_ptr.is_none()
+            && (head_dim == 256 || head_dim == 512)
+            && (kv_mode == 1 || (kv_mode == 2 && self.cu.has_dp4a))
+        {
+            let mut qa = q_ptr;
+            let mut ka = k_cache_ptr;
+            let mut va = v_cache_ptr;
+            let mut oa = o_ptr;
+            let mut sl_u = seq_len as u32;
+            let mut pl_u = past_len as u32;
+            let mut tkv_u = total_kv as u32;
+            let mut nh_u = num_heads as u32;
+            let mut nkvh_u = num_kv_heads as u32;
+            let mut hd_u = head_dim as u32;
+            let mut sw_u = sliding_window.unwrap_or(0) as u32;
+            let mut ring_u = kv_ring_cap as u32;
+            let mut params: [*mut c_void; 12] = [
+                &mut qa as *mut _ as *mut c_void,
+                &mut ka as *mut _ as *mut c_void,
+                &mut va as *mut _ as *mut c_void,
+                &mut oa as *mut _ as *mut c_void,
+                &mut sl_u as *mut _ as *mut c_void,
+                &mut pl_u as *mut _ as *mut c_void,
+                &mut tkv_u as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut nkvh_u as *mut _ as *mut c_void,
+                &mut hd_u as *mut _ as *mut c_void,
+                &mut sw_u as *mut _ as *mut c_void,
+                &mut ring_u as *mut _ as *mut c_void,
+            ];
+            let (prefill_fn, prefill_name) = if kv_mode == 2 {
+                (
+                    self.cu.fn_gqa_attn_prefill_q8_0,
+                    "cuLaunchKernel(gqa_attn_prefill_q8_0)",
+                )
+            } else {
+                (
+                    self.cu.fn_gqa_attn_prefill_f16,
+                    "cuLaunchKernel(gqa_attn_prefill_f16)",
+                )
+            };
+            return unsafe {
+                check_cu(
+                    (self.cu.fns.cuLaunchKernel)(
+                        prefill_fn,
+                        sl_u.div_ceil(8),
+                        nh_u,
+                        1,
+                        32,
+                        8,
+                        1,
+                        0,
+                        self.stream(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    prefill_name,
+                )
+            };
         }
 
         let mut qa = q_ptr;
