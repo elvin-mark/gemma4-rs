@@ -1112,9 +1112,10 @@ impl<'a> CudaSession<'a> {
                 Some(w) => (past_len + 1).min(total_kv).min(w),
                 None => (past_len + 1).min(total_kv),
             };
-            // Group up to 4 query heads per CTA sharing the same KV head when GQA >= 4
-            // and the layer has enough KV depth to keep SMs saturated.
-            let use_gqa_group = kv_groups >= 4
+            // Group 2 query heads per CTA in registers (zero __syncthreads() in KV loop,
+            // 128-bit uint4 loads, ki += 4) when kv_groups >= 2. Doubling num_splits from
+            // 32 -> 64 in CUDA Graph mode keeps total CTA count identical (64 * nh/2 == 32 * nh).
+            let use_gqa_group = kv_groups >= 2
                 && if d_pos_ptr.is_some() {
                     !sliding_window.is_some_and(|w| w <= 512)
                 } else {
@@ -1124,6 +1125,8 @@ impl<'a> CudaSession<'a> {
                 // Fixed split count for CUDA Graph capture/replay (dynamic d_pos on GPU).
                 if sliding_window.is_some_and(|w| w <= 512) {
                     8
+                } else if use_gqa_group {
+                    64
                 } else {
                     32
                 }
@@ -1168,8 +1171,8 @@ impl<'a> CudaSession<'a> {
                     &mut ns_u as *mut _ as *mut c_void,
                 ];
                 let (split_fn, split_name, grid_y) = if use_gqa_group {
-                    let groups_per_kvh = kv_groups.div_ceil(4);
-                    let gy = (num_kv_heads * groups_per_kvh) as u32;
+                    let pairs_per_kvh = kv_groups.div_ceil(2);
+                    let gy = (num_kv_heads * pairs_per_kvh) as u32;
                     if kv_mode == 2 {
                         (
                             self.cu.fn_gqa_attn_split_gqa_q8_0,

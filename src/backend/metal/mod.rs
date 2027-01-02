@@ -1623,7 +1623,7 @@ impl MetalBackend {
                 };
                 if kv_len >= 128 {
                     let kv_groups = num_heads / num_kv_heads.max(1);
-                    let use_gqa_group = kv_groups >= 4 && kv_len >= 256;
+                    let use_gqa_group = kv_groups >= 2 && kv_len >= 256;
                     let num_splits = if use_gqa_group {
                         (kv_len / 32).clamp(4, 32)
                     } else {
@@ -1658,7 +1658,7 @@ impl MetalBackend {
                     let (_pool, cmd, enc) = self.begin_cmd()?;
                     // Stage 1: Split-KV attention
                     let (pso_split, grid_y) = if use_gqa_group {
-                        let gy = num_kv_heads * kv_groups.div_ceil(4);
+                        let gy = num_kv_heads * kv_groups.div_ceil(2);
                         let pso = if kv_is_q8 {
                             self.pso_gqa_attn_split_gqa_q8_0
                         } else {

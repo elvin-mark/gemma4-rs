@@ -748,7 +748,7 @@ impl<'a> MetalSession<'a> {
                 };
                 if kv_len >= 128 {
                     let kv_groups = num_heads / num_kv_heads.max(1);
-                    let use_gqa_group = kv_groups >= 4 && kv_len >= 256;
+                    let use_gqa_group = kv_groups >= 2 && kv_len >= 256;
                     let num_splits = if use_gqa_group {
                         (kv_len / 32).clamp(4, 32)
                     } else {
@@ -777,7 +777,7 @@ impl<'a> MetalSession<'a> {
                     };
                     let rp = [num_heads as u32, head_dim as u32, num_splits as u32, 0u32];
                     let (pso_split, grid_y) = if use_gqa_group {
-                        let gy = num_kv_heads * kv_groups.div_ceil(4);
+                        let gy = num_kv_heads * kv_groups.div_ceil(2);
                         let pso = if kv_is_q8 {
                             self.mt.pso_gqa_attn_split_gqa_q8_0
                         } else {
