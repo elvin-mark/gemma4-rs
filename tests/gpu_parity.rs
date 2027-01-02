@@ -406,6 +406,31 @@ fn cpu_and_gpu_backends_match_if_gpu_available() {
             check("cuda_gqa_sliding_decode(hd=256)", &ref_o, &gpu_o, 1e-4);
         }
 
+        // 10a-2. Long-context GQA KV-head grouped decode (kv_len >= 256, kv_groups = 4, 6, 8, 16)
+        for (label, nh, nkvh, hd, tkv) in [
+            ("gqa4_hd256", 8, 2, 256, 300),
+            ("gqa6_tail_hd256", 12, 2, 256, 300),
+            ("gqa8_hd512", 16, 2, 512, 320),
+            ("gqa16_hd512", 16, 1, 512, 300),
+        ] {
+            let (sl, pl) = (1, tkv - 1);
+            let q: Vec<f32> = (0..sl * nh * hd)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.2)
+                .collect();
+            let k: Vec<f32> = (0..tkv * nkvh * hd)
+                .map(|i| ((i as f32) * 0.023).cos() * 0.2)
+                .collect();
+            let v: Vec<f32> = (0..tkv * nkvh * hd)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.4)
+                .collect();
+            let ref_o =
+                causal_gqa_attention(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, None, None, 0, 4);
+            let gpu_o = cu
+                .gqa_attention_host(&q, &k, &v, sl, pl, tkv, nh, nkvh, hd, None, None)
+                .unwrap();
+            check(&format!("cuda_gqa_grouped_{label}"), &ref_o, &gpu_o, 1e-4);
+        }
+
         // 10b. Full attention prefill (head_dim=512)
         {
             let (sl, pl, tkv, nh, nkvh, hd) = (9, 0, 9, 8, 2, 512);

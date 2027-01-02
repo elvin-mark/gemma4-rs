@@ -38,6 +38,7 @@ fn main() {
         ("geglu.comp", "geglu.spv"),
         ("elementwise.comp", "elementwise.spv"),
         ("gqa_attn.comp", "gqa_attn.spv"),
+        ("gqa_attn_gqa.comp", "gqa_attn_gqa.spv"),
         ("gqa_attn_reduce.comp", "gqa_attn_reduce.spv"),
         ("moe_topk.comp", "moe_topk.spv"),
         ("moe_gate_up.comp", "moe_gate_up.spv"),

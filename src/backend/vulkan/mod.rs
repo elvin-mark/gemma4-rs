@@ -21,6 +21,7 @@ const RMSNORM_ROPE_KV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms
 const GEGLU_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/geglu.spv"));
 const ELEMENTWISE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elementwise.spv"));
 const GQA_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gqa_attn.spv"));
+const GQA_ATTN_GQA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gqa_attn_gqa.spv"));
 const GQA_ATTN_REDUCE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gqa_attn_reduce.spv"));
 const MOE_TOPK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk.spv"));
 const MOE_GATE_UP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_gate_up.spv"));
@@ -75,6 +76,7 @@ pub struct VulkanBackend {
     pub(super) pl_geglu: (VkPipelineLayout, VkPipeline),
     pub(super) pl_elementwise: (VkPipelineLayout, VkPipeline),
     pub(super) pl_gqa_attn: (VkPipelineLayout, VkPipeline),
+    pub(super) pl_gqa_attn_gqa: (VkPipelineLayout, VkPipeline),
     pub(super) pl_gqa_attn_reduce: (VkPipelineLayout, VkPipeline),
     pub(super) pl_moe_topk: (VkPipelineLayout, VkPipeline),
     pub(super) pl_moe_gate_up: (VkPipelineLayout, VkPipeline),
@@ -338,6 +340,7 @@ impl VulkanBackend {
             let pl_geglu = create_pipeline(&fns, device, desc_layout, GEGLU_SPV, 8)?;
             let pl_elementwise = create_pipeline(&fns, device, desc_layout, ELEMENTWISE_SPV, 32)?;
             let pl_gqa_attn = create_pipeline(&fns, device, desc_layout, GQA_ATTN_SPV, 44)?;
+            let pl_gqa_attn_gqa = create_pipeline(&fns, device, desc_layout, GQA_ATTN_GQA_SPV, 44)?;
             let pl_gqa_attn_reduce =
                 create_pipeline(&fns, device, desc_layout, GQA_ATTN_REDUCE_SPV, 12)?;
             let pl_moe_topk = create_pipeline(&fns, device, desc_layout, MOE_TOPK_SPV, 16)?;
@@ -380,6 +383,7 @@ impl VulkanBackend {
                 pl_geglu,
                 pl_elementwise,
                 pl_gqa_attn,
+                pl_gqa_attn_gqa,
                 pl_gqa_attn_reduce,
                 pl_moe_topk,
                 pl_moe_gate_up,
@@ -1394,7 +1398,11 @@ impl VulkanBackend {
             Some(w) => (past_len + 1).min(total_kv).min(w),
             None => (past_len + 1).min(total_kv),
         };
-        let num_splits = if seq_len == 1 && kv_len >= 128 {
+        let kv_groups = num_heads / num_kv_heads.max(1);
+        let use_gqa_group = seq_len == 1 && kv_groups >= 4 && kv_len >= 256;
+        let num_splits = if use_gqa_group {
+            (kv_len / 32).clamp(4, 32)
+        } else if seq_len == 1 && kv_len >= 128 {
             (kv_len / 64).clamp(2, 32)
         } else {
             1
@@ -1457,14 +1465,22 @@ impl VulkanBackend {
                     .mapped;
 
                 // Stage 1: Split-KV attention
+                let (pl_stage1, grid_y) = if use_gqa_group {
+                    (
+                        self.pl_gqa_attn_gqa,
+                        (num_kv_heads * kv_groups.div_ceil(4)) as u32,
+                    )
+                } else {
+                    (self.pl_gqa_attn, num_heads as u32)
+                };
                 self.dispatch_3buf(
-                    self.pl_gqa_attn,
+                    pl_stage1,
                     buf_q,
                     kv_buf.buffer,
                     buf_sp,
                     pc_bytes,
                     num_splits as u32,
-                    num_heads as u32,
+                    grid_y,
                     1,
                 )?;
 
@@ -1534,6 +1550,7 @@ impl Drop for VulkanBackend {
                 self.pl_geglu,
                 self.pl_elementwise,
                 self.pl_gqa_attn,
+                self.pl_gqa_attn_gqa,
                 self.pl_gqa_attn_reduce,
                 self.pl_moe_topk,
                 self.pl_moe_gate_up,
@@ -1892,6 +1909,236 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_q8 < 1e-4, "vulkan q8_0 split-kv gqa max_diff={max_q8}");
+    }
+
+    #[test]
+    fn vulkan_gqa_grouped_decode_matches_cpu() {
+        let Ok(vk) = VulkanBackend::new() else {
+            return;
+        };
+        // Exercises the GQA KV-head grouped Split-KV shader (kv_groups >= 4, kv_len >= 256)
+        // across Gemma 4 ratios (4, 8, 16), tail-masked non-multiple-of-4 (6), head_dim 256/512,
+        // sliding-window ring wrap, and both F16 & Q8_0 KV caches.
+        struct GqaCase {
+            label: &'static str,
+            num_heads: usize,
+            num_kv_heads: usize,
+            head_dim: usize,
+            total_kv: usize,
+            sw: Option<usize>,
+            ring_cap: usize,
+        }
+        let cases = [
+            GqaCase {
+                label: "gqa4_hd256",
+                num_heads: 8,
+                num_kv_heads: 2,
+                head_dim: 256,
+                total_kv: 300,
+                sw: None,
+                ring_cap: 0,
+            },
+            GqaCase {
+                label: "gqa6_tail_hd256",
+                num_heads: 12,
+                num_kv_heads: 2,
+                head_dim: 256,
+                total_kv: 300,
+                sw: None,
+                ring_cap: 0,
+            },
+            GqaCase {
+                label: "gqa8_hd512",
+                num_heads: 16,
+                num_kv_heads: 2,
+                head_dim: 512,
+                total_kv: 320,
+                sw: None,
+                ring_cap: 0,
+            },
+            GqaCase {
+                label: "gqa16_mqa_hd512",
+                num_heads: 16,
+                num_kv_heads: 1,
+                head_dim: 512,
+                total_kv: 300,
+                sw: None,
+                ring_cap: 0,
+            },
+            GqaCase {
+                label: "gqa8_ring_sw260",
+                num_heads: 8,
+                num_kv_heads: 1,
+                head_dim: 256,
+                total_kv: 400,
+                sw: Some(260),
+                ring_cap: 280,
+            },
+        ];
+
+        for c in &cases {
+            let GqaCase {
+                label,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                total_kv,
+                sw,
+                ring_cap,
+            } = *c;
+            let q: Vec<f32> = (0..num_heads * head_dim)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.2)
+                .collect();
+            let k_f32: Vec<f32> = (0..total_kv * num_kv_heads * head_dim)
+                .map(|i| ((i as f32) * 0.023).cos() * 0.2)
+                .collect();
+            let v_f32: Vec<f32> = (0..total_kv * num_kv_heads * head_dim)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.4)
+                .collect();
+
+            // 1. F16 KV cache
+            let cap = if ring_cap > 0 { ring_cap } else { total_kv };
+            let tok_u32s = num_kv_heads * head_dim;
+            let mut f16_buf = None;
+            vk.ensure_kv_buf(&mut f16_buf, 0, cap * tok_u32s, cap * tok_u32s)
+                .unwrap();
+            vk.append_kv_f16(
+                f16_buf.as_ref().unwrap(),
+                &k_f32,
+                &v_f32,
+                0,
+                total_kv,
+                num_kv_heads,
+                head_dim,
+                ring_cap,
+            );
+            let got_f16 = vk
+                .gqa_attention(
+                    &q,
+                    f16_buf.as_ref().unwrap(),
+                    1,
+                    total_kv - 1,
+                    total_kv,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    sw,
+                    ring_cap,
+                    false,
+                )
+                .unwrap();
+            let kv_dim = num_kv_heads * head_dim;
+            let k_q: Vec<f32> = k_f32
+                .iter()
+                .map(|&x| {
+                    crate::formats::safetensors::f16_to_f32(
+                        crate::formats::safetensors::f32_to_f16(x),
+                    )
+                })
+                .collect();
+            let v_q: Vec<f32> = v_f32
+                .iter()
+                .map(|&x| {
+                    crate::formats::safetensors::f16_to_f32(
+                        crate::formats::safetensors::f32_to_f16(x),
+                    )
+                })
+                .collect();
+            let (k_cpu, v_cpu) = if ring_cap > 0 {
+                let mut kr = vec![0.0f32; ring_cap * kv_dim];
+                let mut vr = vec![0.0f32; ring_cap * kv_dim];
+                for ki in 0..total_kv {
+                    let slot = ki % ring_cap;
+                    kr[slot * kv_dim..(slot + 1) * kv_dim]
+                        .copy_from_slice(&k_q[ki * kv_dim..(ki + 1) * kv_dim]);
+                    vr[slot * kv_dim..(slot + 1) * kv_dim]
+                        .copy_from_slice(&v_q[ki * kv_dim..(ki + 1) * kv_dim]);
+                }
+                (kr, vr)
+            } else {
+                (k_q, v_q)
+            };
+            let exp_f16 = crate::backend::cpu::causal_gqa_attention(
+                &q,
+                &k_cpu,
+                &v_cpu,
+                1,
+                total_kv - 1,
+                total_kv,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                sw,
+                None,
+                ring_cap,
+                4,
+            );
+            let max_f16 = got_f16
+                .iter()
+                .zip(exp_f16.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_f16 < 1e-4,
+                "vulkan grouped F16 {label}: max_diff={max_f16}"
+            );
+
+            // 2. Q8_0 KV cache
+            let q8_tok_u32s = num_kv_heads * (head_dim / 32) * 18;
+            let mut q8_buf = None;
+            vk.ensure_kv_buf(&mut q8_buf, 0, cap * q8_tok_u32s, cap * q8_tok_u32s)
+                .unwrap();
+            vk.append_kv_q8_0(
+                q8_buf.as_ref().unwrap(),
+                &k_f32,
+                &v_f32,
+                0,
+                total_kv,
+                num_kv_heads,
+                head_dim,
+                ring_cap,
+            );
+            let got_q8 = vk
+                .gqa_attention(
+                    &q,
+                    q8_buf.as_ref().unwrap(),
+                    1,
+                    total_kv - 1,
+                    total_kv,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    sw,
+                    ring_cap,
+                    true,
+                )
+                .unwrap();
+            let (k_q8_cpu, v_q8_cpu) =
+                vk.read_kv_q8_0_bytes(q8_buf.as_ref().unwrap(), cap, num_kv_heads, head_dim);
+            let exp_q8 = crate::backend::cpu::causal_gqa_attention_kv(
+                &q,
+                crate::backend::cpu::CpuKvRef::Q8_0(&k_q8_cpu, &v_q8_cpu),
+                1,
+                total_kv - 1,
+                total_kv,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                sw,
+                None,
+                ring_cap,
+                4,
+            );
+            let max_q8 = got_q8
+                .iter()
+                .zip(exp_q8.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_q8 < 1e-4,
+                "vulkan grouped Q8_0 {label}: max_diff={max_q8}"
+            );
+        }
     }
 
     #[test]

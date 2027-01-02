@@ -747,7 +747,13 @@ impl<'a> MetalSession<'a> {
                     None => (past_len + 1).min(total_kv),
                 };
                 if kv_len >= 128 {
-                    let num_splits = (kv_len / 64).clamp(2, 32);
+                    let kv_groups = num_heads / num_kv_heads.max(1);
+                    let use_gqa_group = kv_groups >= 4 && kv_len >= 256;
+                    let num_splits = if use_gqa_group {
+                        (kv_len / 32).clamp(4, 32)
+                    } else {
+                        (kv_len / 64).clamp(2, 32)
+                    };
                     #[repr(C)]
                     struct SplitParams {
                         past_len: u32,
@@ -770,10 +776,21 @@ impl<'a> MetalSession<'a> {
                         num_splits: num_splits as u32,
                     };
                     let rp = [num_heads as u32, head_dim as u32, num_splits as u32, 0u32];
-                    let pso_split = if kv_is_q8 {
-                        self.mt.pso_gqa_attn_split_q8_0
+                    let (pso_split, grid_y) = if use_gqa_group {
+                        let gy = num_kv_heads * kv_groups.div_ceil(4);
+                        let pso = if kv_is_q8 {
+                            self.mt.pso_gqa_attn_split_gqa_q8_0
+                        } else {
+                            self.mt.pso_gqa_attn_split_gqa
+                        };
+                        (pso, gy)
                     } else {
-                        self.mt.pso_gqa_attn_split
+                        let pso = if kv_is_q8 {
+                            self.mt.pso_gqa_attn_split_q8_0
+                        } else {
+                            self.mt.pso_gqa_attn_split
+                        };
+                        (pso, num_heads)
                     };
                     self.set_pso(pso_split);
                     self.set_buf(q.raw, 0, 0);
@@ -784,7 +801,7 @@ impl<'a> MetalSession<'a> {
                     self.dispatch(
                         MTLSize {
                             width: num_splits,
-                            height: num_heads,
+                            height: grid_y,
                             depth: 1,
                         },
                         MTLSize {

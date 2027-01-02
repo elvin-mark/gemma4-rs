@@ -91,8 +91,10 @@ pub struct MetalBackend {
     pso_vision_attn: Id,
     pso_gqa_attn: Id,
     pso_gqa_attn_split: Id,
+    pso_gqa_attn_split_gqa: Id,
     pso_gqa_attn_q8_0: Id,
     pso_gqa_attn_split_q8_0: Id,
+    pso_gqa_attn_split_gqa_q8_0: Id,
     pso_gqa_attn_reduce: Id,
     pso_scale_inplace: Id,
     pso_ple_combine: Id,
@@ -137,8 +139,10 @@ impl Drop for MetalBackend {
                 self.pso_vision_attn,
                 self.pso_gqa_attn,
                 self.pso_gqa_attn_split,
+                self.pso_gqa_attn_split_gqa,
                 self.pso_gqa_attn_q8_0,
                 self.pso_gqa_attn_split_q8_0,
+                self.pso_gqa_attn_split_gqa_q8_0,
                 self.pso_gqa_attn_reduce,
                 self.pso_scale_inplace,
                 self.pso_ple_combine,
@@ -269,8 +273,10 @@ impl MetalBackend {
             let pso_vision_attn = make_pso("vision_attn_f32")?;
             let pso_gqa_attn = make_pso("gqa_attn_f16")?;
             let pso_gqa_attn_split = make_pso("gqa_attn_split_f16")?;
+            let pso_gqa_attn_split_gqa = make_pso("gqa_attn_split_gqa_f16")?;
             let pso_gqa_attn_q8_0 = make_pso("gqa_attn_q8_0")?;
             let pso_gqa_attn_split_q8_0 = make_pso("gqa_attn_split_q8_0")?;
+            let pso_gqa_attn_split_gqa_q8_0 = make_pso("gqa_attn_split_gqa_q8_0")?;
             let pso_gqa_attn_reduce = make_pso("gqa_attn_reduce_f32")?;
             let pso_scale_inplace = make_pso("scale_inplace_f32")?;
             let pso_ple_combine = make_pso("ple_combine_f32")?;
@@ -352,8 +358,10 @@ impl MetalBackend {
                 pso_vision_attn,
                 pso_gqa_attn,
                 pso_gqa_attn_split,
+                pso_gqa_attn_split_gqa,
                 pso_gqa_attn_q8_0,
                 pso_gqa_attn_split_q8_0,
+                pso_gqa_attn_split_gqa_q8_0,
                 pso_gqa_attn_reduce,
                 pso_scale_inplace,
                 pso_ple_combine,
@@ -1614,7 +1622,13 @@ impl MetalBackend {
                     None => (past_len + 1).min(total_kv),
                 };
                 if kv_len >= 128 {
-                    let num_splits = (kv_len / 64).clamp(2, 32);
+                    let kv_groups = num_heads / num_kv_heads.max(1);
+                    let use_gqa_group = kv_groups >= 4 && kv_len >= 256;
+                    let num_splits = if use_gqa_group {
+                        (kv_len / 32).clamp(4, 32)
+                    } else {
+                        (kv_len / 64).clamp(2, 32)
+                    };
                     let split_bytes = num_heads * num_splits * (2 + head_dim) * 4;
                     let sp_buf = self.ensure_scratch(s2, split_bytes)?;
 
@@ -1643,10 +1657,21 @@ impl MetalBackend {
 
                     let (_pool, cmd, enc) = self.begin_cmd()?;
                     // Stage 1: Split-KV attention
-                    let pso_split = if kv_is_q8 {
-                        self.pso_gqa_attn_split_q8_0
+                    let (pso_split, grid_y) = if use_gqa_group {
+                        let gy = num_kv_heads * kv_groups.div_ceil(4);
+                        let pso = if kv_is_q8 {
+                            self.pso_gqa_attn_split_gqa_q8_0
+                        } else {
+                            self.pso_gqa_attn_split_gqa
+                        };
+                        (pso, gy)
                     } else {
-                        self.pso_gqa_attn_split
+                        let pso = if kv_is_q8 {
+                            self.pso_gqa_attn_split_q8_0
+                        } else {
+                            self.pso_gqa_attn_split
+                        };
+                        (pso, num_heads)
                     };
                     self.handle.fns.msg1_void(enc, self.sel_set_pso, pso_split);
                     self.handle
@@ -1673,7 +1698,7 @@ impl MetalBackend {
                         self.sel_dispatch,
                         MTLSize {
                             width: num_splits,
-                            height: num_heads,
+                            height: grid_y,
                             depth: 1,
                         },
                         MTLSize {

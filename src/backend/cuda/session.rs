@@ -1107,6 +1107,19 @@ impl<'a> CudaSession<'a> {
         }
         // FlashDecoding Split-KV fast path for single-token causal/sliding decode.
         if seq_len == 1 && vis_bids_ptr.is_none() {
+            let kv_groups = num_heads / num_kv_heads.max(1);
+            let kv_len = match sliding_window {
+                Some(w) => (past_len + 1).min(total_kv).min(w),
+                None => (past_len + 1).min(total_kv),
+            };
+            // Group up to 4 query heads per CTA sharing the same KV head when GQA >= 4
+            // and the layer has enough KV depth to keep SMs saturated.
+            let use_gqa_group = kv_groups >= 4
+                && if d_pos_ptr.is_some() {
+                    !sliding_window.is_some_and(|w| w <= 512)
+                } else {
+                    kv_len >= 256
+                };
             let num_splits: usize = if d_pos_ptr.is_some() {
                 // Fixed split count for CUDA Graph capture/replay (dynamic d_pos on GPU).
                 if sliding_window.is_some_and(|w| w <= 512) {
@@ -1114,16 +1127,12 @@ impl<'a> CudaSession<'a> {
                 } else {
                     32
                 }
+            } else if use_gqa_group {
+                (kv_len / 32).clamp(4, 64)
+            } else if kv_len >= 128 {
+                (kv_len / 64).clamp(2, 64)
             } else {
-                let kv_len = match sliding_window {
-                    Some(w) => (past_len + 1).min(total_kv).min(w),
-                    None => (past_len + 1).min(total_kv),
-                };
-                if kv_len >= 128 {
-                    (kv_len / 64).clamp(2, 64)
-                } else {
-                    1
-                }
+                1
             };
 
             if num_splits > 1 {
@@ -1158,15 +1167,33 @@ impl<'a> CudaSession<'a> {
                     &mut ring_u as *mut _ as *mut c_void,
                     &mut ns_u as *mut _ as *mut c_void,
                 ];
-                let (split_fn, split_name) = if kv_mode == 2 {
+                let (split_fn, split_name, grid_y) = if use_gqa_group {
+                    let groups_per_kvh = kv_groups.div_ceil(4);
+                    let gy = (num_kv_heads * groups_per_kvh) as u32;
+                    if kv_mode == 2 {
+                        (
+                            self.cu.fn_gqa_attn_split_gqa_q8_0,
+                            "cuLaunchKernel(gqa_attn_split_gqa_q8_0)",
+                            gy,
+                        )
+                    } else {
+                        (
+                            self.cu.fn_gqa_attn_split_gqa,
+                            "cuLaunchKernel(gqa_attn_split_gqa_f32)",
+                            gy,
+                        )
+                    }
+                } else if kv_mode == 2 {
                     (
                         self.cu.fn_gqa_attn_split_q8_0,
                         "cuLaunchKernel(gqa_attn_split_q8_0)",
+                        nh_u,
                     )
                 } else {
                     (
                         self.cu.fn_gqa_attn_split,
                         "cuLaunchKernel(gqa_attn_split_f32)",
+                        nh_u,
                     )
                 };
                 unsafe {
@@ -1174,7 +1201,7 @@ impl<'a> CudaSession<'a> {
                         (self.cu.fns.cuLaunchKernel)(
                             split_fn,
                             ns_u,
-                            nh_u,
+                            grid_y,
                             1,
                             32,
                             4,

@@ -1,0 +1,181 @@
+#version 450
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+// FlashDecoding Split-KV Stage 1 (GQA KV-head grouped):
+// grid = (num_splits, num_kv_heads * ceil(kv_groups / 4), 1), local = (32, 4, 1).
+// Each of the 4 32-thread groups owns 1 query head sharing the same KV head;
+// all 128 threads cooperatively load K and V once per KV token into shared memory,
+// cutting KV memory traffic by up to 4x (and 8x for Q8_0 vs per-pair decode).
+// Output layout matches gqa_attn_reduce.comp: Out[(h * num_splits + sp) * (2 + head_dim)].
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufKV { uint KV[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float Out[]; };
+layout(set = 0, binding = 3) readonly buffer BufVisBids { int VisBids[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq_len;
+    uint past_len;
+    uint total_kv;
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint sliding_window;
+    uint kv_ring_cap;
+    uint num_splits;
+    uint kv_is_q8;
+    uint use_vis_bidir;
+} pc;
+
+shared float sm_k[512];
+shared float sm_v[512];
+shared float sdot[4][32];
+
+void main() {
+    uint kv_groups = pc.num_heads / pc.num_kv_heads;
+    uint groups_per_kvh = (kv_groups + 3u) >> 2u;
+    uint sp = gl_WorkGroupID.x;
+    uint g  = gl_WorkGroupID.y;
+    if (sp >= pc.num_splits || g >= pc.num_kv_heads * groups_per_kvh) return;
+
+    uint kvh = g / groups_per_kvh;
+    uint sub = g - kvh * groups_per_kvh;
+    uint h_start = kvh * kv_groups + (sub << 2u);
+    uint h_end = min(h_start + 4u, (kvh + 1u) * kv_groups);
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint w    = gl_LocalInvocationID.y;
+    uint ltid = (w << 5u) + tid;
+    uint h    = h_start + w;
+    bool is_active = (h < h_end);
+
+    uint hd = pc.head_dim;
+    uint half_hd = hd >> 1u;
+    uint q_pos = pc.past_len;
+    uint ki_end = min(q_pos + 1u, pc.total_kv);
+    uint ki_start = (pc.sliding_window > 0u && q_pos + 1u > pc.sliding_window)
+                  ? (q_pos + 1u - pc.sliding_window) : 0u;
+    uint kv_len = (ki_end > ki_start) ? (ki_end - ki_start) : 0u;
+    uint chunk = (kv_len + pc.num_splits - 1u) / pc.num_splits;
+    uint s_start = ki_start + sp * chunk;
+    uint s_end = min(s_start + chunk, ki_end);
+
+    uint stride = 2u + hd;
+    uint sp_off = (h * pc.num_splits + sp) * stride;
+
+    if (s_start >= s_end) {
+        if (is_active && tid == 0u) {
+            Out[sp_off + 0u] = -1e30;
+            Out[sp_off + 1u] = 0.0;
+        }
+        return;
+    }
+
+    uint q_base = h * hd;
+    uint n_elems = (hd + 31u) >> 5u;
+    float q_reg[16];
+    float o_reg[16];
+    for (uint i = 0u; i < n_elems; ++i) {
+        uint d = tid + (i << 5u);
+        q_reg[i] = (is_active && d < hd) ? Q[q_base + d] : 0.0;
+        o_reg[i] = 0.0;
+    }
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+
+    uint nb = hd >> 5u;
+    uint q8_head_u32 = nb * 9u;
+    uint q8_total_words = nb << 3u;
+
+    for (uint ki = s_start; ki < s_end; ++ki) {
+        uint slot = (pc.kv_ring_cap > 0u) ? (ki % pc.kv_ring_cap) : ki;
+        if (pc.kv_is_q8 != 0u) {
+            uint kv_base = (slot * pc.num_kv_heads + kvh) * (q8_head_u32 << 1u);
+            uint v_base = kv_base + q8_head_u32;
+            for (uint wi = ltid; wi < q8_total_words; wi += 128u) {
+                uint blk = wi >> 3u;
+                uint word_in_blk = wi & 7u;
+                uint k_blk_off = kv_base + blk * 9u;
+                float kd = unpackHalf2x16(KV[k_blk_off]).x;
+                int kw = int(KV[k_blk_off + 1u + word_in_blk]);
+                uint d0 = wi << 2u;
+                sm_k[d0 + 0u] = float(bitfieldExtract(kw, 0, 8)) * kd;
+                sm_k[d0 + 1u] = float(bitfieldExtract(kw, 8, 8)) * kd;
+                sm_k[d0 + 2u] = float(bitfieldExtract(kw, 16, 8)) * kd;
+                sm_k[d0 + 3u] = float(bitfieldExtract(kw, 24, 8)) * kd;
+
+                uint v_blk_off = v_base + blk * 9u;
+                float vd = unpackHalf2x16(KV[v_blk_off]).x;
+                int vw = int(KV[v_blk_off + 1u + word_in_blk]);
+                sm_v[d0 + 0u] = float(bitfieldExtract(vw, 0, 8)) * vd;
+                sm_v[d0 + 1u] = float(bitfieldExtract(vw, 8, 8)) * vd;
+                sm_v[d0 + 2u] = float(bitfieldExtract(vw, 16, 8)) * vd;
+                sm_v[d0 + 3u] = float(bitfieldExtract(vw, 24, 8)) * vd;
+            }
+        } else {
+            uint kv_base = (slot * pc.num_kv_heads + kvh) * hd;
+            uint v_base = kv_base + half_hd;
+            for (uint p = ltid; p < half_hd; p += 128u) {
+                vec2 kv = unpackHalf2x16(KV[kv_base + p]);
+                sm_k[(p << 1u) + 0u] = kv.x;
+                sm_k[(p << 1u) + 1u] = kv.y;
+                vec2 vv = unpackHalf2x16(KV[v_base + p]);
+                sm_v[(p << 1u) + 0u] = vv.x;
+                sm_v[(p << 1u) + 1u] = vv.y;
+            }
+        }
+        barrier();
+
+        float dot = 0.0;
+        if (is_active) {
+            for (uint i = 0u; i < n_elems; ++i) {
+                uint d = tid + (i << 5u);
+                if (d < hd) {
+                    dot = fma(q_reg[i], sm_k[d], dot);
+                }
+            }
+        }
+        sdot[w][tid] = dot;
+        barrier();
+        if (tid < 16u) sdot[w][tid] += sdot[w][tid + 16u];
+        barrier();
+        if (tid < 8u)  sdot[w][tid] += sdot[w][tid + 8u];
+        barrier();
+        if (tid < 4u)  sdot[w][tid] += sdot[w][tid + 4u];
+        barrier();
+        if (tid < 2u)  sdot[w][tid] += sdot[w][tid + 2u];
+        barrier();
+        if (tid == 0u) sdot[w][0]   += sdot[w][1];
+        barrier();
+
+        if (is_active) {
+            float score = sdot[w][0];
+            float new_m = max(m_max, score);
+            float exp_old = (l_sum > 0.0) ? exp(m_max - new_m) : 0.0;
+            float exp_s = exp(score - new_m);
+            l_sum = l_sum * exp_old + exp_s;
+            m_max = new_m;
+
+            for (uint i = 0u; i < n_elems; ++i) {
+                uint d = tid + (i << 5u);
+                if (d < hd) {
+                    o_reg[i] = fma(exp_s, sm_v[d], o_reg[i] * exp_old);
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (is_active) {
+        if (tid == 0u) {
+            Out[sp_off + 0u] = m_max;
+            Out[sp_off + 1u] = l_sum;
+        }
+        for (uint i = 0u; i < n_elems; ++i) {
+            uint d = tid + (i << 5u);
+            if (d < hd) {
+                Out[sp_off + 2u + d] = o_reg[i];
+            }
+        }
+    }
+}

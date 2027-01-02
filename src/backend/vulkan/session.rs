@@ -797,7 +797,12 @@ impl<'a> VulkanSession<'a> {
         } else {
             total_kv
         };
-        let num_splits = if seq_len == 1 && use_vis_bidir == 0 && eff_kv_len >= 128 {
+        let kv_groups = num_heads / num_kv_heads.max(1);
+        let use_gqa_group =
+            seq_len == 1 && use_vis_bidir == 0 && kv_groups >= 4 && eff_kv_len >= 256;
+        let num_splits = if use_gqa_group {
+            (eff_kv_len / 32).clamp(4, 32)
+        } else if seq_len == 1 && use_vis_bidir == 0 && eff_kv_len >= 128 {
             (eff_kv_len / 64).clamp(2, 32)
         } else {
             1
@@ -838,12 +843,20 @@ impl<'a> VulkanSession<'a> {
         };
 
         if num_splits > 1 {
+            let (pl_stage1, grid_y) = if use_gqa_group {
+                (
+                    self.vk.pl_gqa_attn_gqa,
+                    (num_kv_heads * kv_groups.div_ceil(4)) as u32,
+                )
+            } else {
+                (self.vk.pl_gqa_attn, num_heads as u32)
+            };
             self.record_dispatch(
-                self.vk.pl_gqa_attn,
+                pl_stage1,
                 [q.raw, kv_buf.buffer, split_buf.raw, vis_raw],
                 pc_bytes,
                 num_splits as u32,
-                num_heads as u32,
+                grid_y,
                 1,
             )?;
             let rpc = [num_heads as u32, head_dim as u32, num_splits as u32];

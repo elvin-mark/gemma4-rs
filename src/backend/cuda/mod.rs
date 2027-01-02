@@ -107,7 +107,9 @@ pub struct CudaBackend {
     pub(super) fn_gqa_attn: CUfunction,
     pub(super) fn_gqa_attn_q8_0: CUfunction,
     pub(super) fn_gqa_attn_split: CUfunction,
+    pub(super) fn_gqa_attn_split_gqa: CUfunction,
     pub(super) fn_gqa_attn_split_q8_0: CUfunction,
+    pub(super) fn_gqa_attn_split_gqa_q8_0: CUfunction,
     pub(super) fn_gqa_attn_reduce: CUfunction,
     pub(super) fn_residual_add: CUfunction,
     pub(super) fn_scale_inplace: CUfunction,
@@ -220,7 +222,9 @@ impl CudaBackend {
             let fn_gqa_attn = get_fn("gqa_attn_f32")?;
             let fn_gqa_attn_q8_0 = get_fn("gqa_attn_q8_0")?;
             let fn_gqa_attn_split = get_fn("gqa_attn_split_f32")?;
+            let fn_gqa_attn_split_gqa = get_fn("gqa_attn_split_gqa_f32")?;
             let fn_gqa_attn_split_q8_0 = get_fn("gqa_attn_split_q8_0")?;
+            let fn_gqa_attn_split_gqa_q8_0 = get_fn("gqa_attn_split_gqa_q8_0")?;
             let fn_gqa_attn_reduce = get_fn("gqa_attn_reduce_f32")?;
             let fn_residual_add = get_fn("residual_add_f32")?;
             let fn_scale_inplace = get_fn("scale_inplace_f32")?;
@@ -300,7 +304,9 @@ impl CudaBackend {
                 fn_gqa_attn,
                 fn_gqa_attn_q8_0,
                 fn_gqa_attn_split,
+                fn_gqa_attn_split_gqa,
                 fn_gqa_attn_split_q8_0,
+                fn_gqa_attn_split_gqa_q8_0,
                 fn_gqa_attn_reduce,
                 fn_residual_add,
                 fn_scale_inplace,
