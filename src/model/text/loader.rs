@@ -13,12 +13,57 @@ use super::{
 };
 
 impl Gemma4TextModel {
+    fn resolve_cpu_moe_config(
+        config: &Gemma4TextConfig,
+        backend: &Backend,
+        n_cpu_moe: usize,
+        cpu_threads: Option<usize>,
+    ) -> (usize, usize) {
+        let threads = match backend {
+            Backend::Cpu { num_threads } => *num_threads,
+            _ => cpu_threads
+                .filter(|&n| n > 0)
+                .unwrap_or_else(crate::backend::cpu::default_cpu_threads),
+        };
+        if n_cpu_moe == 0 || !config.enable_moe_block {
+            return (0, threads);
+        }
+        match backend {
+            Backend::Cuda(_) | Backend::Vulkan(_) => {
+                (n_cpu_moe.min(config.num_hidden_layers), threads)
+            }
+            Backend::Metal(_) => {
+                eprintln!(
+                    "Note: --cpu-moe / --n-cpu-moe is ignored on Apple Metal (Unified Memory shares RAM with GPU)."
+                );
+                (0, threads)
+            }
+            Backend::Cpu { .. } => (0, threads),
+        }
+    }
+
     pub fn load(
         st: &SafeTensors,
         prefix: &str,
         config: Gemma4TextConfig,
         backend: &Backend,
     ) -> Result<Self> {
+        Self::load_with_options(st, prefix, config, backend, 0, None)
+    }
+
+    pub fn load_with_options(
+        st: &SafeTensors,
+        prefix: &str,
+        config: Gemma4TextConfig,
+        backend: &Backend,
+        n_cpu_moe: usize,
+        cpu_threads: Option<usize>,
+    ) -> Result<Self> {
+        let (effective_cpu_moe, cpu_threads) =
+            Self::resolve_cpu_moe_config(&config, backend, n_cpu_moe, cpu_threads);
+        let cpu_exp_backend = Backend::Cpu {
+            num_threads: cpu_threads,
+        };
         let (_, embed_tokens_f32) = st.load_f32(&format!("{prefix}.embed_tokens.weight"))?;
         let embed_tokens = EmbeddingTable::from_f32(embed_tokens_f32, config.hidden_size);
 
@@ -123,6 +168,12 @@ impl Gemma4TextModel {
             };
 
             let moe = if config.enable_moe_block {
+                let moe_on_cpu = i < effective_cpu_moe;
+                let exp_backend = if moe_on_cpu {
+                    &cpu_exp_backend
+                } else {
+                    backend
+                };
                 let (rps, rpw) = st.load_f32(&format!("{lp}.router.proj.weight"))?;
                 let router_proj = WeightMatrix::new(rps[0], rps[1], rpw, backend)?;
                 let router_scale =
@@ -141,7 +192,7 @@ impl Gemma4TextModel {
                     config.hidden_size,
                     GgmlType::F32,
                     &gu_bytes,
-                    backend,
+                    exp_backend,
                 )?;
                 let down_exps = WeightMatrix::from_quantized_packed_slices(
                     config.num_experts,
@@ -149,7 +200,7 @@ impl Gemma4TextModel {
                     config.moe_intermediate_size,
                     GgmlType::F32,
                     &dn_bytes,
-                    backend,
+                    exp_backend,
                 )?;
                 Some(TextMoE {
                     router_proj,
@@ -160,6 +211,7 @@ impl Gemma4TextModel {
                     num_experts: config.num_experts,
                     top_k: config.top_k_experts,
                     moe_inter: config.moe_intermediate_size,
+                    cpu_offloaded: moe_on_cpu,
                     pre_ff_norm_2: GpuNorm::new(
                         st.load_f32(&format!("{lp}.pre_feedforward_layernorm_2.weight"))?
                             .1,
@@ -253,10 +305,27 @@ impl Gemma4TextModel {
             norm,
             sliding_inv_freq,
             full_inv_freq,
+            cpu_moe_layers: effective_cpu_moe,
+            cpu_threads,
         })
     }
 
     pub fn load_gguf(gguf: &GgufFile, config: Gemma4TextConfig, backend: &Backend) -> Result<Self> {
+        Self::load_gguf_with_options(gguf, config, backend, 0, None)
+    }
+
+    pub fn load_gguf_with_options(
+        gguf: &GgufFile,
+        config: Gemma4TextConfig,
+        backend: &Backend,
+        n_cpu_moe: usize,
+        cpu_threads: Option<usize>,
+    ) -> Result<Self> {
+        let (effective_cpu_moe, cpu_threads) =
+            Self::resolve_cpu_moe_config(&config, backend, n_cpu_moe, cpu_threads);
+        let cpu_exp_backend = Backend::Cpu {
+            num_threads: cpu_threads,
+        };
         let load_wm = |name: &str| -> Result<WeightMatrix> {
             let (info, raw) = gguf.tensor_shared(name)?;
             let in_f = info.dims[0];
@@ -349,6 +418,12 @@ impl Gemma4TextModel {
             };
 
             let moe = if config.enable_moe_block {
+                let moe_on_cpu = i < effective_cpu_moe;
+                let exp_backend = if moe_on_cpu {
+                    &cpu_exp_backend
+                } else {
+                    backend
+                };
                 let router_proj = load_wm(&format!("blk.{i}.ffn_gate_inp.weight"))?;
                 let router_scale = GpuNorm::new(
                     gguf.load_f32(&format!("blk.{i}.ffn_gate_inp.scale"))?.1,
@@ -372,7 +447,7 @@ impl Gemma4TextModel {
                         info.dims[0],
                         info.ggml_type,
                         raw,
-                        backend,
+                        exp_backend,
                     )?
                 } else {
                     let (gi, graw) = gguf.tensor_raw(&format!("blk.{i}.ffn_gate_exps.weight"))?;
@@ -392,7 +467,7 @@ impl Gemma4TextModel {
                             cols,
                             gi.ggml_type,
                             crate::formats::SharedBytes::from_vec(packed),
-                            backend,
+                            exp_backend,
                         )?
                     } else {
                         let g = gguf.load_f32(&format!("blk.{i}.ffn_gate_exps.weight"))?.1;
@@ -403,7 +478,7 @@ impl Gemma4TextModel {
                             let mut combined = Vec::with_capacity(stride * 2);
                             combined.extend_from_slice(&g[e * stride..(e + 1) * stride]);
                             combined.extend_from_slice(&u[e * stride..(e + 1) * stride]);
-                            exps.push(WeightMatrix::new(rows * 2, cols, combined, backend)?);
+                            exps.push(WeightMatrix::new(rows * 2, cols, combined, exp_backend)?);
                         }
                         exps
                     }
@@ -416,7 +491,7 @@ impl Gemma4TextModel {
                     di.dims[0],
                     di.ggml_type,
                     draw,
-                    backend,
+                    exp_backend,
                 )?;
 
                 Some(TextMoE {
@@ -428,6 +503,7 @@ impl Gemma4TextModel {
                     num_experts: config.num_experts,
                     top_k: config.top_k_experts,
                     moe_inter: config.moe_intermediate_size,
+                    cpu_offloaded: moe_on_cpu,
                     pre_ff_norm_2: GpuNorm::new(
                         gguf.load_f32(&format!("blk.{i}.pre_ffw_norm_2.weight"))?.1,
                         backend,
@@ -522,6 +598,8 @@ impl Gemma4TextModel {
             norm,
             sliding_inv_freq,
             full_inv_freq,
+            cpu_moe_layers: effective_cpu_moe,
+            cpu_threads,
         })
     }
 }

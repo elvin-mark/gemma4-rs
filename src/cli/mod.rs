@@ -14,7 +14,7 @@ use std::time::Instant;
 use crate::backend::{Backend, DevicePreference};
 use crate::error::{Error, Result};
 use crate::formats::gguf::GgufFile;
-use crate::model::Gemma4Model;
+use crate::model::{Gemma4Model, ModelLoadOptions};
 use crate::tokenizer::Tokenizer;
 
 pub fn run() -> Result<()> {
@@ -68,6 +68,8 @@ COMMON OPTIONS:
   --mtp <PATH>           Optional Gemma 4 MTP drafter GGUF (gemma4-assistant) for speculative decode
   --mtp-steps <N>        Draft tokens per speculative step [default: 4]
   --device <MODE>        auto | cpu | gpu | cuda | metal | vulkan [default: auto]
+  --cpu-moe              Keep all MoE expert weights in host RAM on CPU (CUDA/Vulkan hybrid)
+  --n-cpu-moe <N>        Keep first N MoE layers' experts on CPU, rest on GPU (CUDA/Vulkan)
   --threads, -t <N>      CPU worker thread count [default: $GEMMA4_THREADS or physical cores]
   --ctx-size, -c <N>     Maximum context length [default: model max_position_embeddings]
   --kv-type <TYPE>       KV cache precision: f16 | q8_0 | f32 [default: $GEMMA4_KV_TYPE or f16]
@@ -114,6 +116,8 @@ ENVIRONMENT VARIABLES:
   GEMMA4_MMPROJ          Default value for --mmproj
   GEMMA4_MTP             Default value for --mtp
   GEMMA4_DEVICE          Default value for --device
+  GEMMA4_CPU_MOE         Keep all MoE experts on CPU (1/true/yes/on)
+  GEMMA4_N_CPU_MOE       Default value for --n-cpu-moe <N>
   GEMMA4_THREADS         Default value for --threads (-t)
   GEMMA4_KV_TYPE         Default value for --kv-type (f16 | q8_0 | f32)
   GEMMA4_CACHE_DIR       Override model cache directory [default: ~/.cache/gemma4/models]
@@ -177,6 +181,36 @@ pub(crate) fn env_kv_type() -> Result<crate::model::text::KvCacheType> {
     }
 }
 
+pub(crate) fn parse_n_cpu_moe(s: &str) -> Result<usize> {
+    s.trim()
+        .parse::<usize>()
+        .map_err(|_| Error::InvalidArg(format!("invalid --n-cpu-moe '{s}'")))
+}
+
+pub(crate) fn parse_cpu_moe_env_flag(s: &str) -> Result<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(Error::InvalidArg(format!(
+            "invalid GEMMA4_CPU_MOE '{s}' (expected 1/true or 0/false)"
+        ))),
+    }
+}
+
+pub(crate) fn env_n_cpu_moe() -> Result<usize> {
+    if let Ok(val) = std::env::var("GEMMA4_N_CPU_MOE") {
+        if !val.trim().is_empty() {
+            return parse_n_cpu_moe(&val);
+        }
+    }
+    if let Ok(val) = std::env::var("GEMMA4_CPU_MOE") {
+        if !val.trim().is_empty() && parse_cpu_moe_env_flag(&val)? {
+            return Ok(usize::MAX);
+        }
+    }
+    Ok(0)
+}
+
 pub(crate) fn parse_device(s: &str) -> Result<DevicePreference> {
     match s.to_ascii_lowercase().as_str() {
         "cpu" => Ok(DevicePreference::Cpu),
@@ -196,6 +230,7 @@ pub(crate) fn load_model_and_tokenizer(
     mtp_path: Option<&Path>,
     device: DevicePreference,
     threads: Option<usize>,
+    n_cpu_moe: usize,
 ) -> Result<(Gemma4Model, Tokenizer)> {
     let t0 = Instant::now();
     let auto_mmproj = mmproj_path.is_none() && !no_mmproj;
@@ -220,7 +255,20 @@ pub(crate) fn load_model_and_tokenizer(
             .and_then(|s| s.to_str())
             .map(|s| s.eq_ignore_ascii_case("gguf"))
             .unwrap_or(false);
-    let mut model = Gemma4Model::load_with_mmproj(model_path, effective_mmproj, backend)?;
+    let load_opts = ModelLoadOptions {
+        n_cpu_moe,
+        cpu_threads: threads,
+    };
+    let mut model =
+        Gemma4Model::load_with_options(model_path, effective_mmproj, backend, load_opts)?;
+    let cpu_moe_layers = model.language_model.cpu_moe_layer_count();
+    if cpu_moe_layers > 0 {
+        let total_layers = model.config.text_config.num_hidden_layers;
+        eprintln!(
+            "MoE offload: {cpu_moe_layers}/{total_layers} layers on CPU, {} on GPU",
+            total_layers.saturating_sub(cpu_moe_layers)
+        );
+    }
     if let Some(mp) = mtp_path {
         model.attach_mtp(mp)?;
         eprintln!("Attached MTP drafter from {}", mp.display());
@@ -265,5 +313,22 @@ mod tests {
         let cpu = Backend::new_with_threads(DevicePreference::Cpu, Some(3)).unwrap();
         assert!(matches!(cpu, Backend::Cpu { num_threads: 3 }));
         assert!(Backend::new_with_threads(DevicePreference::Cpu, Some(0)).is_err());
+    }
+
+    #[test]
+    fn parse_cpu_moe_flags_and_env_values() {
+        assert_eq!(parse_n_cpu_moe("0").unwrap(), 0);
+        assert_eq!(parse_n_cpu_moe("12").unwrap(), 12);
+        assert_eq!(parse_n_cpu_moe(" 30 ").unwrap(), 30);
+        assert!(parse_n_cpu_moe("-1").is_err());
+        assert!(parse_n_cpu_moe("abc").is_err());
+
+        for truthy in ["1", "true", "TRUE", "yes", "on", " Yes "] {
+            assert!(parse_cpu_moe_env_flag(truthy).unwrap());
+        }
+        for falsy in ["0", "false", "FALSE", "no", "off", " 0 "] {
+            assert!(!parse_cpu_moe_env_flag(falsy).unwrap());
+        }
+        assert!(parse_cpu_moe_env_flag("maybe").is_err());
     }
 }

@@ -388,6 +388,58 @@ impl<'a> CudaSession<'a> {
         Ok(out)
     }
 
+    /// Copy MoE router outputs (`x2`, `ids`, `wts`) from GPU to host with a single stream sync.
+    pub(crate) fn dtoh_moe_inputs(
+        &self,
+        x2_ptr: CUdeviceptr,
+        x2_len: usize,
+        ids_ptr: CUdeviceptr,
+        wts_ptr: CUdeviceptr,
+        meta_len: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>, Vec<f32>)> {
+        let mut x2 = vec![0.0f32; x2_len];
+        let mut ids = vec![0u32; meta_len];
+        let mut wts = vec![0.0f32; meta_len];
+        unsafe {
+            if x2_len > 0 {
+                check_cu(
+                    (self.cu.fns.cuMemcpyDtoHAsync_v2)(
+                        x2.as_mut_ptr() as *mut c_void,
+                        x2_ptr,
+                        x2_len * 4,
+                        self.stream(),
+                    ),
+                    "cuMemcpyDtoHAsync_v2(moe_x2)",
+                )?;
+            }
+            if meta_len > 0 {
+                check_cu(
+                    (self.cu.fns.cuMemcpyDtoHAsync_v2)(
+                        ids.as_mut_ptr() as *mut c_void,
+                        ids_ptr,
+                        meta_len * 4,
+                        self.stream(),
+                    ),
+                    "cuMemcpyDtoHAsync_v2(moe_ids)",
+                )?;
+                check_cu(
+                    (self.cu.fns.cuMemcpyDtoHAsync_v2)(
+                        wts.as_mut_ptr() as *mut c_void,
+                        wts_ptr,
+                        meta_len * 4,
+                        self.stream(),
+                    ),
+                    "cuMemcpyDtoHAsync_v2(moe_wts)",
+                )?;
+            }
+            check_cu(
+                (self.cu.fns.cuStreamSynchronize)(self.stream()),
+                "cuStreamSynchronize(dtoh_moe_inputs)",
+            )?;
+        }
+        Ok((x2, ids, wts))
+    }
+
     pub(crate) fn dtoh_u32_scalar(&self, src: CUdeviceptr) -> Result<u32> {
         if let Some(pinned) = &self.scratch.pinned {
             unsafe {

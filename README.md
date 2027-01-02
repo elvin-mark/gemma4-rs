@@ -21,9 +21,9 @@ A **zero-dependency** pure-Rust inference engine specialized for **Google Gemma 
   - Pure-Rust WAV PCM decoder + radix-2 FFT + HTK Mel filterbank audio feature extractor
   - **CPU backend**: Persistent worker pool (`--threads` / `GEMMA4_THREADS` override, defaulting to physical cores) with runtime-dispatched **x86_64 AVX2 + FMA + F16C** (`Q8_0`-activation integer `vpmaddubsw`/`vpmaddwd` quantized GEMV/GEMM), **ARM64 NEON** SIMD (`dot_f32`, `axpy_f32`, `Q4_0`, `Q8_0`, `BF16` kernels for Apple Silicon & ARM servers), `F16` (default) / `Q8_0` / `F32` KV cache (`--kv-type`), tiled Split-KV + GQA KV-head-grouped attention, and scalar fallback
   - **GPU backends** (`--device auto` picks `CUDA → Metal → Vulkan → CPU`, all supporting `F16` default and `--kv-type q8_0` quantized GPU KV caches):
-    - **NVIDIA CUDA (NVRTC)** via dynamic `libcuda.so.1` + `libnvrtc.so` loading (works out of the box on **Google Colab T4/L4/A100/H100** with zero `nvcc` build dependency): full GPU-resident decoder on a dedicated `CUstream`, **CUDA Graph capture & replay** for `m == 1` greedy decode, **FlashDecoding Split-KV GQA attention** with 128-bit `uint4` F16 & `Q8_0` KV loads, 128-bit (`uint4`) coalesced SMEM-staged exact-`f32` `Q4_0`/`Q8_0`/`BF16` GEMV/MLP/MoE, **8-token tiled weight-reusing prefill & MTP verification** (`m >= 2`), fused `rmsnorm_rope_kv` & `rmsnorm_residual_add`, linear 512-token `F16`/`Q8_0` KV-cache growth + sliding-window ring buffers + 512-token chunked text & multimodal prefill + bounded/trimmed scratch VRAM, GPU vision attention, GPU MTP drafter, and 4-byte on-GPU greedy `argmax`
+    - **NVIDIA CUDA (NVRTC)** via dynamic `libcuda.so.1` + `libnvrtc.so` loading (works out of the box on **Google Colab T4/L4/A100/H100** with zero `nvcc` build dependency): full GPU-resident decoder on a dedicated `CUstream`, **CUDA Graph capture & replay** for `m == 1` greedy decode, **FlashDecoding Split-KV GQA attention** with 128-bit `uint4` F16 & `Q8_0` KV loads, 128-bit (`uint4`) coalesced SMEM-staged exact-`f32` `Q4_0`/`Q8_0`/`BF16` GEMV/MLP/MoE, **8-token tiled weight-reusing prefill & MTP verification** (`m >= 2`), fused `rmsnorm_rope_kv` & `rmsnorm_residual_add`, linear 512-token `F16`/`Q8_0` KV-cache growth + sliding-window ring buffers + 512-token chunked text & multimodal prefill + bounded/trimmed scratch VRAM, **hybrid CPU MoE offload** (`--cpu-moe` / `--n-cpu-moe`), GPU vision attention, GPU MTP drafter, and 4-byte on-GPU greedy `argmax`
     - **Apple Metal** (`--device metal`) via zero-dependency dynamic `Metal.framework` + `libobjc.A.dylib` loading on macOS (Apple Silicon unified memory via `MTLResourceStorageModeShared`): embedded MSL shaders JIT-compiled at startup covering all 11 GGML quant types, 8-token tiled `Q4_0`/`Q8_0` batch prefill, fused MLP, batched MoE, persistent GPU `F16`/`Q8_0` KV cache + **FlashDecoding Split-KV GQA attention** (`half4` vectorized), RMSNorm, GeGLU, and vision attention
-    - **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` (and macOS MoltenVK `libvulkan.1.dylib`/`libMoltenVK.dylib`) FFI with a **full GPU-resident single-command-buffer decoder (`VulkanSession`)**, packed 3D MoE experts, custom GLSL → SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`, `rmsnorm_residual`, `rmsnorm_rope_kv`, `geglu`, `elementwise`, `gqa_attn`, `gqa_attn_reduce`, `moe_topk`, `moe_gate_up`, `moe_down_reduce`, `argmax`), persistent `F16`/`Q8_0` GPU KV cache + **FlashDecoding Split-KV GQA attention**, and `DEVICE_LOCAL` VRAM staging for discrete GPUs
+    - **Vulkan 1.1+ Compute** via dynamic `libvulkan.so.1` (and macOS MoltenVK `libvulkan.1.dylib`/`libMoltenVK.dylib`) FFI with a **full GPU-resident single-command-buffer decoder (`VulkanSession`)**, packed 3D MoE experts, **hybrid CPU MoE offload** (`--cpu-moe` / `--n-cpu-moe`), custom GLSL → SPIR-V compute shaders (`matmul`, `matvec`, `matvec_quant`, `rmsnorm`, `rmsnorm_residual`, `rmsnorm_rope_kv`, `geglu`, `elementwise`, `gqa_attn`, `gqa_attn_reduce`, `moe_topk`, `moe_gate_up`, `moe_down_reduce`, `argmax`), persistent `F16`/`Q8_0` GPU KV cache + **FlashDecoding Split-KV GQA attention**, and `DEVICE_LOCAL` VRAM staging for discrete GPUs
 - **Full Gemma 4 & EmbeddingGemma 2 fidelity**:
   - Per-Layer Embeddings (both token+projection PLE for E2B/E4B and projection-only PLE for EmbeddingGemma 2), cross-layer KV sharing, interleaved sliding-window (causal & symmetric bidirectional) & full attention, proportional & default RoPE, Q/K/V RMSNorm, `attention_k_eq_v`, double-wide MLP, Top-K MoE router & experts, `layer_scalar`, final logit softcapping, and **lossless MTP speculative decoding** (`--mtp`)
   - Full **Vision Tower** (2D axial RoPE, clippable linears, 4D CHW `mmproj` support, padding-patch compaction, spatial average pooling, optional standardization, `embed_vision`), **Audio Tower** (Conformer with 2x stride-2 Conv2d subsampling, chunked local relative-position attention, causal depthwise Conv1d, clippable linears, `embed_audio`), and **Encoder-Free Unified Multimodal Embedders** (`gemma4uv` merged `48×48×3` pixel patches + `LN → Dense → LN → +2D PosEmb → LN → RMSNorm → Linear`, `gemma4ua` raw 16 kHz waveform frames → `RMSNorm → Linear` for `gemma-4-12B-it`)
@@ -100,6 +100,9 @@ export GEMMA4_MODEL=e4b
 export GEMMA4_DEVICE=auto   # auto | cuda | metal | vulkan | cpu
 export GEMMA4_KV_TYPE=f16   # f16 | q8_0 | f32
 export GEMMA4_THREADS=8     # override CPU worker thread count (defaults to physical cores)
+# Optional hybrid CPU MoE offload for 26B-A4B on 4–12 GB VRAM GPUs (CUDA / Vulkan):
+# export GEMMA4_CPU_MOE=1   # keep all MoE experts in host RAM (~2–2.6 GB VRAM)
+# export GEMMA4_N_CPU_MOE=18 # keep first 18 MoE layers on CPU, remaining 12 on GPU
 
 # Start an interactive chat REPL (also accepts aliases or hf://org/repo:Q4_K_M directly)
 gemma4 chat --model e4b
@@ -233,6 +236,17 @@ Open the repository in VS Code / Cursor and select **Reopen in Container**. The 
   --temperature 0.7 --top-p 0.95 --top-k 40 --min-p 0.05 \
   --repeat-penalty 1.1 --presence-penalty 0.1 --frequency-penalty 0.1 \
   --kv-type q8_0 --threads 8 --max-tokens 128
+
+# Run 26B-A4B on a 4–8 GB VRAM GPU (CUDA / Vulkan) by keeping MoE experts in host RAM
+# (--cpu-moe offloads all 30 MoE layers to CPU; --n-cpu-moe N offloads the first N layers)
+./target/release/gemma4 generate \
+  --model 26b-a4b \
+  --cpu-moe --kv-type q8_0 --threads 8 \
+  --prompt "Explain Mixture-of-Experts routing."
+
+./target/release/gemma4 serve \
+  --model 26b-a4b \
+  --n-cpu-moe 20 --threads 8 --port 8080
 ```
 
 ### Benchmarking (`gemma4 bench`)

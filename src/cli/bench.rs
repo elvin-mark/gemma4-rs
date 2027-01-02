@@ -13,8 +13,8 @@ use crate::model::text::KvCacheType;
 use crate::model::Gemma4Model;
 
 use super::{
-    env_device, env_kv_type, env_path, env_threads, load_model_and_tokenizer, parse_device,
-    parse_threads, req_arg,
+    env_device, env_kv_type, env_n_cpu_moe, env_path, env_threads, load_model_and_tokenizer,
+    parse_device, parse_n_cpu_moe, parse_threads, req_arg,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,7 @@ struct BenchArgs {
     mtp_steps: usize,
     device: DevicePreference,
     threads: Option<usize>,
+    n_cpu_moe: usize,
     ctx_size: Option<usize>,
     kv_type: KvCacheType,
     prompt_lens: Vec<usize>,
@@ -86,6 +87,7 @@ fn parse_bench_args(args: &[String]) -> Result<BenchArgs> {
         mtp_steps: 4,
         device: env_device(DevicePreference::Auto)?,
         threads: env_threads()?,
+        n_cpu_moe: env_n_cpu_moe()?,
         ctx_size: None,
         kv_type: env_kv_type()?,
         prompt_lens: vec![512],
@@ -124,6 +126,13 @@ fn parse_bench_args(args: &[String]) -> Result<BenchArgs> {
             "--device" => {
                 i += 1;
                 cfg.device = parse_device(req_arg(args, i, "--device")?)?;
+            }
+            "--cpu-moe" => {
+                cfg.n_cpu_moe = usize::MAX;
+            }
+            "--n-cpu-moe" => {
+                i += 1;
+                cfg.n_cpu_moe = parse_n_cpu_moe(req_arg(args, i, "--n-cpu-moe")?)?;
             }
             "--threads" | "-t" => {
                 i += 1;
@@ -400,6 +409,7 @@ pub(super) fn cmd_bench(args: &[String]) -> Result<()> {
         cfg.mtp_path.as_deref(),
         cfg.device,
         cfg.threads,
+        cfg.n_cpu_moe,
     )?;
     if let Some(c) = cfg.ctx_size {
         model.set_ctx_size(c)?;

@@ -524,35 +524,51 @@ impl Gemma4TextModel {
                     hidden,
                     eps,
                 )?;
-                let (gu_buf, gu_off, gu_qt, gu_rb, gu_stride) =
-                    WeightMatrix::vulkan_packed_moe_slices(&moe.gate_up_exps).ok_or_else(|| {
-                        Error::Backend("missing Vulkan packed gate_up_exps".into())
-                    })?;
-                let (dn_buf, dn_off, dn_qt, dn_rb, dn_stride) =
-                    WeightMatrix::vulkan_packed_moe_slices(&moe.down_exps)
-                        .ok_or_else(|| Error::Backend("missing Vulkan packed down_exps".into()))?;
-                sess.moe_experts_batched(
-                    moe_x2,
-                    gu_buf,
-                    gu_off,
-                    gu_qt,
-                    gu_rb,
-                    gu_stride,
-                    dn_buf,
-                    dn_off,
-                    dn_qt,
-                    dn_rb,
-                    dn_stride,
-                    moe_meta,
-                    bufs.moe_wts_offset,
-                    bufs.mlp_act,
-                    bufs.tmp,
-                    seq_len,
-                    moe.top_k,
-                    hidden,
-                    moe.moe_inter,
-                    is_silu,
-                )?;
+                if moe.cpu_offloaded {
+                    sess.flush_and_reset()?;
+                    let x2_host = sess.read_f32_synced(moe_x2, 0, seq_len * hidden);
+                    let ids_host = sess.read_u32_synced(moe_meta, 0, seq_len * moe.top_k);
+                    let wts_host = sess.read_f32_synced(
+                        moe_meta,
+                        bufs.moe_wts_offset / 4,
+                        seq_len * moe.top_k,
+                    );
+                    let moe_out = self.run_moe_experts_cpu(
+                        moe, &x2_host, &ids_host, &wts_host, seq_len, hidden, is_silu,
+                    );
+                    sess.write_f32(bufs.tmp, &moe_out);
+                } else {
+                    let (gu_buf, gu_off, gu_qt, gu_rb, gu_stride) =
+                        WeightMatrix::vulkan_packed_moe_slices(&moe.gate_up_exps).ok_or_else(
+                            || Error::Backend("missing Vulkan packed gate_up_exps".into()),
+                        )?;
+                    let (dn_buf, dn_off, dn_qt, dn_rb, dn_stride) =
+                        WeightMatrix::vulkan_packed_moe_slices(&moe.down_exps).ok_or_else(
+                            || Error::Backend("missing Vulkan packed down_exps".into()),
+                        )?;
+                    sess.moe_experts_batched(
+                        moe_x2,
+                        gu_buf,
+                        gu_off,
+                        gu_qt,
+                        gu_rb,
+                        gu_stride,
+                        dn_buf,
+                        dn_off,
+                        dn_qt,
+                        dn_rb,
+                        dn_stride,
+                        moe_meta,
+                        bufs.moe_wts_offset,
+                        bufs.mlp_act,
+                        bufs.tmp,
+                        seq_len,
+                        moe.top_k,
+                        hidden,
+                        moe.moe_inter,
+                        is_silu,
+                    )?;
+                }
                 sess.rmsnorm_residual_add(
                     bufs.tmp,
                     moe.post_ff_norm_2.vk_buf(),

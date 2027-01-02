@@ -104,6 +104,9 @@ struct TextMoE {
     num_experts: usize,
     top_k: usize,
     moe_inter: usize,
+    /// When `true`, `gate_up_exps` and `down_exps` stay in host RAM and execute on CPU
+    /// even when the rest of the model runs on a GPU backend (`--cpu-moe` / `--n-cpu-moe`).
+    cpu_offloaded: bool,
     pre_ff_norm_2: GpuNorm,
     post_ff_norm_1: GpuNorm,
     post_ff_norm_2: GpuNorm,
@@ -144,9 +147,104 @@ pub struct Gemma4TextModel {
     norm: GpuNorm,
     sliding_inv_freq: GpuNorm,
     full_inv_freq: GpuNorm,
+    /// Number of MoE layers whose expert tensors are offloaded to CPU on a GPU backend.
+    cpu_moe_layers: usize,
+    /// CPU worker thread count for hybrid CPU-side MoE execution.
+    cpu_threads: usize,
 }
 
 impl Gemma4TextModel {
+    /// Number of MoE layers whose expert weights are kept on CPU for hybrid GPU+CPU execution.
+    pub fn cpu_moe_layer_count(&self) -> usize {
+        self.cpu_moe_layers
+    }
+
+    #[inline]
+    fn has_cpu_moe(&self) -> bool {
+        self.cpu_moe_layers > 0
+    }
+
+    /// Execute the selected top-k MoE experts on CPU for `seq_len` tokens.
+    /// Uses direct `moe_top_k` for single-token decode and expert-grouped batched GEMM for prefill.
+    #[allow(clippy::too_many_arguments)]
+    fn run_moe_experts_cpu(
+        &self,
+        moe: &TextMoE,
+        x2: &[f32],
+        exp_ids: &[u32],
+        exp_wts: &[f32],
+        seq_len: usize,
+        hidden: usize,
+        is_silu: bool,
+    ) -> Vec<f32> {
+        let cpu_backend = Backend::Cpu {
+            num_threads: self.cpu_threads,
+        };
+        if seq_len == 1 {
+            return cpu_backend.moe_top_k(
+                x2,
+                &moe.gate_up_exps,
+                &moe.down_exps,
+                exp_ids,
+                exp_wts,
+                moe.moe_inter,
+                is_silu,
+            );
+        }
+
+        // Group tokens by selected expert ID so each active expert's weights are read from
+        // host RAM once per batch via multi-row quantized GEMM.
+        let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); moe.num_experts];
+        for t in 0..seq_len {
+            let base = t * moe.top_k;
+            for k in 0..moe.top_k {
+                let e = exp_ids[base + k] as usize;
+                let w = exp_wts[base + k];
+                if e < moe.num_experts && w != 0.0 {
+                    by_expert[e].push((t, w));
+                }
+            }
+        }
+
+        let mut out = vec![0.0f32; seq_len * hidden];
+        let moe_inter = moe.moe_inter;
+        for (e, assignments) in by_expert.iter().enumerate() {
+            if assignments.is_empty() {
+                continue;
+            }
+            let m = assignments.len();
+            let mut batch_x = Vec::with_capacity(m * hidden);
+            for &(t, _) in assignments {
+                batch_x.extend_from_slice(&x2[t * hidden..(t + 1) * hidden]);
+            }
+            let gu = cpu_backend.linear(&batch_x, &moe.gate_up_exps[e], None, m);
+            let mut act = vec![0.0f32; m * moe_inter];
+            for r in 0..m {
+                let row = &gu[r * 2 * moe_inter..(r + 1) * 2 * moe_inter];
+                let gate = &row[..moe_inter];
+                let up = &row[moe_inter..];
+                let dst = &mut act[r * moe_inter..(r + 1) * moe_inter];
+                if is_silu {
+                    for d in 0..moe_inter {
+                        dst[d] = silu(gate[d]) * up[d];
+                    }
+                } else {
+                    for d in 0..moe_inter {
+                        dst[d] = gelu_pytorch_tanh(gate[d]) * up[d];
+                    }
+                }
+            }
+            let exp_out = cpu_backend.linear(&act, &moe.down_exps[e], None, m);
+            for (r, &(t, w)) in assignments.iter().enumerate() {
+                crate::backend::cpu::axpy_f32(
+                    &mut out[t * hidden..(t + 1) * hidden],
+                    &exp_out[r * hidden..(r + 1) * hidden],
+                    w,
+                );
+            }
+        }
+        out
+    }
     /// Look up scaled word embeddings: `embed_tokens[id] * sqrt(hidden_size)`.
     pub fn embed_ids(&self, input_ids: &[u32]) -> Vec<f32> {
         let hidden = self.config.hidden_size;
