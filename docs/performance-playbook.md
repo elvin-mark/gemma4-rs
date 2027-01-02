@@ -1,6 +1,6 @@
 # Inference Engine Performance Playbook (`gemma4-rs`)
 
-This document is an exhaustive catalog of **every performance optimization, memory-layout trick, kernel design, and engineering lesson** implemented in `gemma4-rs` from its initial commit (`71c6fa3`) through `HEAD` (`19041be`), across **CPU (`x86_64` AVX2/FMA/F16C, `aarch64` NEON/`dotprod`)**, **NVIDIA CUDA (NVRTC)**, **Apple Metal**, **Vulkan 1.1+**, and the **runtime/serving layer**.
+This document is an exhaustive catalog of **every performance optimization, memory-layout trick, kernel design, and engineering lesson** implemented in `gemma4-rs` from its initial commit (`71c6fa3`) through `HEAD`, across **CPU (`x86_64` AVX2/FMA/F16C, `aarch64` NEON/`dotprod`)**, **NVIDIA CUDA (NVRTC)**, **Apple Metal**, **Vulkan 1.1+**, and the **runtime/serving layer**.
 
 It is written as a **reusable reference playbook** so you can port these techniques directly when building an inference engine for any other transformer, MoE, or multimodal architecture (e.g., Llama, Qwen, DeepSeek, Mistral, Vision/Audio models).
 
@@ -50,6 +50,7 @@ Understanding *why* techniques evolved in `gemma4-rs` prevents repeating dead en
 | Long-context KV (`87fc7ce`, `08f0d54`, `a8c41fc`, `dc8a6d2`, `718b898`, `1b9630f`) | Sliding-window ring buffer, prefix LRU + disk persistence, FlashDecoding Split-KV (all 4 backends), F16/Q8_0 KV (all 4 backends), isolated Q8_0 CUDA kernels, scratch trimming | Split-KV is mandatory above ~2K tokens to keep SMs busy; isolate Q8_0 KV kernels so F16 kernels keep low SMEM/register pressure. |
 | Zero-copy `mmap` (`930e111`) | `SharedBytes` over POSIX `mmap` for all GGUF weights & embeddings | Eliminates startup read copies and cuts host RSS dramatically. |
 | Full GPU-resident Metal & Vulkan (`5c56c56`, `cf330cc`, `2d1fd3e`, `a10070f`) | Single-command-buffer `MetalSession` (with 16 KB page-aligned `newBufferWithBytesNoCopy:` mmap) + `VulkanSession` + GPU-resident MTP drafters | The exact same GPU-resident session architecture (1 command buffer / 1 sync per token) translates cleanly to CUDA, Metal, and Vulkan. |
+| GQA KV-Head Grouped GPU Attention (`40c0e82`) | 4-Q-head-per-block (`G_TILE = 4`, 1 warp/Q head, 4 KB `sm_k`/`sm_v` staging) Split-KV decode kernels for F16 & Q8_0 across CUDA, Metal, and Vulkan | Packing 4 query heads per CTA sharing cooperative K/V loads cuts long-context KV traffic 4× (8× on Vulkan Q8_0) while *halving* SMEM (4 KB vs 8 KB `sm_o[4][512]`) and avoiding register spilling at `head_dim = 512`. |
 
 ---
 
@@ -211,7 +212,8 @@ Understanding *why* techniques evolved in `gemma4-rs` prevents repeating dead en
   - 4 warps/CTA (`Block (32, 4, 1)`), register-resident `o_reg[16]` (`head_dim <= 512`).
   - **128-bit `uint4` (8×F16) vectorized KV loads** paired with 2× `float4` Q loads.
   - For `seq_len == 1 && kv_len >= 128`, splits KV across `num_splits = (kv_len / 64).clamp(2, 64)` threadblocks per head (fixed 8/32 in CUDA Graph) and log-sum-exp merges in `gqa_attn_reduce_f32` (~0.2 ms per 1K tokens at 10K context).
-  - **Isolated `Q8_0` KV Kernels (`rmsnorm_rope_kv_q8_0`, `gqa_attn_q8_0`, `gqa_attn_split_q8_0`)**: Separated into their own `__global__` functions so F16/F32 kernels don't pay for `sm_q8[512]` shared memory or extra registers.
+  - **GQA KV-Head Grouped Split-KV (`gqa_attn_split_gqa_f32`, `gqa_attn_split_gqa_q8_0`)**: When `kv_groups >= 4` and `kv_len >= 256` (or in CUDA Graph mode on full-attention / `sliding_window > 512` layers), dispatches `grid = (num_splits, num_kv_heads * ceil(kv_groups / 4), 1)` with `block = (32, 4, 1)` where each warp owns 1 query head (`G_TILE = 4`). All 128 threads cooperatively load/dequantize K and V once per KV token into 4 KB `__align__(16) sm_k[512]` + `sm_v[512]` (halving SMEM vs the 8 KB `sm_o[4][512]` cross-warp reduction buffer, with zero register spilling at `head_dim = 512`), cutting KV VRAM traffic by **4×** while scaling `num_splits = (kv_len / 32).clamp(4, 64)` to keep SMs saturated.
+  - **Isolated `Q8_0` KV Kernels (`rmsnorm_rope_kv_q8_0`, `gqa_attn_q8_0`, `gqa_attn_split_q8_0`, `gqa_attn_split_gqa_q8_0`)**: Separated into their own `__global__` functions so F16/F32 kernels don't pay for `sm_q8[512]` shared memory or extra registers.
 - **FlashAttention-Style Vision Attention (`vision_attn_f32`)**: Register-resident `q_reg[8]`/`o_reg[8]`, online softmax, skips `pad_mask[ki]`, zero `O(N²)` attention matrix in VRAM.
 
 ### 4.5 Pinned DMA, 4-Byte Argmax & VRAM Management
@@ -234,7 +236,7 @@ Understanding *why* techniques evolved in `gemma4-rs` prevents repeating dead en
   - **Zero-Branch Vectorized `Q4_0`/`Q8_0` Decode**: `matvec_q4_0_fast` / `matvec_q8_0_fast` (`TG (32, 4, 1)` = 4 rows/TG, `float4` loads + MSL `dot()`).
   - **8-Token Tiled Batch Prefill/MTP**: `matvec_q4_0_batch`, `matvec_q8_0_batch`, `mlp_gate_up_geglu_q4_0_batch` (`Grid (N/4, M/8, 1)`, dequantizes weights once into `float4` registers across `sum[8]`).
   - **32-Lane Parallel K-Quants**: `dot_quant_simd` parallelizes all 32 simdgroup lanes across 32-element sub-blocks of `Q4_K`/`Q5_K`/`Q6_K`.
-  - **`half4` Vectorized FlashDecoding Split-KV**: `gqa_attn_f16` / `gqa_attn_split_f16` (`num_splits = (kv_len / 64).clamp(2, 32)`) loads Q as `float4` and K/V as `half4`, plus isolated `gqa_attn_q8_0` / `gqa_attn_split_q8_0` kernels.
+  - **`half4` Vectorized FlashDecoding Split-KV & GQA KV-Head Grouping**: `gqa_attn_f16` / `gqa_attn_split_f16` (`num_splits = (kv_len / 64).clamp(2, 32)`) loads Q as `float4` and K/V as `half4`, plus isolated `gqa_attn_q8_0` / `gqa_attn_split_q8_0` kernels. For `kv_groups >= 4 && kv_len >= 256`, `gqa_attn_split_gqa_f16` and `gqa_attn_split_gqa_q8_0` assign 1 simdgroup per query head (`4` Q heads/TG), cooperatively stage K/V into 4 KB `float4` threadgroup memory (`simd_broadcast_first` for Q8_0 block scales), and scale `num_splits = (kv_len / 32).clamp(4, 32)` to cut KV reads by **4×**.
   - **Fused Kernels**: `rmsnorm_residual_add_f32` (4 simdgroups, `float4`), `rmsnorm_rope_kv_{f32,q8_0}` (`sincos`, native `half` / 34 B Q8_0), fused dense MLP, fused packed-3D MoE, two-stage `argmax`, and GPU-resident MTP drafter.
 
 ---
@@ -255,7 +257,7 @@ Understanding *why* techniques evolved in `gemma4-rs` prevents repeating dead en
   - `matvec_quant.comp` (`local_size = 64`): **64-thread (`32 lanes × 2 halves`) lane-parallel `Q4_K`/`Q5_K`/`Q6_K`**.
   - `matmul.comp`: `16×16` shared-memory tiled F32 GEMM (`tileA`/`tileB` + `fma`).
   - `rmsnorm_rope_kv.comp`: Custom **exact IEEE-754 Round-to-Nearest-Even (`f32_to_f16_rte`)** software converter handling NaN/Inf/subnormals/ties-to-even (eliminating GPU driver differences in `packHalf2x16`).
-  - `gqa_attn.comp` + `gqa_attn_reduce.comp`: Register-resident `vec2 q_reg[4], o_reg[4]`, `unpackHalf2x16` / `bitfieldExtract` Q8_0 decode, FlashDecoding Split-KV (up to 32 splits), vision bidirectional support.
+  - `gqa_attn.comp`, `gqa_attn_gqa.comp` + `gqa_attn_reduce.comp`: Register-resident `vec2 q_reg[4], o_reg[4]`, `unpackHalf2x16` / `bitfieldExtract` Q8_0 decode, FlashDecoding Split-KV (up to 32 splits), vision bidirectional support, and **GQA KV-head grouped decode (`gqa_attn_gqa.comp`)** using a Vulkan 1.1 spec-compliant `(32, 4, 1)` (128-thread) workgroup that cooperatively loads F16 or word-level Q8_0 K/V into 4 KB `sm_k`/`sm_v` shared memory across 4 query heads (cutting F16 KV traffic **4×** and Q8_0 KV traffic **8×**).
   - `moe_topk.comp` + `moe_gate_up.comp` + `moe_down_reduce.comp`: Packed-3D batched MoE with shared metadata buffer (`IDs` + `floatBitsToUint(weights)`).
   - `elementwise.comp`: Multi-mode 1D uber-shader (5 ops in 1 pipeline) reducing pipeline count; clamps `tanh` input to `[-20, 20]`.
   - `argmax.comp` (`local_size = 256`): Unified two-stage shader supporting both 4-byte greedy decode and batched MTP verification.
@@ -348,7 +350,7 @@ Understanding *why* techniques evolved in `gemma4-rs` prevents repeating dead en
 | **Control-Plane Overhead** | Lock-free `CpuPool` (32K spin, 64 B pad, physical/P-cores) | Single stream `CudaSession` + **CUDA Graph** (`*d_pos`) | Single `MTLCommandBuffer` + single encoder (`MetalSession`) | Single `VkCommandBuffer` + 1 submit/fence (`VulkanSession`) |
 | **Decode (`m=1`) Quant GEMV** | `Q8_0` act + `vpmaddubsw` (4-col, F16C×4) / ARM `vdotq_s32` | `Q8_1` `dp4a` (4-row/warp + cached act) / 128b SMEM exact-F32 | Zero-branch `float4` + `simd_sum`; 32-lane K-quants | 64-thread SMEM; 64-thread (32×2) K-quants; 2D grid >65,535 |
 | **Prefill / MTP (`m>=2`)** | 4-row weight-reuse int GEMM / dequant-once + `dot4` | **8-token tiled** SMEM weight-reuse `Q4_0`/`Q8_0` + MLP | **8-token tiled** register weight-reuse `Q4_0`/`Q8_0` + MLP | Per-token quant (`16×16` tiled F32 GEMM) |
-| **KV Cache & Attention** | F16/Q8_0; KV-head grouped; 64-tok L1 tile; Split-KV | F16/Q8_0; 128b `uint4` loads; Split-KV (≤64); isolated Q8_0 | F16/Q8_0; `half4` loads; Split-KV (≤32); isolated Q8_0 | Interleaved F16/padded-Q8_0; IEEE-754 RTE; Split-KV (≤32) |
+| **KV Cache & Attention** | F16/Q8_0; KV-head grouped; 64-tok L1 tile; Split-KV | F16/Q8_0; 128b `uint4` loads; Split-KV (≤64); **4-Q-head GQA grouped**; isolated Q8_0 | F16/Q8_0; `half4` loads; Split-KV (≤32); **4-Q-head GQA grouped**; isolated Q8_0 | Interleaved F16/padded-Q8_0; IEEE-754 RTE; Split-KV (≤32); **4-Q-head GQA grouped** |
 | **Greedy Readback** | L1-tiled `argmax_matvec` (0 logits alloc, skip softcap) | 4-byte 2-stage argmax via pinned DMA (skip softcap) | 4-byte 2-stage argmax in shared RAM (skip softcap) | 4-byte 2-stage argmax (skip softcap) |
 
 ### 10.2 Prioritized Checklist for Building a New Inference Engine
@@ -370,7 +372,7 @@ When implementing a new inference engine from scratch, apply these tricks in ord
 
 #### Tier 3 — Long Context, Memory & Serving (2×–10× at Scale)
 - [ ] **F16 (default) & Q8_0 KV cache** across CPU and all GPUs (with isolated Q8_0 GPU kernels so F16 stays lean).
-- [ ] **FlashDecoding Split-KV GQA attention** across all backends (with fixed split counts during CUDA Graph capture) + CPU KV-head grouping and 64-token L1 tiling.
+- [ ] **FlashDecoding Split-KV + GQA KV-Head Grouped Attention** across CPU and all GPUs (1 warp/simdgroup per Q head, `G_TILE = 4` sharing 4 KB `sm_k`/`sm_v` on GPUs; gated on `kv_groups >= 4` & `kv_len >= 256` with scaled `num_splits` so short contexts never starve SMs; fixed split counts during CUDA Graph capture; 64-token L1 tiling on CPU).
 - [ ] **Linear 512-token KV growth** + **O(1) sliding-window ring buffers** + **512-token chunked prefill** + post-prefill/media `trim_scratch`.
 - [ ] **Prefix KV-cache reuse** with exact token ID preservation, multimodal content hashing, zero-clone host-RAM LRU, and atomic disk persistence.
 - [ ] **Speculative decoding (MTP/draft)** with GPU-resident drafter reading target KV directly and single-readback batched greedy verification.
@@ -383,7 +385,8 @@ When implementing a new inference engine from scratch, apply these tricks in ord
   - Drain Objective-C autorelease pools per Metal dispatch/session (`AutoreleasePoolGuard`).
   - Clamp CPU `Q8_0` activations to `[-127, 127]` (not `-128`) so `vpmaddubsw` never saturates or overflows `-(-128)`.
   - Use Dekker `SeqCst` pairs in lock-free spin-then-park thread pools.
-  - Fold Vulkan grids to 2D (`y * 65535 + x`) for vocabularies > 65,535.
+  - Fold Vulkan grids to 2D (`y * 65535 + x`) for vocabularies > 65,535, and avoid GLSL reserved keywords like `active` as variable names in compute shaders.
+  - In GQA KV-head grouped GPU kernels, keep all barriers (`__syncthreads()` / `threadgroup_barrier` / `barrier()`) outside per-head `is_active` tail guards so non-multiple-of-4 `kv_groups` (e.g., `6`) never deadlock.
   - Skip monotonic logit softcapping on greedy `argmax` paths.
 
 #### Tier 5 — Next-Step Ideas Not Yet Implemented in `gemma4-rs`
