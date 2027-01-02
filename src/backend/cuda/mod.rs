@@ -87,11 +87,15 @@ pub struct CudaBackend {
     pub(super) fn_quantize_q8_1: CUfunction,
     pub(super) fn_matvec_q8_1_dp4a_1row: CUfunction,
     pub(super) fn_matvec_q8_1_dp4a_4row: CUfunction,
+    pub(super) fn_matvec_q4_0_dp4a_4row: CUfunction,
+    pub(super) fn_matvec_q8_0_dp4a_4row: CUfunction,
     pub(super) fn_mlp_gate_up_geglu: CUfunction,
     pub(super) fn_mlp_gate_up_geglu_q4_0_smem: CUfunction,
     pub(super) fn_mlp_gate_up_geglu_q4_0_smem_batch: CUfunction,
     pub(super) fn_mlp_gate_up_geglu_dp4a: CUfunction,
+    pub(super) fn_mlp_gate_up_geglu_q4_0_dp4a: CUfunction,
     pub(super) fn_rmsnorm: CUfunction,
+    pub(super) fn_rmsnorm_q8_1: CUfunction,
     pub(super) fn_rmsnorm_residual_add: CUfunction,
     pub(super) fn_rmsnorm_rope_kv: CUfunction,
     pub(super) fn_rmsnorm_rope_kv_q8_0: CUfunction,
@@ -100,14 +104,17 @@ pub struct CudaBackend {
     pub(super) fn_moe_gate_up_geglu: CUfunction,
     pub(super) fn_moe_gate_up_geglu_q4_0_smem: CUfunction,
     pub(super) fn_moe_gate_up_geglu_dp4a: CUfunction,
+    pub(super) fn_moe_gate_up_geglu_q4_0_dp4a: CUfunction,
     pub(super) fn_moe_down_reduce: CUfunction,
     pub(super) fn_moe_down_reduce_q4_0_smem: CUfunction,
     pub(super) fn_moe_down_reduce_dp4a: CUfunction,
+    pub(super) fn_moe_down_reduce_q4_0_dp4a: CUfunction,
     pub(super) fn_rope_inplace: CUfunction,
     pub(super) fn_gqa_attn: CUfunction,
     pub(super) fn_gqa_attn_q8_0: CUfunction,
     pub(super) fn_gqa_attn_split: CUfunction,
     pub(super) fn_gqa_attn_split_q8_0: CUfunction,
+    pub(super) fn_gqa_attn_split_q8_0_dp4a: CUfunction,
     pub(super) fn_gqa_attn_reduce: CUfunction,
     pub(super) fn_residual_add: CUfunction,
     pub(super) fn_scale_inplace: CUfunction,
@@ -200,11 +207,15 @@ impl CudaBackend {
             let fn_quantize_q8_1 = get_fn("quantize_q8_1_f32")?;
             let fn_matvec_q8_1_dp4a_1row = get_fn("matvec_q8_1_dp4a_1row")?;
             let fn_matvec_q8_1_dp4a_4row = get_fn("matvec_q8_1_dp4a_4row")?;
+            let fn_matvec_q4_0_dp4a_4row = get_fn("matvec_q4_0_dp4a_4row")?;
+            let fn_matvec_q8_0_dp4a_4row = get_fn("matvec_q8_0_dp4a_4row")?;
             let fn_mlp_gate_up_geglu = get_fn("mlp_gate_up_geglu")?;
             let fn_mlp_gate_up_geglu_q4_0_smem = get_fn("mlp_gate_up_geglu_q4_0_smem")?;
             let fn_mlp_gate_up_geglu_q4_0_smem_batch = get_fn("mlp_gate_up_geglu_q4_0_smem_batch")?;
             let fn_mlp_gate_up_geglu_dp4a = get_fn("mlp_gate_up_geglu_dp4a")?;
+            let fn_mlp_gate_up_geglu_q4_0_dp4a = get_fn("mlp_gate_up_geglu_q4_0_dp4a")?;
             let fn_rmsnorm = get_fn("rmsnorm_f32")?;
+            let fn_rmsnorm_q8_1 = get_fn("rmsnorm_q8_1_f32")?;
             let fn_rmsnorm_residual_add = get_fn("rmsnorm_residual_add_f32")?;
             let fn_rmsnorm_rope_kv = get_fn("rmsnorm_rope_kv_f32")?;
             let fn_rmsnorm_rope_kv_q8_0 = get_fn("rmsnorm_rope_kv_q8_0")?;
@@ -213,14 +224,17 @@ impl CudaBackend {
             let fn_moe_gate_up_geglu = get_fn("moe_gate_up_geglu_quant")?;
             let fn_moe_gate_up_geglu_q4_0_smem = get_fn("moe_gate_up_geglu_q4_0_smem")?;
             let fn_moe_gate_up_geglu_dp4a = get_fn("moe_gate_up_geglu_dp4a")?;
+            let fn_moe_gate_up_geglu_q4_0_dp4a = get_fn("moe_gate_up_geglu_q4_0_dp4a")?;
             let fn_moe_down_reduce = get_fn("moe_down_reduce_quant")?;
             let fn_moe_down_reduce_q4_0_smem = get_fn("moe_down_reduce_q4_0_smem")?;
             let fn_moe_down_reduce_dp4a = get_fn("moe_down_reduce_dp4a")?;
+            let fn_moe_down_reduce_q4_0_dp4a = get_fn("moe_down_reduce_q4_0_dp4a")?;
             let fn_rope_inplace = get_fn("rope_inplace_f32")?;
             let fn_gqa_attn = get_fn("gqa_attn_f32")?;
             let fn_gqa_attn_q8_0 = get_fn("gqa_attn_q8_0")?;
             let fn_gqa_attn_split = get_fn("gqa_attn_split_f32")?;
             let fn_gqa_attn_split_q8_0 = get_fn("gqa_attn_split_q8_0")?;
+            let fn_gqa_attn_split_q8_0_dp4a = get_fn("gqa_attn_split_q8_0_dp4a")?;
             let fn_gqa_attn_reduce = get_fn("gqa_attn_reduce_f32")?;
             let fn_residual_add = get_fn("residual_add_f32")?;
             let fn_scale_inplace = get_fn("scale_inplace_f32")?;
@@ -280,11 +294,15 @@ impl CudaBackend {
                 fn_quantize_q8_1,
                 fn_matvec_q8_1_dp4a_1row,
                 fn_matvec_q8_1_dp4a_4row,
+                fn_matvec_q4_0_dp4a_4row,
+                fn_matvec_q8_0_dp4a_4row,
                 fn_mlp_gate_up_geglu,
                 fn_mlp_gate_up_geglu_q4_0_smem,
                 fn_mlp_gate_up_geglu_q4_0_smem_batch,
                 fn_mlp_gate_up_geglu_dp4a,
+                fn_mlp_gate_up_geglu_q4_0_dp4a,
                 fn_rmsnorm,
+                fn_rmsnorm_q8_1,
                 fn_rmsnorm_residual_add,
                 fn_rmsnorm_rope_kv,
                 fn_rmsnorm_rope_kv_q8_0,
@@ -293,14 +311,17 @@ impl CudaBackend {
                 fn_moe_gate_up_geglu,
                 fn_moe_gate_up_geglu_q4_0_smem,
                 fn_moe_gate_up_geglu_dp4a,
+                fn_moe_gate_up_geglu_q4_0_dp4a,
                 fn_moe_down_reduce,
                 fn_moe_down_reduce_q4_0_smem,
                 fn_moe_down_reduce_dp4a,
+                fn_moe_down_reduce_q4_0_dp4a,
                 fn_rope_inplace,
                 fn_gqa_attn,
                 fn_gqa_attn_q8_0,
                 fn_gqa_attn_split,
                 fn_gqa_attn_split_q8_0,
+                fn_gqa_attn_split_q8_0_dp4a,
                 fn_gqa_attn_reduce,
                 fn_residual_add,
                 fn_scale_inplace,
@@ -561,7 +582,7 @@ impl CudaBackend {
                 return check_cu(
                     (self.fns.cuLaunchKernel)(
                         func,
-                        n_u.div_ceil(4),
+                        n_u.div_ceil(16),
                         1,
                         1,
                         32,
